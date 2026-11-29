@@ -249,10 +249,11 @@ jobs:
           WINGET_SUBMIT_TOKEN: ${{ secrets.WINGET_SUBMIT_TOKEN }}
           SCOOP_BUCKET_TOKEN: ${{ secrets.SCOOP_BUCKET_TOKEN }}
           READINESS_DIGEST: ${{ needs.prepare.outputs.digest }}
-        run: >-
-          ./tools/target/debug/exo-dev.exe distribution submit
-          --prepared prepared --channel scoop --out submissions/scoop.json
-          --expect-readiness-digest "$env:READINESS_DIGEST"
+        run: |
+          New-Item -ItemType Directory -Path submissions -Force | Out-Null
+          ./tools/target/debug/exo-dev.exe distribution submit `
+            --prepared prepared --channel scoop --out submissions/scoop.json `
+            --expect-readiness-digest "$env:READINESS_DIGEST"
       - name: Retain the submission records
         if: always()
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
