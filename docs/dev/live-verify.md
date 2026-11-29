@@ -147,6 +147,8 @@ Review path `Copy` is recorded as copy/export coverage, not evaluator or preview
 | `diagnostics.snapshot`, `diagnostics.setInDepth` | Measured diagnostic state and the session-scoped in-depth switch |
 | `settings.*`, `pipeline.*`, `notifications.*`, other discovered surfaces | Use the schema/allowlist returned by this build; fixture paths must match emitted data |
 
+`record.selectTarget` accepts an optional positive integer `hwnd` for `kind: "window"`, instead of `titleFilter`. The HWND must identify a live window in the source list. `windows.snapshot` supplies the recorder window's HWND and process ID; callers can check `record.snapshot.presentAttributionPid` after selection.
+
 `diagnostics.setInDepth` starts or stops ordinary measurement. The `app.askAdminForDiagnostics` global preference governs the user-facing switch. Changing that preference through `settings.set` does not request elevation. `diagnostics.snapshot.trendPlotsVisible` confirms whether the Diagnostics overview is collecting its visual trends.
 
 Reveal/scroll commands require the target page to be the current page, even if another page's object remains resident. A syntactically valid target name is not proof that it reached the viewport. Navigation goes through the same guard as tabs and Ctrl+1…5. Pages other than Record load asynchronously on their first visit, so an accepted `ui.navigate` waits, bounded, for the destination's content before it answers `settled:true`. A page that does not finish loading in time is `operation_failed`.

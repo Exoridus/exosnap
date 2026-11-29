@@ -1245,11 +1245,13 @@ bool QuickLiveVerifySource::MoveWindowToScreen(const QString& screen_name, QStri
     return true;
 }
 
-bool QuickLiveVerifySource::SelectRecordTarget(const QString& kind, const QString& title_filter, QString* error) {
+bool QuickLiveVerifySource::SelectRecordTarget(const QString& kind, const QString& title_filter, quintptr hwnd,
+                                               QString* error) {
     const auto target_kind = kind == QStringLiteral("window") ? exosnap::engine::CaptureTarget::Kind::Window
                                                               : exosnap::engine::CaptureTarget::Kind::Monitor;
-    if (!application_.selectCaptureTargetForAutomation(target_kind, title_filter)) {
-        *error = QStringLiteral("No %1 target matched \"%2\"").arg(kind, title_filter);
+    if (!application_.selectCaptureTargetForAutomation(target_kind, title_filter, hwnd)) {
+        *error = hwnd ? QStringLiteral("No target matched window handle %1").arg(hwnd)
+                      : QStringLiteral("No %1 target matched \"%2\"").arg(kind, title_filter);
         return false;
     }
     return true;

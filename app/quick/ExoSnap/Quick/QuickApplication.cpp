@@ -7478,10 +7478,14 @@ bool QuickApplication::capturedDisplayMissing() const {
 }
 
 bool QuickApplication::selectCaptureTargetForAutomation(exosnap::engine::CaptureTarget::Kind kind,
-                                                        const QString& title_filter) {
+                                                        const QString& title_filter, quintptr hwnd) {
+    if (hwnd != 0 && !IsWindow(reinterpret_cast<HWND>(hwnd)))
+        return false;
+
+    const auto filter = title_filter.toStdString();
     for (std::size_t index = 0; index < record_view_model_.targets.size(); ++index) {
         const exosnap::engine::CaptureTarget& target = record_view_model_.targets[index];
-        if (!CaptureTargetMatchesFilter(target, kind, title_filter.toStdString()))
+        if (!CaptureTargetMatchesFilter(target, kind, filter, hwnd))
             continue;
         const CaptureMode mode =
             kind == exosnap::engine::CaptureTarget::Kind::Window ? CaptureMode::Window : CaptureMode::Monitor;
