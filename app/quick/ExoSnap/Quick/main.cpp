@@ -781,6 +781,23 @@ int checkLogsStartupLayout(QQuickWindow* window) {
     return 0;
 }
 
+int runDiagnosticsPrewarmTest(QQuickWindow* window) {
+    auto* shell = window ? window->findChild<QObject*>(QStringLiteral("quickAppShell")) : nullptr;
+    if (!shell || findShellPage(window, "quickDiagnosticsPage"))
+        return failNavigationLifecycle("Diagnostics prewarm requires a cold shell");
+
+    constexpr int page = exosnap::quick::ShellAdapter::DiagnosticsPage;
+    if (!QMetaObject::invokeMethod(shell, "loadDestination", Q_ARG(int, page)) ||
+        !waitForDestinationReady(shell, page, 20000))
+        return failNavigationLifecycle("hidden Diagnostics did not finish loading");
+    auto* overview = qobject_cast<QQuickItem*>(findShellPage(window, "quickDiagnosticsPage"));
+    if (!overview || !overview->parentItem() || overview->parentItem()->inherits("QQuickLoader"))
+        return failNavigationLifecycle("Diagnostics overview is not part of the workspace's own incubation");
+    if (overview->isVisible() || findShellPage(window, "quickLogsPage"))
+        return failNavigationLifecycle("Diagnostics prewarm revealed the overview or loaded the Logs view");
+    return 0;
+}
+
 int runNavigationLifecycleTest(QQuickWindow* window, exosnap::quick::QuickApplication& application) {
     if (window == nullptr)
         return failNavigationLifecycle("no root window");
@@ -1458,7 +1475,9 @@ int main(int argc, char* argv[]) {
     constexpr bool auto_record_requested = false;
     constexpr bool auto_edit_requested = false;
 #endif
-    const bool navigation_lifecycle_test = arguments.contains(QStringLiteral("--navigation-lifecycle-test"));
+    const bool diagnostics_prewarm_test = arguments.contains(QStringLiteral("--diagnostics-prewarm-test"));
+    const bool navigation_lifecycle_test =
+        diagnostics_prewarm_test || arguments.contains(QStringLiteral("--navigation-lifecycle-test"));
     // Isolated and exempt from the single-instance guard like every other
     // harness, but NOT started no-activate: the state it drives is the window
     // state, and a window Windows was told not to activate is not the window the
@@ -2060,8 +2079,9 @@ int main(int argc, char* argv[]) {
     // but Record exists" — running before that completes would test a half-built
     // shell and pass for the wrong reason.
     if (navigation_lifecycle_test) {
-        QTimer::singleShot(0, &app, [&app, root_window, &quick_application]() {
-            app.exit(runNavigationLifecycleTest(root_window, quick_application));
+        QTimer::singleShot(0, &app, [&app, root_window, &quick_application, diagnostics_prewarm_test]() {
+            app.exit(diagnostics_prewarm_test ? runDiagnosticsPrewarmTest(root_window)
+                                              : runNavigationLifecycleTest(root_window, quick_application));
         });
     }
 

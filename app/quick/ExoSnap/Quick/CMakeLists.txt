@@ -1035,6 +1035,14 @@ set_tests_properties(quick.qml.navigation_lifecycle PROPERTIES
 exosnap_set_test_phase(quick.qml.navigation_lifecycle desktop)
 set_tests_properties(quick.qml.navigation_lifecycle PROPERTIES EXOSNAP_BUILD_TARGET exosnap)
 
+add_test(NAME quick.qml.diagnostics_prewarm COMMAND exosnap --diagnostics-prewarm-test)
+set_tests_properties(quick.qml.diagnostics_prewarm PROPERTIES
+    LABELS "quick;aot"
+    ENVIRONMENT "EXOSNAP_CONFIG_DIR=${CMAKE_CURRENT_BINARY_DIR}/test-config/diagnostics_prewarm;QV4_FAIL_ON_INVALID_AOT=1;EXOSNAP_QML_PREVIEW=0"
+    EXOSNAP_BUILD_TARGET exosnap
+)
+exosnap_set_test_phase(quick.qml.diagnostics_prewarm desktop)
+
 # An isolated run has to isolate Qt's QML bytecode cache as well — see the
 # script for why EXOSNAP_CONFIG_DIR does not reach it on its own.
 add_test(
