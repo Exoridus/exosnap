@@ -286,6 +286,8 @@ struct WaveformStreamWriter::Impl {
         return ok;
     }
     void Emit(std::uint32_t index, const std::array<WaveformPeak, kWaveformChannels>& peaks) {
+        if (!ok)
+            return;
         auto& level = levels[index];
         for (const auto& peak : peaks)
             for (const auto value : {peak.min, peak.max, peak.rms}) {
@@ -294,8 +296,8 @@ struct WaveformStreamWriter::Impl {
                 level.bytes.push_back(static_cast<std::uint8_t>(bits >> 8));
             }
         ++level.ready;
-        if (level.bytes.size() >= 2048 * kWaveformBucketBytes)
-            Flush(index);
+        if (level.bytes.size() >= 2048 * kWaveformBucketBytes && !Flush(index))
+            return;
         if (index + 1 == levels.size())
             return;
         if (!level.has_pending) {
@@ -319,9 +321,9 @@ struct WaveformStreamWriter::Impl {
         level.has_pending = false;
         Emit(index + 1, parent);
     }
-    void CloseBucket() {
+    bool CloseBucket() {
         if (!fill)
-            return;
+            return ok;
         std::array<WaveformPeak, kWaveformChannels> peaks{};
         for (std::size_t channel = 0; channel < peaks.size(); ++channel)
             peaks[channel] = {QuantizeWaveformValue(min[channel]), QuantizeWaveformValue(max[channel]),
@@ -331,6 +333,7 @@ struct WaveformStreamWriter::Impl {
         squares.fill(0);
         min.fill(std::numeric_limits<float>::infinity());
         max.fill(-std::numeric_limits<float>::infinity());
+        return ok;
     }
 };
 
@@ -395,21 +398,18 @@ bool WaveformStreamWriter::Append(const float* samples, std::size_t frames) {
             impl_->max[channel] = std::max(impl_->max[channel], value);
             impl_->squares[channel] += static_cast<double>(value) * value;
         }
-        if (++impl_->fill == kWaveformBaseBucketSamples)
-            impl_->CloseBucket();
+        if (++impl_->fill == kWaveformBaseBucketSamples && !impl_->CloseBucket())
+            return false;
     }
     impl_->consumed += frames;
-    for (std::uint32_t level = 0; level < impl_->levels.size(); ++level)
-        impl_->Flush(level);
     return impl_->ok;
 }
 
 bool WaveformStreamWriter::Finish() {
     if (impl_->finished)
         return impl_->ok;
-    if (impl_->consumed != impl_->layout.sample_count)
+    if (impl_->consumed != impl_->layout.sample_count || !impl_->CloseBucket())
         return false;
-    impl_->CloseBucket();
     for (std::uint32_t level = 0; level + 1 < impl_->levels.size(); ++level) {
         auto& state = impl_->levels[level];
         if (state.has_pending) {
@@ -433,13 +433,23 @@ bool WaveformStreamWriter::Publish(std::string& error, const std::function<bool(
 
 std::uint32_t WaveformStreamWriter::ReadBlock(std::uint32_t level, std::uint64_t first_bucket,
                                               std::uint32_t max_buckets, std::vector<WaveformPeak>& out) {
-    if (level >= impl_->levels.size() || first_bucket >= impl_->levels[level].written)
+    if (!impl_->ok || level >= impl_->levels.size())
         return 0;
-    const auto count =
-        static_cast<std::uint32_t>(std::min<std::uint64_t>(max_buckets, impl_->levels[level].written - first_bucket));
+    const auto& data = impl_->levels[level];
+    if (first_bucket >= data.ready)
+        return 0;
+    const auto count = static_cast<std::uint32_t>(std::min<std::uint64_t>(max_buckets, data.ready - first_bucket));
     std::vector<std::uint8_t> bytes(static_cast<std::size_t>(count) * kWaveformBucketBytes);
-    if (!impl_->writer->Read(impl_->layout.levels[level].offset + first_bucket * kWaveformBucketBytes, bytes))
+    const auto file_end = std::clamp(data.written, first_bucket, first_bucket + count);
+    const auto file_bytes = static_cast<std::size_t>(file_end - first_bucket) * kWaveformBucketBytes;
+    // Even a buffered read must respect retirement of the underlying writer.
+    if (!impl_->writer->Read(impl_->layout.levels[level].offset + first_bucket * kWaveformBucketBytes,
+                             std::span{bytes}.first(file_bytes)))
         return 0;
+    if (file_bytes < bytes.size()) {
+        const auto pending_offset = static_cast<std::size_t>(file_end - data.written) * kWaveformBucketBytes;
+        std::copy_n(data.bytes.data() + pending_offset, bytes.size() - file_bytes, bytes.data() + file_bytes);
+    }
     DecodeWaveformBuckets(bytes, out);
     return count;
 }
