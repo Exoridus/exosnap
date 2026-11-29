@@ -104,6 +104,10 @@ pub(super) fn close_present_app(ctx: &mut Context, mut app: App, verdict: Step) 
     // if the observation failed or the close guard refuses a normal quit.
     let disabled = app.call("diagnostics.setInDepth", json!({"enabled": false}));
     let closed = app.close_gracefully(secs(15.0));
+    if let Err(error) = &verdict {
+        ctx.evidence
+            .put("presentObservationError", format!("{error:?}"));
+    }
     if let Err(error) = &disabled {
         ctx.evidence.put("presentDisableError", error.to_string());
     }
@@ -111,10 +115,19 @@ pub(super) fn close_present_app(ctx: &mut Context, mut app: App, verdict: Step) 
         ctx.evidence
             .put("presentShutdownError", format!("{error:?}"));
     }
-    verdict?;
-    disabled?;
-    closed?;
-    Ok(())
+    final_present_verdict(
+        verdict,
+        disabled.map(drop).map_err(Stop::Infra),
+        closed.map(drop),
+    )
+}
+
+fn final_present_verdict(observation: Step, disabled: Step, closed: Step) -> Step {
+    match (observation, closed) {
+        (Err(error @ Stop::Fail(_)), _) => Err(error),
+        (_, Err(error @ Stop::Fail(_))) => Err(error),
+        (observation, closed) => observation.and(disabled).and(closed),
+    }
 }
 
 fn has_present_sample(present: &Value) -> bool {
@@ -135,11 +148,7 @@ fn select_product_present_source(app: &mut App) -> Step<u32> {
         .and_then(|window| window["title"].as_str())
         .filter(|title| !title.is_empty())
         .ok_or_else(|| Stop::infra("the product's main window has no targetable title"))?;
-    common::select_window(app, title).map_err(|_| {
-        Stop::unavailable(
-            "the product does not offer its own window as a capture target on this machine",
-        )
-    })?;
+    common::select_window(app, title)?;
     let pid = app.child.id();
     let selection = common::record_snapshot(app)?;
     infra_ensure!(
@@ -479,6 +488,29 @@ pub(crate) fn split_csv(line: &str) -> Step<Vec<String>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_product_shutdown_failure_overrides_an_unavailable_observation() {
+        let verdict = final_present_verdict(
+            Err(Stop::unavailable("named trace already in use")),
+            Ok(()),
+            Err(Stop::fail("app.quit refused")),
+        );
+        assert!(matches!(verdict, Err(Stop::Fail(detail)) if detail == "app.quit refused"));
+    }
+
+    #[test]
+    fn a_product_observation_failure_remains_the_primary_verdict() {
+        let verdict = final_present_verdict(
+            Err(Stop::fail("product emitted no measured mode")),
+            Ok(()),
+            Err(Stop::fail("app.quit refused")),
+        );
+        assert!(matches!(
+            verdict,
+            Err(Stop::Fail(detail)) if detail == "product emitted no measured mode"
+        ));
+    }
 
     #[test]
     fn present_release_gates_are_required_and_missing_tool_is_unavailable() {
