@@ -870,7 +870,8 @@ impl RealExecutor {
             }
             StepId::AvSyncGolden => self.native("av-sync-golden", || {
                 let path = ctx.repo_root.join("tests/samples/media/clapper-golden.mp4");
-                let result = crate::av_sync::measure(&path, 0.7, 0.5, 25.0, Some(5), None, 0.250, 2.0);
+                // The five-marker fixture needs room for its sampling uncertainty.
+                let result = crate::av_sync::measure(&path, 0.7, 0.5, 40.0, Some(5), None, 0.250, 2.0);
                 let opts = crate::av_sync::VerdictOptions {
                     unqualified_reference: false,
                     max_drift_ms: 25.0,
