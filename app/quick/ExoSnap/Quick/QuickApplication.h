@@ -173,7 +173,7 @@ class QuickApplication {
     // openEditorForCurrentRecording() the production completion path calls.
     // Explicit rather than relying on the open-editor-when-finished preference:
     // an automated gate must not silently pass or fail on a persisted user
-    // setting. Returns false when there is no completed recording to open.
+    // setting. Returns true if the completed recording opened or its import started.
     [[nodiscard]] bool openEditorForAutomation();
     // The gate openEditorForAutomation() applies, published so the control
     // channel's availableActions and its precondition read the same predicate

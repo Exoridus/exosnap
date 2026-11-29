@@ -636,6 +636,7 @@ QJsonObject QuickLiveVerifySource::PreviewSnapshot() const {
     json.insert(QStringLiteral("sourceName"), preview->sourceName());
     json.insert(QStringLiteral("statusText"), preview->statusText());
     json.insert(QStringLiteral("errorText"), preview->errorText());
+    json.insert(QStringLiteral("configuredFrameRate"), preview->previewFrameRate());
     json.insert(QStringLiteral("presentationRate"), preview->presentationRate());
     json.insert(QStringLiteral("sourceDeliveryRate"), preview->sourceDeliveryRate());
     json.insert(QStringLiteral("consumedFrames"), static_cast<double>(preview->consumedFrames()));

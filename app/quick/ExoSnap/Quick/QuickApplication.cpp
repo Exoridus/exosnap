@@ -7567,7 +7567,7 @@ bool QuickApplication::openEditorForAutomation() {
     if (!canOpenEditorForCurrentRecording())
         return false;
     openEditorForCurrentRecording();
-    return edit_session_adapter_.open();
+    return edit_session_adapter_.open() || edit_session_adapter_.importPending();
 }
 
 bool QuickApplication::canOpenEditor() const {

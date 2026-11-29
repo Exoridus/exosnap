@@ -5,6 +5,7 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 
 use super::common::{self, secs};
+use super::present::{close_present_app, observe_presents};
 use crate::capability::Capability;
 use crate::context::{App, Context};
 use crate::plan::Tier;
@@ -402,10 +403,15 @@ fn present_unelevated(ctx: &mut Context) -> Step {
         ));
     }
     let mut app = ctx.launch(&[])?;
-    app.call("diagnostics.setInDepth", json!({ "enabled": true }))?;
-    let env = app.call("environment.snapshot", json!({}))?;
-    let present = &env["present"];
-    ctx.evidence.put("present", present.clone());
+    let verdict = (|| {
+        let present = observe_presents(ctx, &mut app, secs(15.0), false)?;
+        ctx.evidence.put("present", present.clone());
+        judge_unelevated_present(&present)
+    })();
+    close_present_app(ctx, app, verdict)
+}
+
+fn judge_unelevated_present(present: &Value) -> Step {
     product_ensure!(
         present["optIn"] == true,
         "the opt-in did not take: {present}"
@@ -418,8 +424,11 @@ fn present_unelevated(ctx: &mut Context) -> Step {
         // This token held the trace right, so the sample is a measurement and
         // must carry the fields one has. Nothing is refused here.
         product_ensure!(
-            present["mode"].is_string(),
-            "an available present trace carries no measured mode: {present}"
+            present["mode"].is_string()
+                && present["presentCount"]
+                    .as_f64()
+                    .is_some_and(|count| count > 0.0),
+            "an open present trace carries no measured presents: {present}"
         );
     } else {
         // The trace was attempted and refused. The failure is named, and the
@@ -444,6 +453,28 @@ fn present_unelevated(ctx: &mut Context) -> Step {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_open_present_trace_without_samples_does_not_pass() {
+        let mut present = json!({
+            "optIn": true,
+            "elevated": false,
+            "available": true,
+            "mode": null,
+            "presentCount": null,
+        });
+        assert!(matches!(
+            judge_unelevated_present(&present),
+            Err(Stop::Fail(_))
+        ));
+        present["mode"] = json!("composed");
+        assert!(matches!(
+            judge_unelevated_present(&present),
+            Err(Stop::Fail(_))
+        ));
+        present["presentCount"] = json!(4);
+        judge_unelevated_present(&present).unwrap();
+    }
 
     fn window(style: &str, top_inset: i64, children: i64) -> Value {
         json!({"native": {
