@@ -407,15 +407,29 @@ pub fn select_display(app: &mut App, device: &str) -> Step {
 }
 
 pub fn select_window(app: &mut App, title: &str) -> Step {
+    select_window_target(
+        app,
+        json!({ "kind": "window", "titleFilter": title }),
+        &format!("'{title}'"),
+    )
+}
+
+pub fn select_window_by_hwnd(app: &mut App, hwnd: u64) -> Step {
+    select_window_target(
+        app,
+        json!({ "kind": "window", "hwnd": hwnd }),
+        &format!("with handle {hwnd}"),
+    )
+}
+
+fn select_window_target(app: &mut App, params: Value, description: &str) -> Step {
     let deadline = Instant::now() + secs(10.0);
     loop {
         // The target list refreshes on its own cadence; a window created a
         // moment ago may not be enumerated yet.
-        let answer = app.client.request(
-            "record.selectTarget",
-            json!({ "kind": "window", "titleFilter": title }),
-            secs(15.0),
-        )?;
+        let answer = app
+            .client
+            .request("record.selectTarget", params.clone(), secs(15.0))?;
         if let Ok(s) = &answer
             && s["selectedTargetIndex"].as_i64().unwrap_or(-1) >= 0
         {
@@ -423,7 +437,7 @@ pub fn select_window(app: &mut App, title: &str) -> Step {
         }
         if Instant::now() > deadline {
             return Err(Stop::infra(format!(
-                "the product never offered the window '{title}' as a target"
+                "the product never offered the window {description} as a target"
             )));
         }
         std::thread::sleep(Duration::from_millis(250));

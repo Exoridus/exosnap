@@ -155,7 +155,7 @@ class QuickApplication {
     // RecordPage::selectCaptureTargetForAutomation on the Widgets side, which is
     // what lets the frontend A/B benchmark put both frontends in the same state.
     [[nodiscard]] bool selectCaptureTargetForAutomation(exosnap::engine::CaptureTarget::Kind kind,
-                                                        const QString& title_filter);
+                                                        const QString& title_filter, quintptr hwnd = 0);
     // Automation only (Live Verify). Applies an exact physical-pixel region on
     // a monitor through the source picker's own mode switch and selectRegion()
     // path. `display_device` empty keeps the current monitor target; the rect is

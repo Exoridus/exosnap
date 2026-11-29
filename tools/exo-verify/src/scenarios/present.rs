@@ -21,7 +21,7 @@ pub fn scenarios() -> Vec<Scenario> {
             class: ScenarioClass::Contract,
             contract: "an elevated product process opens present diagnostics and classifies real decoded presents during a recording",
             lane: Lane::Hardware,
-            also: &[],
+            also: &[Lane::Preflight],
             tier: Tier::Required,
             requires: &[
                 Capability::Windows,
@@ -39,7 +39,7 @@ pub fn scenarios() -> Vec<Scenario> {
             class: ScenarioClass::Hardware,
             contract: "over a shared capture window, an independent PresentMon ETW capture attributed to this product process shows a present count, mode set and mode-transition activity that agree with what the product's own present diagnostics reported growing over the same window",
             lane: Lane::Hardware,
-            also: &[],
+            also: &[Lane::Preflight],
             tier: Tier::Required,
             requires: &[
                 Capability::Windows,
@@ -75,7 +75,7 @@ pub(super) fn observe_presents(
     if initial["available"] != true && initial["state"] != "stopped" {
         return Ok(initial);
     }
-    select_product_present_source(app)?;
+    select_product_present_source(ctx, app)?;
     // The unelevated Quick scenario can observe the live window without an
     // encoder. The elevated gate explicitly requires an active recording.
     if record {
@@ -137,25 +137,60 @@ fn has_present_sample(present: &Value) -> bool {
             .is_some_and(|count| count > 0.0)
 }
 
-fn select_product_present_source(app: &mut App) -> Step<u32> {
+fn select_product_present_source(ctx: &mut Context, app: &mut App) -> Step<u32> {
     // A display target follows the foreground process. Capture the product's
     // own D3D-rendered window to prove attribution to a known process.
+    let commands = app.call("ipc.describe", json!({}))?;
+    if !supports_exact_window_selection(&commands) {
+        return Err(Stop::unavailable(
+            "the recorder does not advertise exact HWND selection",
+        ));
+    }
     common::configure_exact(app, &[("app.hideWindowFromCapture", json!(false))])?;
-    let windows = app.call("windows.snapshot", json!({}))?;
-    let title = windows["windows"]
-        .as_array()
-        .and_then(|items| items.iter().find(|window| window["role"] == "main"))
-        .and_then(|window| window["title"].as_str())
-        .filter(|title| !title.is_empty())
-        .ok_or_else(|| Stop::infra("the product's main window has no targetable title"))?;
-    common::select_window(app, title)?;
     let pid = app.child.id();
-    let selection = common::record_snapshot(app)?;
+    let windows = app.call("windows.snapshot", json!({}))?;
+    let hwnd = recorder_main_hwnd(&windows, pid)
+        .ok_or_else(|| Stop::infra("the launched recorder has no valid main window handle"))?;
+    common::select_window_by_hwnd(app, hwnd)?;
+    let selected_pid = common::record_snapshot(app)?["presentAttributionPid"].as_u64();
+    ctx.evidence.put(
+        "presentSource",
+        json!({"expectedPid": pid, "hwnd": hwnd, "attributedPid": selected_pid}),
+    );
     infra_ensure!(
-        selection["presentAttributionPid"].as_f64() == Some(pid as f64),
-        "the selected capture target is not attributed to the product process {pid}: {selection}"
+        selected_pid == Some(u64::from(pid)),
+        "capture target attribution expected product process {pid}, observed {selected_pid:?}"
     );
     Ok(pid)
+}
+
+fn supports_exact_window_selection(description: &Value) -> bool {
+    description["commands"]
+        .as_array()
+        .and_then(|commands| {
+            commands
+                .iter()
+                .find(|command| command["name"] == "record.selectTarget")
+        })
+        .and_then(|command| command["parameters"].as_array())
+        .is_some_and(|parameters| {
+            parameters
+                .iter()
+                .any(|parameter| parameter["name"] == "hwnd")
+        })
+}
+
+fn recorder_main_hwnd(snapshot: &Value, pid: u32) -> Option<u64> {
+    let window = snapshot["windows"].as_array()?.iter().find(|window| {
+        window["role"] == "main" && window["processId"].as_f64() == Some(f64::from(pid))
+    })?;
+    if window["native"]["valid"] != true {
+        return None;
+    }
+    window["native"]["hwnd"]
+        .as_i64()
+        .filter(|hwnd| *hwnd > 0)
+        .map(|hwnd| hwnd as u64)
 }
 
 fn named_trace_conflict(present: &Value) -> bool {
@@ -188,7 +223,7 @@ fn run_independent_crosscheck(ctx: &mut Context, app: &mut App, presentmon: &Pat
     if named_trace_conflict(&initial) {
         return judge_elevated_present(&initial);
     }
-    let pid = select_product_present_source(app)?;
+    let pid = select_product_present_source(ctx, app)?;
     common::disable_recording_audio(app)?;
     common::start_recording(app)?;
     let before_present = app.call("environment.snapshot", json!({}))?["present"].clone();
@@ -488,6 +523,52 @@ pub(crate) fn split_csv(line: &str) -> Step<Vec<String>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exact_selection_requires_an_advertised_handle_parameter() {
+        let describe = |parameters| {
+            json!({ "commands": [
+            { "name": "record.selectTarget", "parameters": parameters }
+        ] })
+        };
+        assert!(!supports_exact_window_selection(&describe(json!([
+            {"name": "kind"}, {"name": "titleFilter"}
+        ]))));
+        assert!(supports_exact_window_selection(&describe(json!([
+            {"name": "kind"}, {"name": "titleFilter"}, {"name": "hwnd"}
+        ]))));
+    }
+
+    #[test]
+    fn main_window_handle_is_bound_to_the_launched_process() {
+        let windows = json!({ "windows": [
+            { "role": "main", "title": "ExoSnap", "processId": 8, "native": { "valid": true, "hwnd": 41 } },
+            { "role": "preview", "title": "ExoSnap", "processId": 9, "native": { "valid": true, "hwnd": 42 } },
+            { "role": "main", "title": "ExoSnap", "processId": 9, "native": { "valid": true, "hwnd": 43 } }
+        ] });
+        assert_eq!(recorder_main_hwnd(&windows, 9), Some(43));
+        assert_eq!(recorder_main_hwnd(&windows, 10), None);
+    }
+
+    #[test]
+    fn main_window_requires_a_valid_integer_handle() {
+        for hwnd in [
+            json!(0),
+            json!(-1),
+            json!(1.5),
+            json!("41"),
+            json!(u64::MAX),
+        ] {
+            let windows = json!({ "windows": [
+                { "role": "main", "processId": 9, "native": { "valid": true, "hwnd": hwnd } }
+            ] });
+            assert_eq!(recorder_main_hwnd(&windows, 9), None);
+        }
+        let windows = json!({ "windows": [
+            { "role": "main", "processId": 9, "native": { "valid": false, "hwnd": 41 } }
+        ] });
+        assert_eq!(recorder_main_hwnd(&windows, 9), None);
+    }
 
     #[test]
     fn a_product_shutdown_failure_overrides_an_unavailable_observation() {

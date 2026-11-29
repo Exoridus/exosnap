@@ -210,8 +210,9 @@ class LiveVerifySource {
     virtual bool MoveWindowToScreen(const QString& screen_name, QString* error) = 0;
 
     // Selects a capture target the way a source-picker click does.
-    // `kind` is "monitor" | "window"; `title_filter` is ignored for monitors.
-    virtual bool SelectRecordTarget(const QString& kind, const QString& title_filter, QString* error) = 0;
+    // A nonzero `hwnd` selects an exact live window instead of using `title_filter`.
+    virtual bool SelectRecordTarget(const QString& kind, const QString& title_filter, quintptr hwnd,
+                                    QString* error) = 0;
 
     // Applies an exact physical-pixel region on a monitor through the same
     // mode switch and selectRegion() path a source-picker region choice takes.

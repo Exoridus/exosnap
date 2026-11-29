@@ -75,7 +75,7 @@ class QuickLiveVerifySource final : public QObject, public live_verify::LiveVeri
     [[nodiscard]] QJsonObject SessionReport(const QString& recording_session_id) const override;
 
     bool MoveWindowToScreen(const QString& screen_name, QString* error) override;
-    bool SelectRecordTarget(const QString& kind, const QString& title_filter, QString* error) override;
+    bool SelectRecordTarget(const QString& kind, const QString& title_filter, quintptr hwnd, QString* error) override;
     bool SelectRecordRegion(const QString& display_device, int x, int y, int width, int height,
                             QString* error) override;
     bool OpenRegionSelector(const QString& display_device, QString* error) override;

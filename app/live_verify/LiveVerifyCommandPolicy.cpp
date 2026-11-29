@@ -718,7 +718,7 @@ const QVector<CommandDescriptor>& AllCommands() {
          true,
          Settle::Synchronous,
          {Param("kind", "enum", true, {QStringLiteral("monitor"), QStringLiteral("window")}),
-          Param("titleFilter", "string", false)},
+          Param("titleFilter", "string", false), Param("hwnd", "int", false)},
          &CanSelectTarget},
         // Region geometry without the selector gesture. `x`/`y`/`width`/`height`
         // are physical pixels relative to the monitor origin, the same contract
