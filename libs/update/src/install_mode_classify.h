@@ -6,6 +6,7 @@
 // worth testing and the registry read is the part that cannot be.
 
 #include <optional>
+#include <span>
 #include <string>
 
 #include <update/update_types.h>
@@ -48,6 +49,15 @@ struct InstallStamp {
                                               const std::wstring& running_exe_dir) noexcept;
 
 [[nodiscard]] DistributionContext ClassifyDistributionContext(const std::optional<InstallStamp>& stamp,
+                                                              const std::wstring& running_exe_dir,
+                                                              bool adjacent_scoop_metadata = false);
+
+// Records remain ordered by the caller's registry authority. An unrelated
+// record must not hide a later path match or lend it distribution ownership.
+[[nodiscard]] const InstallStamp* MatchInstallStamp(std::span<const InstallStamp> stamps,
+                                                    const std::wstring& directory);
+
+[[nodiscard]] DistributionContext ClassifyDistributionContext(std::span<const InstallStamp> stamps,
                                                               const std::wstring& running_exe_dir,
                                                               bool adjacent_scoop_metadata = false);
 

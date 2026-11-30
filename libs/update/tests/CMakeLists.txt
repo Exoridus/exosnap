@@ -55,6 +55,18 @@ exosnap_add_gtest(
 )
 
 exosnap_add_gtest(
+    NAME    test_install_record_selection
+    SOURCES test_install_record_selection.cpp
+    LIBRARIES exosnap::update
+)
+
+exosnap_add_gtest(
+    NAME    test_install_registry
+    SOURCES test_install_registry.cpp
+    LIBRARIES exosnap::update
+)
+
+exosnap_add_gtest(
     NAME    test_release_locator
     SOURCES test_release_locator.cpp
     LIBRARIES exosnap::update

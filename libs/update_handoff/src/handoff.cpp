@@ -272,10 +272,11 @@ InstallContextRejection ValidateInstallContext(const InstallContextFacts& facts)
     // make "0.9.0-rc1" and "0.9.0-beta1" interchangeable here.
     if (facts.executable_product_version != facts.claimed_current_version)
         return InstallContextRejection::VersionMismatch;
-    // Installed mode has a second, independent record of where the installation
-    // is. When Windows kept one, the document has to agree with it.
-    if (facts.install_mode == InstallMode::Installed && !facts.registry_install_dir.isEmpty() &&
-        CanonicalDir(facts.registry_install_dir) != CanonicalDir(facts.install_dir))
+    // Installed mode requires an independent, matching registration. A failed
+    // path lookup must not turn a different installation into absent evidence.
+    if (facts.install_mode == InstallMode::Installed &&
+        (facts.registry_install_dir.isEmpty() ||
+         CanonicalDir(facts.registry_install_dir) != CanonicalDir(facts.install_dir)))
         return InstallContextRejection::RegistryMismatch;
     return InstallContextRejection::None;
 }
@@ -300,7 +301,8 @@ InstallContextRejection ValidateInstallContextOnDisk(const UpdateHandoff& handof
     }
 
     if (handoff.install_mode == InstallMode::Installed) {
-        if (const std::optional<std::wstring> recorded = exosnap::update::ReadInstallPath();
+        if (const std::optional<std::wstring> recorded =
+                exosnap::update::ReadInstallPath(handoff.install_dir.toStdWString());
             recorded.has_value() && !recorded->empty())
             facts.registry_install_dir = QString::fromStdWString(*recorded);
     }

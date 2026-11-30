@@ -1,6 +1,7 @@
 #include "install_mode_classify.h"
 
 #include <optional>
+#include <span>
 #include <string>
 #include <update/update_types.h>
 
@@ -52,10 +53,25 @@ DistributionOwner InstalledOwner(const std::optional<std::wstring>& marker) noex
 
 DistributionContext ClassifyDistributionContext(const std::optional<InstallStamp>& stamp,
                                                 const std::wstring& running_exe_dir, bool adjacent_scoop_metadata) {
-    if (stamp && !stamp->install_dir.empty() && !running_exe_dir.empty() &&
-        NormalizeDirForCompare(stamp->install_dir) == NormalizeDirForCompare(running_exe_dir)) {
-        return {InstallMode::Installed, InstalledOwner(stamp->distribution_owner)};
+    const auto stamps = stamp ? std::span<const InstallStamp>(&*stamp, 1) : std::span<const InstallStamp>{};
+    return ClassifyDistributionContext(stamps, running_exe_dir, adjacent_scoop_metadata);
+}
+
+const InstallStamp* MatchInstallStamp(std::span<const InstallStamp> stamps, const std::wstring& directory) {
+    const auto normalized_directory = NormalizeDirForCompare(directory);
+    if (normalized_directory.empty())
+        return nullptr;
+    for (const auto& stamp : stamps) {
+        if (!stamp.install_dir.empty() && NormalizeDirForCompare(stamp.install_dir) == normalized_directory)
+            return &stamp;
     }
+    return nullptr;
+}
+
+DistributionContext ClassifyDistributionContext(std::span<const InstallStamp> stamps,
+                                                const std::wstring& running_exe_dir, bool adjacent_scoop_metadata) {
+    if (const auto* stamp = MatchInstallStamp(stamps, running_exe_dir))
+        return {InstallMode::Installed, InstalledOwner(stamp->distribution_owner)};
     const auto owner = adjacent_scoop_metadata || HasScoopLayout(running_exe_dir) ? DistributionOwner::Scoop
                                                                                   : DistributionOwner::Direct;
     return {InstallMode::Portable, owner};

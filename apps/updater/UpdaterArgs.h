@@ -96,8 +96,8 @@ struct ManualContext {
 };
 
 // Pure derivation of the manual-mode context from what the machine reports.
-// `registry_install_path` is ReadInstallPath()'s answer ("" when unset),
-// `exe_dir` this process's own directory. Installed mode trusts the registry
+// `registry_install_path` is ReadInstallPath(exe_dir)'s answer ("" when unset),
+// `exe_dir` this process's resolved package root. Installed mode trusts the registry
 // path and only falls back to `exe_dir` when the registry says nothing;
 // portable mode uses `exe_dir`, which is the install directory exactly because
 // a manual start is not a staged handoff copy.

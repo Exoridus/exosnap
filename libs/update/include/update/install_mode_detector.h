@@ -19,8 +19,10 @@ namespace exosnap::update {
 // Reports only the physical installation axis of DetectDistributionContext().
 [[nodiscard]] InstallMode DetectInstallMode() noexcept;
 
-// Reads InstallPath (REG_SZ) from Software\ExoSnap, then the legacy
-// Software\Codexo\ExoSnap key. HKLM precedes HKCU. Missing values return nullopt.
-[[nodiscard]] std::optional<std::wstring> ReadInstallPath();
+// A supplied directory selects only a complete, path-matched installation record
+// after resolving its package root. HKLM precedes HKCU; each hive prefers the
+// current key over the legacy key. No match returns nullopt. An empty directory
+// retains the global InstallPath discovery used by startup recovery.
+[[nodiscard]] std::optional<std::wstring> ReadInstallPath(const std::wstring& matching_directory = {});
 
 } // namespace exosnap::update

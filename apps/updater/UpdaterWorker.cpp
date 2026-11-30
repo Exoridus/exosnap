@@ -1077,13 +1077,13 @@ bool UpdaterWorker::runVerify() {
     } else {
         // The MSI stamps [INSTALLFOLDER] (may carry a trailing backslash --
         // MakeSwapPlan normalises it) into the registry post-install.
-        const std::wstring install_dir = ReadInstallPath().value_or(args_.install_dir.toStdWString());
-        if (install_dir.empty()) {
+        const auto install_dir = ReadInstallPath(args_.install_dir.toStdWString());
+        if (!install_dir || install_dir->empty()) {
             emit failed(FailureCase::VerifyInstallFailedMsi,
                         QStringLiteral("The installer did not record an install location.")); // B3-MSI
             return false;
         }
-        const exosnap::update::SwapPlan msi_plan = MakeSwapPlan(install_dir, manifest_.version);
+        const exosnap::update::SwapPlan msi_plan = MakeSwapPlan(*install_dir, manifest_.version);
         if (!VerifyInstalledVersion(msi_plan)) {
             emit failed(FailureCase::VerifyInstallFailedMsi, QString()); // B3-MSI
             return false;
