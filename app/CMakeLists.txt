@@ -995,6 +995,7 @@ target_include_directories(present_provider_tests PRIVATE ${CMAKE_CURRENT_SOURCE
 if(EXOSNAP_WITH_PRESENTMON)
     target_compile_definitions(present_provider_tests PRIVATE EXOSNAP_HAS_PRESENTMON)
     target_link_libraries(present_provider_tests PRIVATE PresentMon::consumer)
+    target_sources(present_provider_tests PRIVATE tests/test_present_process_events.cpp)
 endif()
 
 # Wave D: the app -> engine present overlay. Pure mapping; needs exosnap_engine for
