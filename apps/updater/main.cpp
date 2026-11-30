@@ -385,13 +385,13 @@ QString AcceptHandoff(const QString& path, UpdaterArgs* args, const UpdaterComma
 // Everything a manual start has to work out for itself, because no launcher told
 // it: which install this is, where it lives, and what version is actually there.
 void FillManualContext(UpdaterArgs& args) {
-    const auto package_directory =
-        exosnap::update::PackageRootForExecutableDirectory(QCoreApplication::applicationDirPath().toStdWString());
+    const auto updater_directory = QCoreApplication::applicationDirPath();
+    const auto package_directory = exosnap::update::PackageRootForExecutableDirectory(updater_directory.toStdWString());
     const auto registry_path = exosnap::update::ReadInstallPath(package_directory);
     const ManualContext context =
         ResolveManualContext(exosnap::update::DetectDistributionContext(package_directory).install_mode,
                              registry_path.has_value() ? QString::fromStdWString(*registry_path) : QString(),
-                             QString::fromStdWString(package_directory));
+                             updater_directory, QString::fromStdWString(package_directory));
     args.install_mode = context.install_mode;
     args.install_dir = context.install_dir;
     args.current_version = ReadInstalledVersion(context.install_dir);

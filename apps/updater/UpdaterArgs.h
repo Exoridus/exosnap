@@ -96,13 +96,15 @@ struct ManualContext {
 };
 
 // Pure derivation of the manual-mode context from what the machine reports.
-// `registry_install_path` is ReadInstallPath(exe_dir)'s answer ("" when unset),
-// `exe_dir` this process's resolved package root. Installed mode trusts the registry
-// path and only falls back to `exe_dir` when the registry says nothing;
-// portable mode uses `exe_dir`, which is the install directory exactly because
-// a manual start is not a staged handoff copy.
+// `registry_install_path` is the matching package-root registration ("" when
+// unset). Keep this process's actual directory separate from its package root:
+// Installed mode uses the registry path or package-root fallback; Portable
+// updates/version checks target the actual updater directory. For a deployed
+// portable tree that is runtime/, leaving the launcher, marker and data outside
+// the transaction. A legacy flat portable tree uses its own root unchanged.
 [[nodiscard]] ManualContext ResolveManualContext(exosnap::update::InstallMode detected,
-                                                 const QString& registry_install_path, const QString& exe_dir);
+                                                 const QString& registry_install_path, const QString& updater_directory,
+                                                 const QString& package_directory);
 
 // Whether this run may contact the update feed at all. The official-build gate
 // is an update-check POLICY (update_checker.h) and it applies to whoever does
