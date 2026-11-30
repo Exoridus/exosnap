@@ -6674,6 +6674,142 @@ bool WaitForMediaCondition(const std::function<bool()>& done) {
     return done();
 }
 
+TEST(EditProjectSession, ReopeningRequiresOriginalBytesAndSupportsExplicitRelink) {
+    EnsureApplication();
+    QTemporaryDir directory;
+    ASSERT_TRUE(directory.isValid());
+    const auto original = directory.filePath(QStringLiteral("original.mkv"));
+    const auto source = directory.filePath(QStringLiteral("recording.mkv"));
+    const auto second_source = directory.filePath(QStringLiteral("second-recording.mkv"));
+    const auto project = QUrl::fromLocalFile(directory.filePath(QStringLiteral("edited.exoproj")));
+    std::string error;
+    ASSERT_TRUE(visual_tests::WriteEditVisualAudioFixture(std::filesystem::path(original.toStdWString()), 17, error))
+        << error;
+    ASSERT_TRUE(
+        visual_tests::WriteEditVisualAudioFixture(std::filesystem::path(second_source.toStdWString()), 18, error))
+        << error;
+    ASSERT_TRUE(QFile::copy(original, source));
+    edit::Id asset = 0;
+    edit::Id second_asset = 0;
+    std::map<edit::Id, std::array<uint8_t, 32>> identities;
+    std::vector<edit::Clip> clips;
+    {
+        EditSessionAdapter session;
+        EditSessionAdapterTestPeer::initializeRecovery(session, directory.path());
+        session.importMediaBatch({QUrl::fromLocalFile(source), QUrl::fromLocalFile(second_source)}, true);
+        ASSERT_TRUE(WaitForMediaCondition([&] { return !session.importPending(); }));
+        ASSERT_EQ(session.workspace().assets().size(), 2U);
+        asset = session.workspace().assets().front().id;
+        second_asset = session.workspace().assets().back().id;
+        ASSERT_EQ(session.workspace().asset(asset)->path, source.toStdWString());
+        ASSERT_EQ(session.workspace().asset(second_asset)->path, second_source.toStdWString());
+        ASSERT_TRUE(
+            WaitForMediaCondition([&] { return session.sourceProof(asset) && session.sourceProof(second_asset); }));
+        for (const auto id : {asset, second_asset})
+            identities.emplace(id, session.sourceProof(id)->Identity().sha256);
+        clips = session.workspace().clips();
+        ASSERT_EQ(clips.size(), 4U);
+        for (const auto id : {asset, second_asset})
+            ASSERT_EQ(std::count_if(clips.begin(), clips.end(), [&](const auto& clip) { return clip.asset == id; }), 2);
+        session.saveProject(project);
+        ASSERT_TRUE(EditSessionAdapterTestPeer::finishProjectIo(session));
+        ASSERT_EQ(session.projectPath(), project.toLocalFile());
+        ASSERT_FALSE(session.projectDirty());
+    }
+    {
+        EditSessionAdapter session;
+        EditSessionAdapterTestPeer::initializeRecovery(session, directory.path());
+        session.openProject(project);
+        ASSERT_TRUE(EditSessionAdapterTestPeer::finishProjectIo(session));
+        ASSERT_EQ(session.projectPath(), project.toLocalFile());
+        EXPECT_FALSE(session.projectBusy());
+        EXPECT_FALSE(session.projectDirty());
+        EXPECT_EQ(session.workspace().clips(), clips);
+        for (const auto& [id, identity] : identities) {
+            ASSERT_NE(session.workspace().asset(id), nullptr);
+            EXPECT_EQ(session.workspace().asset(id)->state, edit::AssetState::Available);
+            ASSERT_TRUE(session.sourceProof(id));
+            EXPECT_EQ(session.sourceProof(id)->Identity().sha256, identity);
+            EXPECT_TRUE(session.sourceAccess(id));
+            EXPECT_TRUE(session.sourceMetadata(id));
+        }
+    }
+
+    // Both sessions must release their read capabilities before replacing bytes.
+    ASSERT_TRUE(QFile::remove(source));
+    ASSERT_TRUE(visual_tests::WriteEditVisualAudioFixture(std::filesystem::path(source.toStdWString()), 19, error))
+        << error;
+    EditSessionAdapter session;
+    EditSessionAdapterTestPeer::initializeRecovery(session, directory.path());
+    session.openProject(project);
+    ASSERT_TRUE(EditSessionAdapterTestPeer::finishProjectIo(session));
+    ASSERT_EQ(session.projectPath(), project.toLocalFile());
+    EXPECT_FALSE(session.projectBusy());
+    EXPECT_FALSE(session.projectDirty());
+    EXPECT_EQ(session.workspace().clips(), clips);
+    ASSERT_NE(session.workspace().asset(asset), nullptr);
+    EXPECT_EQ(session.workspace().asset(asset)->state, edit::AssetState::Missing);
+    EXPECT_FALSE(session.sourceProof(asset));
+    EXPECT_FALSE(session.sourceAccess(asset));
+    EXPECT_FALSE(session.sourceMetadata(asset));
+    ASSERT_NE(session.workspace().asset(second_asset), nullptr);
+    EXPECT_EQ(session.workspace().asset(second_asset)->state, edit::AssetState::Available);
+    ASSERT_TRUE(session.sourceProof(second_asset));
+    EXPECT_EQ(session.sourceProof(second_asset)->Identity().sha256, identities.at(second_asset));
+    const auto second_proof = session.sourceProof(second_asset);
+    const auto second_access = session.sourceAccess(second_asset);
+    const auto second_metadata = session.sourceMetadata(second_asset);
+    ASSERT_TRUE(second_access);
+    ASSERT_TRUE(second_metadata);
+    const auto revision = session.workspace().revision();
+    session.beginSourceReplacement(asset, QUrl::fromLocalFile(original));
+    ASSERT_TRUE(WaitForMediaCondition([&] {
+        return session.sourceReplacement().value(QStringLiteral("canApply")).toBool();
+    })) << session.sourceReplacement().value(QStringLiteral("reason")).toString().toStdString();
+    EXPECT_FALSE(session.sourceReplacement().value(QStringLiteral("adoptChangedBytes")).toBool());
+    EXPECT_EQ(session.workspace().revision(), revision);
+    EXPECT_EQ(session.workspace().clips(), clips);
+    EXPECT_EQ(session.workspace().asset(asset)->path, source.toStdWString());
+    EXPECT_FALSE(session.sourceProof(asset));
+    EXPECT_FALSE(session.sourceAccess(asset));
+    EXPECT_FALSE(session.projectDirty());
+    ASSERT_TRUE(session.applySourceReplacement());
+    ASSERT_TRUE(WaitForMediaCondition([&] {
+        return !session.sourceReplacement().value(QStringLiteral("active")).toBool();
+    })) << session.sourceReplacement().value(QStringLiteral("reason")).toString().toStdString();
+    EXPECT_EQ(session.workspace().revision(), revision + 1);
+    ASSERT_NE(session.workspace().asset(asset), nullptr);
+    EXPECT_EQ(session.workspace().asset(asset)->path, original.toStdWString());
+    EXPECT_EQ(session.workspace().asset(asset)->state, edit::AssetState::Available);
+    ASSERT_TRUE(session.sourceProof(asset));
+    EXPECT_EQ(session.sourceProof(asset)->Identity().sha256, identities.at(asset));
+    EXPECT_TRUE(session.sourceAccess(asset));
+    const auto metadata = session.sourceMetadata(asset);
+    ASSERT_TRUE(metadata);
+    EXPECT_EQ(session.sourceProof(second_asset), second_proof);
+    EXPECT_EQ(session.sourceAccess(second_asset), second_access);
+    EXPECT_EQ(session.sourceMetadata(second_asset), second_metadata);
+    ASSERT_NE(session.workspace().asset(second_asset), nullptr);
+    EXPECT_EQ(session.workspace().asset(second_asset)->path, second_source.toStdWString());
+    EXPECT_EQ(session.workspace().asset(second_asset)->state, edit::AssetState::Available);
+    auto relinked = session.workspace().clips();
+    ASSERT_EQ(relinked.size(), clips.size());
+    for (size_t i = 0; i < clips.size(); ++i)
+        if (relinked[i].asset == asset) {
+            ASSERT_TRUE(relinked[i].stream && clips[i].stream);
+            EXPECT_TRUE(std::any_of(metadata->audio_metadata.actual_tracks.begin(),
+                                    metadata->audio_metadata.actual_tracks.end(), [&](const auto& track) {
+                                        return track.track_id == relinked[i].stream->stream_identity &&
+                                               track.stream_index.value == relinked[i].stream->container_index;
+                                    }));
+            // Relinking may rebind the probed stream UUID, but no authored clip data.
+            relinked[i].stream->stream_identity = clips[i].stream->stream_identity;
+        }
+    EXPECT_EQ(relinked, clips);
+    EXPECT_TRUE(session.projectDirty());
+    EXPECT_TRUE(session.canUndo());
+}
+
 TEST(EditSourceReplacementAdapter, IdenticalBytesRelinkWithoutAdoptionAndSpecialPathsStayExact) {
     EnsureApplication();
     const auto fixtures = qEnvironmentVariable("EXOSNAP_EDIT_RENDER_FIXTURES");
