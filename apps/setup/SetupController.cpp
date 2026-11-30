@@ -32,12 +32,16 @@ void SetupController::receive(const SetupEvent& event) {
             break;
         }
         installed_ = event.installed;
+        machine_scope_ = event.machine_scope;
+        runtime_required_ = event.runtime_required;
+        if (event.text && *event.text)
+            install_path_ = QString::fromWCharArray(event.text);
         installed_version_ = QString::fromWCharArray(event.version ? event.version : L"");
         page_ = passive_               ? QStringLiteral("applying")
                 : !installed_          ? QStringLiteral("install")
                 : uninstall_requested_ ? QStringLiteral("uninstall")
                                        : QStringLiteral("manage");
-        if (repair_requested_ && installed_ && !passive_) {
+        if (repair_requested_ && installed_ && !passive_ && !runtime_required_) {
             begin(SetupAction::Repair);
         }
         break;
@@ -67,12 +71,13 @@ void SetupController::receive(const SetupEvent& event) {
         break;
     case SetupEventKind::Completed:
         exit_code_ = ExitCode(event.status);
+        data_cleanup_failed_ = event.data_cleanup_failed;
         can_cancel_ = false;
         restart_pending_ = event.restart_required;
         if ((event.restart_required && exit_code_ == 0) || exit_code_ == 3010U || exit_code_ == 1641U) {
             exit_code_ = 3010U;
             page_ = QStringLiteral("restart");
-        } else if (exit_code_ == 1602U && !files_in_use_) {
+        } else if ((exit_code_ == 1602U || exit_code_ == 1223U) && !files_in_use_) {
             page_ = QStringLiteral("cancelled");
         } else {
             page_ = exit_code_ == 0 ? QStringLiteral("success") : QStringLiteral("failure");
@@ -114,6 +119,15 @@ bool SetupController::desktopShortcut() const {
 bool SetupController::removeUserData() const {
     return remove_user_data_;
 }
+bool SetupController::canRemoveUserData() const {
+    return can_remove_user_data_;
+}
+void SetupController::setCanRemoveUserData(bool enabled) {
+    can_remove_user_data_ = enabled;
+    if (!enabled)
+        remove_user_data_ = false;
+    emit changed();
+}
 bool SetupController::cancelConfirmationVisible() const {
     return cancel_confirmation_;
 }
@@ -123,6 +137,9 @@ qreal SetupController::progress() const {
 bool SetupController::decision() const {
     return !passive_ && (page_ == QStringLiteral("install") || page_ == QStringLiteral("manage") ||
                          page_ == QStringLiteral("uninstall"));
+}
+bool SetupController::elevationRequired() const {
+    return decision() && (machine_scope_ || (runtime_required_ && page_ != QStringLiteral("uninstall")));
 }
 bool SetupController::closeEnabled() const {
     return !passive_ && page_ != QStringLiteral("detecting") &&
@@ -161,8 +178,18 @@ QString SetupController::headline() const {
     return tr("Checking installation");
 }
 QString SetupController::description() const {
-    if (page_ == QStringLiteral("install"))
-        return tr("For everyone on this computer. Everything Setup needs is included.");
+    if (page_ == QStringLiteral("success") && data_cleanup_failed_)
+        return tr("ExoSnap was removed, but some local data could not be deleted. Your recordings and exported files "
+                  "were kept.");
+    if (page_ == QStringLiteral("install") || (page_ == QStringLiteral("manage") && runtime_required_)) {
+        auto description = machine_scope_ ? tr("For everyone on this computer.") : tr("For your Windows account.");
+        if (runtime_required_)
+            description += QStringLiteral(" ") + tr("The included Microsoft Visual C++ Runtime requires administrator "
+                                                    "approval before ExoSnap can be installed.");
+        if (!machine_scope_ && !installed_ && installed_version_.isEmpty())
+            description += QStringLiteral(" ") + tr("For all users, run the separate Setup-AllUsers.exe download.");
+        return description;
+    }
     if (page_ == QStringLiteral("uninstall"))
         return tr(
             "Removes the app, its Start menu entry and its shortcut. Recordings and exported files are never touched.");
@@ -187,7 +214,8 @@ QString SetupController::description() const {
     if (page_ == QStringLiteral("restart"))
         return tr("Restart Windows to complete the operation.");
     if (page_ == QStringLiteral("cancelled"))
-        return tr("Setup stopped. Recordings and exported files were kept.");
+        return exit_code_ == 1223U ? tr("Administrator approval was declined. Setup stopped.")
+                                   : tr("Setup stopped. Recordings and exported files were kept.");
     if (page_ == QStringLiteral("failure") && files_in_use_)
         return tr("Close ExoSnap and any apps using its files, then try Setup again.");
     if (page_ == QStringLiteral("failure"))
@@ -238,7 +266,7 @@ void SetupController::setDesktopShortcut(bool enabled) {
     }
 }
 void SetupController::setRemoveUserData(bool enabled) {
-    if (page_ == QStringLiteral("uninstall") && remove_user_data_ != enabled) {
+    if (page_ == QStringLiteral("uninstall") && can_remove_user_data_ && remove_user_data_ != enabled) {
         remove_user_data_ = enabled;
         emit changed();
     }

@@ -160,13 +160,22 @@ std::vector<ReleaseNote> CollectAllReleaseNotesForChannel(std::string_view relea
     return CollectNotesMatching(releases_json, channel, [](const SemVer&) { return true; });
 }
 
-const PackageEntry* SelectPackage(const UpdateManifest& m, InstallMode mode) {
+const PackageEntry* SelectPackage(const UpdateManifest& m, InstallMode mode, MsiInstallScope scope) {
+    if (mode == InstallMode::Installed && scope == MsiInstallScope::User)
+        return m.user_installer ? &*m.user_installer : nullptr;
     const PackageKind want = (mode == InstallMode::Installed) ? PackageKind::Installer : PackageKind::Portable;
     for (const auto& pkg : m.packages) {
         if (pkg.kind == want)
             return &pkg;
     }
     return nullptr;
+}
+
+const PackageEntry* SelectSetupManagedPackage(const UpdateManifest& manifest, MsiInstallScope scope, bool repair) {
+    if (repair)
+        return SelectPackage(manifest, InstallMode::Installed, scope);
+    const auto& setup = scope == MsiInstallScope::Machine ? manifest.machine_setup : manifest.user_setup;
+    return setup ? &*setup : nullptr;
 }
 
 } // namespace exosnap::update

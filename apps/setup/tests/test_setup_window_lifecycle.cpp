@@ -2,6 +2,7 @@
 
 #include <QProcess>
 #include <QProcessEnvironment>
+#include <QRegularExpression>
 
 #include "SetupPreviewPath.h"
 
@@ -26,7 +27,11 @@ TEST(SetupWindowLifecycleTest, NativeWindowResizesAfterDetectionWithoutTakingFoc
         const QByteArray errors = process.readAllStandardError();
         ASSERT_EQ(process.exitCode(), 0) << errors.constData();
         const QByteArray trace = process.readAllStandardOutput();
-        EXPECT_TRUE(trace.contains("decision 480x300 min=300 max=300 focused=0")) << trace.constData();
+        const auto decision = QRegularExpression(QStringLiteral("decision 480x(\\d+) min=\\1 max=\\1 focused=0"))
+                                  .match(QString::fromUtf8(trace));
+        ASSERT_TRUE(decision.hasMatch()) << trace.constData();
+        EXPECT_GE(decision.captured(1).toInt(), 300);
+        EXPECT_LE(decision.captured(1).toInt(), 480);
         EXPECT_TRUE(trace.contains("applying 480x176 min=176 max=176 focused=0")) << trace.constData();
         EXPECT_TRUE(trace.contains("success 480x176 min=176 max=176 focused=0")) << trace.constData();
     }

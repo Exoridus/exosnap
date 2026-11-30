@@ -1,3 +1,4 @@
+#include <cstdint>
 #include <gtest/gtest.h>
 
 #include "SetupController.h"
@@ -15,6 +16,14 @@ SetupEvent Detected(bool installed = false) {
 
 } // namespace
 
+TEST(SetupInstallPath, LegacyCustomDirectoryBelongsToTheMachineScopeOnly) {
+    EXPECT_EQ(RegisteredSetupPath(true, L"", L"", L"D:\\Legacy"), L"D:\\Legacy");
+    EXPECT_EQ(RegisteredSetupPath(true, L"", L"E:\\Current", L"D:\\Legacy"), L"E:\\Current");
+    EXPECT_EQ(RegisteredSetupPath(false, L"F:\\User", L"", L"D:\\Legacy"), L"F:\\User");
+    EXPECT_TRUE(RegisteredSetupPath(false, L"", L"", L"D:\\Legacy").empty());
+    EXPECT_EQ(RegisteredSetupPath(false, L"", L"E:\\Machine", L"D:\\Legacy", L"F:\\LegacyUser"), L"F:\\LegacyUser");
+}
+
 TEST(SetupControllerTest, FreshInstallHasFixedPathAndOptInShortcut) {
     SetupController controller("0.11.0", "C:/Program Files/ExoSnap");
     controller.receive(Detected());
@@ -23,6 +32,79 @@ TEST(SetupControllerTest, FreshInstallHasFixedPathAndOptInShortcut) {
     EXPECT_FALSE(controller.desktopShortcut());
     EXPECT_FALSE(controller.removeUserData());
     EXPECT_EQ(controller.primaryText(), "Install");
+}
+
+TEST(SetupControllerTest, ExplainsScopeRuntimeAndDeniedConsent) {
+    SetupController controller("0.12.0", "initial");
+    SetupEvent detected = Detected();
+    detected.text = L"D:\\Apps\\ExoSnap";
+    controller.receive(detected);
+    EXPECT_EQ(controller.installPath(), "D:\\Apps\\ExoSnap");
+    EXPECT_TRUE(controller.description().contains("your Windows account"));
+    EXPECT_FALSE(controller.description().contains("administrator"));
+    EXPECT_TRUE(controller.description().contains("Setup-AllUsers.exe"));
+    detected.machine_scope = true;
+    detected.runtime_required = true;
+    controller.receive(detected);
+    EXPECT_TRUE(controller.description().contains("everyone"));
+    EXPECT_TRUE(controller.description().contains("administrator approval"));
+    EXPECT_FALSE(controller.description().contains("Setup-AllUsers.exe"));
+    SetupEvent cancelled{SetupEventKind::Completed};
+    cancelled.status = static_cast<std::int32_t>(0x800704C7U);
+    controller.receive(cancelled);
+    EXPECT_EQ(controller.page(), "cancelled");
+    EXPECT_TRUE(controller.description().contains("declined"));
+}
+
+TEST(SetupControllerTest, DataRemovalCannotBeRequestedFromAnElevatedHost) {
+    SetupController controller("0.12.0", "C:/Program Files/ExoSnap");
+    controller.receive(Detected(true));
+    controller.chooseUninstall();
+    controller.setRemoveUserData(true);
+    ASSERT_TRUE(controller.removeUserData());
+    controller.setCanRemoveUserData(false);
+    EXPECT_FALSE(controller.canRemoveUserData());
+    EXPECT_FALSE(controller.removeUserData());
+    controller.setRemoveUserData(true);
+    EXPECT_FALSE(controller.removeUserData());
+}
+
+TEST(SetupControllerTest, ElevationIndicatorFollowsScopePrerequisiteAndOperation) {
+    SetupController controller("0.12.0", "D:/Apps/ExoSnap");
+    auto event = Detected();
+    controller.receive(event);
+    EXPECT_FALSE(controller.elevationRequired());
+    event.runtime_required = true;
+    controller.receive(event);
+    EXPECT_TRUE(controller.elevationRequired());
+    event.installed = true;
+    controller.receive(event);
+    controller.chooseUninstall();
+    EXPECT_FALSE(controller.elevationRequired());
+    event.machine_scope = true;
+    controller.receive(event);
+    controller.chooseUninstall();
+    EXPECT_TRUE(controller.elevationRequired());
+    controller.activatePrimary();
+    EXPECT_FALSE(controller.elevationRequired());
+}
+
+TEST(SetupControllerTest, SuccessfulUninstallDoesNotClaimFailedDataCleanupSucceeded) {
+    SetupController controller("0.12.0", "C:/Program Files/ExoSnap");
+    controller.receive(Detected(true));
+    controller.chooseUninstall();
+    controller.activatePrimary();
+    SetupEvent completed{SetupEventKind::Completed};
+    completed.data_cleanup_failed = true;
+    controller.receive(completed);
+    EXPECT_EQ(controller.page(), "success");
+    EXPECT_TRUE(controller.description().contains("could not be deleted"));
+}
+
+TEST(SetupControllerTest, MaintenanceDoesNotOfferAnotherInstallationScope) {
+    SetupController controller("0.12.0", "D:/Apps/ExoSnap");
+    controller.receive(Detected(true));
+    EXPECT_FALSE(controller.description().contains("Setup-AllUsers.exe"));
 }
 
 TEST(SetupControllerTest, ExistingInstallOpensManageAndKeepsDataByDefault) {

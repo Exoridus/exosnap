@@ -3,6 +3,7 @@ PackageIdentifier: Codexo.ExoSnap
 PackageVersion: 0.11.0
 InstallerType: wix
 Scope: machine
+ElevationRequirement: elevationRequired
 InstallerSwitches:
   Custom: EXOSNAP_DISTRIBUTION_OWNER=winget
 InstallModes:

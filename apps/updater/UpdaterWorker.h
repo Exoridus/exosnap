@@ -17,10 +17,13 @@
 #include <QString>
 #include <atomic>
 #include <chrono>
+#include <functional>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 
+#include <update/install_mode_detector.h>
 #include <update/release_locator.h>
 #include <update/swap_engine.h>
 #include <update/update_types.h>
@@ -82,6 +85,10 @@ namespace exosnap::updater {
 [[nodiscard]] std::wstring BuildMsiexecParams(const std::wstring& msi_path, bool verification_reinstall,
                                               bool repair = false);
 
+// The authenticated MSI must identify the same registered product, scope and destination.
+[[nodiscard]] bool MatchesRegisteredMsi(const std::wstring& package, exosnap::update::MsiInstallScope scope,
+                                        const std::wstring& directory);
+
 // Terminal meaning of an msiexec process exit code for the silent
 // (/qn /norestart) install this app performs.
 enum class MsiExitClass {
@@ -123,15 +130,16 @@ void ClosePackageLock(void* handle) noexcept;
 // -- polled at a fixed short interval rather than a single infinite wait.
 // Returns true only when the handle was actually observed signaled (the caller
 // may then read GetExitCodeProcess); false means the wait gave up early
-// (cancelled or timed out) and the caller must treat that as a failure rather
-// than block forever. This is what keeps a wedged msiexec (a hung custom
-// action, a suppressed-but-still-open reboot prompt under /qn) from pinning
-// the worker thread in an unkillable WaitForSingleObject(..., INFINITE) --
-// without it, main.cpp's shutdown path has no choice but to TerminateThread()
-// the worker after its 30 s budget, which can abandon the elevated handoff
-// mid-flight.
+// (cancelled or timed out). An owned installer must continue observing it and
+// holding its verified package; an early return is not proof of process exit.
 [[nodiscard]] bool WaitForProcessOrCancel(void* process_handle, std::chrono::milliseconds timeout,
                                           const std::atomic<bool>& cancel);
+
+// Reports a stalled observation once, then retains the caller's ownership until
+// the child is actually signaled. A close request cannot end an admitted
+// installer or release the deny-write lock while it still consumes the package.
+void WaitForOwnedInstaller(void* process_handle, std::chrono::milliseconds timeout, const std::atomic<bool>& cancel,
+                           const std::function<void()>& still_running);
 
 // ---------------------------------------------------------------------------
 // Worker
@@ -156,9 +164,8 @@ class UpdaterWorker : public QObject {
         cancel_.store(true);
     }
     // Reset before dispatch so the worker cannot erase an accepted cancellation.
-    void prepareOperation() {
-        cancel_.store(false);
-    }
+    void prepareOperation();
+    [[nodiscard]] bool tryCancelDownload();
 
   public slots:
     // Run the pipeline from `entry` to the end (initial run: Download; retries
@@ -192,10 +199,11 @@ class UpdaterWorker : public QObject {
     void allDone();
     void failed(FailureCase c, QString detail);
     void installerLogAvailable(QString path);
+    void installerStillRunning(bool observable);
     // The run stopped because requestCancel() was observed. Terminal, and NOT a
     // failure: nothing was installed and nothing broke. Emitted instead of
     // failed(...) at the points where the engine actually honours cancellation.
-    void cancelled();
+    void cancelled(bool installer_started);
 
     // Manual-mode results.
     void checkStarted();
@@ -212,6 +220,7 @@ class UpdaterWorker : public QObject {
     void selfUpdateBlocked(QString reason);
 
   private:
+    friend struct UpdaterWorkerTestPeer;
     // Resolve the newest qualifying release for the channel into release_.
     // Emits failed(A1) and returns false when the feed cannot be read; sets
     // `no_release` (without emitting) when the feed is fine and simply carries
@@ -221,7 +230,8 @@ class UpdaterWorker : public QObject {
     // cancelled() signal has been emitted in place of failed(...). Used only at
     // the four sites where the engine honours the flag; everywhere else a
     // failure is a failure even if a cancel happens to be pending.
-    [[nodiscard]] bool abortedByCancel();
+    [[nodiscard]] bool abortedByCancel(bool installer_started = false);
+    [[nodiscard]] bool admitInstallerLaunch();
     [[nodiscard]] bool selfUpdateAllowed();
 
     [[nodiscard]] bool resolveRelease(bool* no_release);
@@ -248,10 +258,13 @@ class UpdaterWorker : public QObject {
     // consumed (elevated msiexec / portable extraction). On a hash mismatch the
     // file is deleted (no partial binary retained). Any prior lock is released
     // first so a re-download can replace the file.
+    [[nodiscard]] bool downloadVerifiedPackage(const exosnap::update::PackageEntry& package, const std::wstring& path);
     [[nodiscard]] bool LockAndVerifyPackage(const std::string& expected_sha256, QString* error);
 
     const UpdaterArgs args_;
     std::atomic<bool> cancel_{false};
+    std::mutex installer_launch_mutex_;
+    bool installer_launch_admitted_ = false;
 
     // Pipeline state kept across retries (B1/B2/B3/C1 re-enter mid-pipeline).
     // The release resolved for this run; the manual flow resolves it in check()
@@ -275,6 +288,9 @@ class UpdaterWorker : public QObject {
     std::wstring download_dir_;
     bool have_package_ = false; // Download completed at least once
     bool repair_msi_ = false;
+    bool package_is_setup_ = false;
+    std::optional<exosnap::update::MsiInstallScope> setup_scope_;
+    std::optional<exosnap::update::RegisteredInstallation> registered_installation_;
     // Manual confirmation and retries can pause between staging and the swap.
     std::unique_ptr<exosnap::update::RuntimeSwapLock> runtime_swap_lock_;
     bool runtime_stage_ready_ = false;

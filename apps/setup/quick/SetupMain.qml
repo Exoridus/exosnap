@@ -8,7 +8,11 @@ Window {
     required property SetupController controller
     property bool screenshotMode: false
     property bool detailsPreview: false
-    readonly property int pageHeight: controller.decision ? 300 : 176
+    readonly property int pageHeight: controller.decision
+        ? Math.max(300, Math.ceil(header.y + header.height + body.anchors.topMargin
+                                + (body.item ? body.item.implicitHeight : 0)
+                                + body.anchors.bottomMargin + footer.height + footer.anchors.bottomMargin))
+        : 176
     Component.onCompleted: if (detailsPreview) details.open()
     title: qsTr("ExoSnap Setup")
     flags: Qt.Window | Qt.FramelessWindowHint
@@ -60,6 +64,7 @@ Window {
             anchors.leftMargin: 24
             anchors.rightMargin: 24
             anchors.topMargin: window.controller.decision ? 22 : 18
+            anchors.bottomMargin: window.controller.decision ? 14 : 0
             sourceComponent: window.controller.decision ? decisionBody : statusBody
         }
         Component { id: decisionBody; SetupDecision { controller: window.controller } }
@@ -131,7 +136,7 @@ Window {
                 text: window.controller.primaryText
                 tone: window.controller.page === "uninstall" && window.controller.removeUserData ? "destructive" : "primary"
                 compact: true
-                leadingGlyph: window.controller.decision ? ExoGlyph.Shield : ExoGlyph.Invalid
+                leadingGlyph: window.controller.elevationRequired ? ExoGlyph.Shield : ExoGlyph.Invalid
                 Layout.preferredHeight: footer.height
                 background: Rectangle {
                     radius: 7

@@ -119,6 +119,28 @@ TEST(UpdaterViewAdapterTest, CloseIsBlockedWhileInstallVerifyOrLaunchIsWorking) 
     EXPECT_FALSE(adapter.requestClose());
 }
 
+TEST(UpdaterViewAdapterTest, LiveInstallerWithUnknownOutcomeRemainsProtected) {
+    UpdaterController controller(QStringLiteral("0.11.0"), QStringLiteral("0.12.0"));
+    controller.setContext(exosnap::update::InstallMode::Installed, true);
+    controller.onInstallerStillRunning();
+    UpdaterViewAdapter adapter;
+    adapter.render(controller.state());
+    EXPECT_EQ(controller.flowState().phase, exosnap::update::UpdatePhase::Applying);
+    EXPECT_EQ(controller.flowState().install_state, exosnap::update::InstallState::Unknown);
+    EXPECT_FALSE(controller.flowState().terminal());
+    EXPECT_FALSE(controller.flowState().retry_entry_step);
+    EXPECT_FALSE(adapter.requestClose());
+    EXPECT_FALSE(adapter.closeEnabled());
+    EXPECT_TRUE(controller.state().status_line.contains(QStringLiteral("still running")));
+    controller.onInstallerStillRunning(false);
+    adapter.render(controller.state());
+    EXPECT_EQ(controller.flowState().install_state, exosnap::update::InstallState::Unknown);
+    EXPECT_FALSE(controller.flowState().terminal());
+    EXPECT_FALSE(controller.flowState().retry_entry_step);
+    EXPECT_FALSE(adapter.requestClose());
+    EXPECT_TRUE(controller.state().status_line.contains(QStringLiteral("Restart Windows")));
+}
+
 TEST(UpdaterViewAdapterTest, CloseIsAllowedOnTerminalStates) {
     UpdaterViewAdapter adapter;
     int closed = 0;
@@ -153,11 +175,83 @@ TEST(UpdaterViewAdapterTest, SafeWorkingCloseAsksInsteadOfClosing) {
     EXPECT_FALSE(adapter.cancelConfirmationVisible());
 }
 
+TEST(UpdaterViewAdapterTest, RepairDownloadAllowsCancellationButPreparationAndInstallStayProtected) {
+    UpdaterController controller(QStringLiteral("0.11.0"), QStringLiteral("0.12.0"));
+    controller.setContext(exosnap::update::InstallMode::Installed, true);
+    controller.onRepairStarted();
+    UpdaterViewAdapter adapter;
+    adapter.render(controller.state());
+    EXPECT_FALSE(adapter.closeEnabled());
+    controller.onStepStarted(UpStep::Download);
+    adapter.render(controller.state());
+    EXPECT_EQ(adapter.panelTitle(), QStringLiteral("Downloading repair package"));
+    EXPECT_TRUE(adapter.panelSafety().contains(QStringLiteral("still unconfirmed")));
+    EXPECT_TRUE(adapter.closeEnabled());
+    EXPECT_TRUE(adapter.closeActionEnabled());
+    EXPECT_FALSE(adapter.requestClose());
+    EXPECT_TRUE(adapter.cancelConfirmationVisible());
+    controller.onStepDone(UpStep::Download);
+    controller.onStepStarted(UpStep::CloseApp);
+    adapter.render(controller.state());
+    EXPECT_FALSE(adapter.closeEnabled());
+    EXPECT_FALSE(adapter.cancelConfirmationVisible());
+    controller.onStepStarted(UpStep::Install);
+    adapter.render(controller.state());
+    EXPECT_FALSE(adapter.requestClose());
+}
+
+TEST(UpdaterViewAdapterTest, StaleDownloadConfirmationCannotCloseAfterInstallerAdmission) {
+    UpdaterViewAdapter adapter;
+    UpdaterController controller(QStringLiteral("0.11.0"), QStringLiteral("0.12.0"));
+    controller.onStepStarted(UpStep::Download);
+    adapter.render(controller.state());
+    int closed = 0;
+    int admissions = 0;
+    QObject::connect(&adapter, &UpdaterViewAdapter::closeRequested, [&] { ++closed; });
+    adapter.setCloseAdmission([&] {
+        ++admissions;
+        return false;
+    });
+
+    EXPECT_FALSE(adapter.requestClose());
+    ASSERT_TRUE(adapter.cancelConfirmationVisible());
+    adapter.confirmCancelAndClose();
+    EXPECT_EQ(admissions, 1);
+    EXPECT_EQ(closed, 0);
+    EXPECT_TRUE(adapter.cancelConfirmationVisible());
+    // The automation close intent uses the same admission before acknowledging
+    // its delayed exit; it must not rely on this stale Download projection.
+    EXPECT_FALSE(adapter.admitClose());
+    EXPECT_EQ(admissions, 2);
+}
+
+TEST(UpdaterViewAdapterTest, WindowAndFooterCloseConsultAdmissionBeforeAccepting) {
+    UpdaterViewAdapter adapter;
+    adapter.render(Terminal(FailureCase::InstallFailed));
+    int closed = 0;
+    int admissions = 0;
+    QObject::connect(&adapter, &UpdaterViewAdapter::closeRequested, [&] { ++closed; });
+    adapter.setCloseAdmission([&] {
+        ++admissions;
+        return false;
+    });
+    EXPECT_FALSE(adapter.requestClose());
+    adapter.activateAction(QStringLiteral("Close"));
+    EXPECT_EQ(admissions, 2);
+    EXPECT_EQ(closed, 0);
+    adapter.setCloseAdmission([&] {
+        ++admissions;
+        return true;
+    });
+    EXPECT_TRUE(adapter.requestClose());
+    EXPECT_EQ(admissions, 3);
+    EXPECT_EQ(closed, 1);
+}
+
 TEST(UpdaterViewAdapterTest, RedVariantFooterButtons) {
     UpdaterViewAdapter adapter;
     adapter.render(Terminal(FailureCase::VerifyInstallFailed));
-    EXPECT_EQ(adapter.footerButtonLabels(),
-              QStringList({QStringLiteral("Retry"), QStringLiteral("Close")}));
+    EXPECT_EQ(adapter.footerButtonLabels(), QStringList({QStringLiteral("Retry"), QStringLiteral("Close")}));
 }
 
 TEST(UpdaterViewAdapterTest, GreenVariantFooterButtons) {
@@ -180,10 +274,10 @@ TEST(UpdaterViewAdapterTest, MsiVerifyFailureDoesNotClaimAConfirmedRollback) {
     adapter.render(Terminal(FailureCase::VerifyInstallFailedMsi));
     // The MSI path cannot confirm the post-install state; the copy must say so
     // rather than claim the previous version was restored.
-    EXPECT_TRUE(adapter.panelSafety().contains(QStringLiteral("Windows Installer"))
-                || adapter.panelDetail().contains(QStringLiteral("Windows Installer"))
-                || adapter.panelSafety().contains(QStringLiteral("could not be confirmed"))
-                || adapter.panelDetail().contains(QStringLiteral("could not be confirmed")));
+    EXPECT_TRUE(adapter.panelSafety().contains(QStringLiteral("Windows Installer")) ||
+                adapter.panelDetail().contains(QStringLiteral("Windows Installer")) ||
+                adapter.panelSafety().contains(QStringLiteral("could not be confirmed")) ||
+                adapter.panelDetail().contains(QStringLiteral("could not be confirmed")));
     EXPECT_FALSE(adapter.panelTitle().contains(QStringLiteral("restored")));
 }
 

@@ -137,6 +137,20 @@ TEST(ManifestVerify, TamperedManifestByteFailsVerification) {
               VerifyResult::ManifestSigInvalid);
 }
 
+TEST(ManifestVerify, AddingScopeOrRuntimeMetadataInvalidatesTheOriginalSignature) {
+    for (
+        const auto* metadata :
+        {R"("user_installer":{"kind":"installer","url":"https://example.test/user.msi","sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},)",
+         R"("user_installer":{"kind":"installer","url":"https://example.test/user.msi","sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},"setup_packages":[{"kind":"user","url":"https://example.test/setup.exe","sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},{"kind":"machine","url":"https://example.test/setup-all-users.exe","sha256":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}],)",
+         R"("vc_runtime_minimum":"14.44.35211.0",)"}) {
+        auto manifest = FixtureManifest();
+        manifest.insert(1, metadata);
+        ASSERT_TRUE(std::holds_alternative<UpdateManifest>(ParseManifest(manifest)));
+        EXPECT_EQ(VerifyManifestSignature(manifest, kFixtureSignatureHex, kFixturePubKey),
+                  VerifyResult::ManifestSigInvalid);
+    }
+}
+
 TEST(ManifestVerify, WrongPublicKeyFailsVerification) {
     uint8_t other_key[32];
     memcpy(other_key, kFixturePubKey, 32);

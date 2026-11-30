@@ -3,6 +3,7 @@
 #include <msxml6.h>
 #include <objbase.h>
 #include <shellapi.h>
+#include <shlobj.h>
 #include <shlwapi.h>
 
 #include <dutil.h>
@@ -14,14 +15,18 @@
 #include <BalBaseBootstrapperApplicationProc.h>
 
 #include "../SetupBridge.h"
+#include "../SetupInstallPolicy.h"
 
 #include <atomic>
+#include <filesystem>
 #include <memory>
 #include <mutex>
 #include <new>
+#include <optional>
 #include <string>
 #include <thread>
 #include <utility>
+#include <vector>
 
 namespace {
 using namespace exosnap::setup;
@@ -30,6 +35,106 @@ constexpr UINT PlanMessage = WM_APP + 2;
 constexpr UINT ApplyMessage = WM_APP + 3;
 constexpr UINT QuitMessage = WM_APP + 4;
 constexpr UINT LaunchMessage = WM_APP + 5;
+
+struct InstallRecord {
+    bool valid = true;
+    bool present = false;
+    bool setup_managed = false;
+    std::wstring path;
+    std::optional<std::wstring> owner;
+};
+
+bool ReadString(HKEY key, const wchar_t* name, std::wstring& value, bool* present = nullptr) {
+    if (present)
+        *present = false;
+    value.assign(32768, L'\0');
+    DWORD bytes = static_cast<DWORD>(value.size() * sizeof(wchar_t));
+    DWORD type = 0;
+    const auto status = RegQueryValueExW(key, name, nullptr, &type, reinterpret_cast<LPBYTE>(value.data()), &bytes);
+    if (status == ERROR_FILE_NOT_FOUND) {
+        value.clear();
+        return true;
+    }
+    if (status != ERROR_SUCCESS || type != REG_SZ || bytes == 0 || bytes % sizeof(wchar_t) != 0 ||
+        bytes > value.size() * sizeof(wchar_t) || value[bytes / sizeof(wchar_t) - 1] != L'\0')
+        return false;
+    if (present)
+        *present = true;
+    value.resize(bytes / sizeof(wchar_t));
+    while (!value.empty() && value.back() == L'\0')
+        value.pop_back();
+    return value.find(L'\0') == std::wstring::npos;
+}
+
+InstallRecord ReadInstallRecord(HKEY root, const wchar_t* path) {
+    HKEY key = nullptr;
+    const auto opened = RegOpenKeyExW(root, path, 0, KEY_QUERY_VALUE | KEY_WOW64_64KEY, &key);
+    if (opened == ERROR_FILE_NOT_FOUND || opened == ERROR_PATH_NOT_FOUND)
+        return {};
+    if (opened != ERROR_SUCCESS)
+        return {false};
+    DWORD marker = 0, bytes = sizeof(marker), type = 0;
+    const auto status = RegQueryValueExW(key, L"installed", nullptr, &type, reinterpret_cast<LPBYTE>(&marker), &bytes);
+    InstallRecord record;
+    if (status != ERROR_FILE_NOT_FOUND) {
+        record.valid = status == ERROR_SUCCESS && type == REG_DWORD && bytes == sizeof(marker) && marker == 1;
+        record.present = record.valid;
+    }
+    std::wstring managed;
+    std::wstring owner;
+    bool ownerPresent = false;
+    record.valid = record.valid && ReadString(key, L"InstallPath", record.path) &&
+                   ReadString(key, L"SetupManaged", managed) &&
+                   ReadString(key, L"DistributionOwner", owner, &ownerPresent);
+    record.setup_managed = managed == L"1";
+    if (ownerPresent)
+        record.owner = std::move(owner);
+    RegCloseKey(key);
+    return record;
+}
+
+bool IsHiddenMsi(const exosnap::update::MsiProductRegistration& product) {
+    const auto key = L"Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\" + product.product_code;
+    DWORD hidden = 0;
+    DWORD bytes = sizeof(hidden);
+    const auto hive =
+        product.scope == exosnap::update::MsiInstallScope::Machine ? HKEY_LOCAL_MACHINE : HKEY_CURRENT_USER;
+    return RegGetValueW(hive, key.c_str(), L"SystemComponent", RRF_RT_REG_DWORD | RRF_SUBKEY_WOW6464KEY, nullptr,
+                        &hidden, &bytes) == ERROR_SUCCESS &&
+           bytes == sizeof(hidden) && hidden == 1;
+}
+
+bool IsUnelevated() {
+    HANDLE token = nullptr;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token))
+        return false;
+    TOKEN_ELEVATION elevation{};
+    DWORD bytes = 0;
+    const bool result =
+        GetTokenInformation(token, TokenElevation, &elevation, sizeof(elevation), &bytes) && !elevation.TokenIsElevated;
+    CloseHandle(token);
+    return result;
+}
+
+bool RemoveLocalData() {
+    if (!IsUnelevated())
+        return false;
+    PWSTR local = nullptr;
+    if (FAILED(SHGetKnownFolderPath(FOLDERID_LocalAppData, 0, nullptr, &local)))
+        return false;
+    const auto target = std::filesystem::path(local) / L"ExoSnap";
+    CoTaskMemFree(local);
+    const auto attributes = GetFileAttributesW(target.c_str());
+    if (attributes == INVALID_FILE_ATTRIBUTES) {
+        const auto error = GetLastError();
+        return error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND;
+    }
+    if (!(attributes & FILE_ATTRIBUTE_DIRECTORY) || (attributes & FILE_ATTRIBUTE_REPARSE_POINT))
+        return false;
+    std::error_code error;
+    (void)std::filesystem::remove_all(target, error);
+    return !error;
+}
 
 class Bootstrapper final : public CBalBaseBootstrapperApplication {
   public:
@@ -46,6 +151,7 @@ class Bootstrapper final : public CBalBaseBootstrapperApplication {
                      command.action != BOOTSTRAPPER_ACTION_REPAIR && command.action != BOOTSTRAPPER_ACTION_UNINSTALL),
                 command.action == BOOTSTRAPPER_ACTION_UNINSTALL,
                 command.action == BOOTSTRAPPER_ACTION_REPAIR,
+                IsUnelevated(),
                 Subscribe,
                 Detect,
                 Apply,
@@ -55,14 +161,18 @@ class Bootstrapper final : public CBalBaseBootstrapperApplication {
                 Restart} {
         version_ = Variable(L"WixBundleVersion");
         logPath_ = Variable(L"WixBundleLog");
+        machineScope_ = Variable(L"ExoSnapScope") == L"machine";
         wchar_t path[32768]{};
         SIZE_T length = _countof(path);
-        if (SUCCEEDED(engine_->FormatString(L"[ProgramFiles64Folder]ExoSnap", path, &length))) {
+        if (SUCCEEDED(engine_->FormatString(machineScope_ ? L"[ProgramFiles64Folder]ExoSnap"
+                                                          : L"[LocalAppDataFolder]Programs\\ExoSnap",
+                                            path, &length))) {
             installPath_ = path;
         }
         host_.version = version_.c_str();
         host_.log_path = logPath_.c_str();
-        host_.install_path = installPath_.c_str();
+        defaultInstallPath_ = installPath_;
+        host_.install_path = defaultInstallPath_.c_str();
         host_.runtime_path = workingDirectory_.c_str();
     }
 
@@ -88,6 +198,8 @@ class Bootstrapper final : public CBalBaseBootstrapperApplication {
     }
 
     STDMETHODIMP OnDetectPackageComplete(LPCWSTR id, HRESULT status, BOOTSTRAPPER_PACKAGE_STATE state, BOOL) override {
+        if (SUCCEEDED(status) && wcscmp(id, L"VCRedistX64") == 0)
+            runtimeRequired_ = state != BOOTSTRAPPER_PACKAGE_STATE_PRESENT;
         if (SUCCEEDED(status) && wcscmp(id, L"ExoSnapMsi") == 0) {
             installed_ = state == BOOTSTRAPPER_PACKAGE_STATE_PRESENT;
         }
@@ -97,15 +209,25 @@ class Bootstrapper final : public CBalBaseBootstrapperApplication {
     STDMETHODIMP OnDetectRelatedBundle(LPCWSTR, BOOTSTRAPPER_RELATION_TYPE relation, LPCWSTR, BOOL, LPCWSTR version,
                                        BOOL, BOOL*) override {
         if (relation == BOOTSTRAPPER_RELATION_UPGRADE) {
+            relatedSetup_ = true;
             RememberPreviousVersion(version);
         }
         return S_OK;
     }
 
-    STDMETHODIMP OnDetectRelatedMsiPackage(LPCWSTR id, LPCWSTR, LPCWSTR, BOOL, LPCWSTR version,
-                                           BOOTSTRAPPER_RELATED_OPERATION operation, BOOL*) override {
-        if (wcscmp(id, L"ExoSnapMsi") == 0 && operation == BOOTSTRAPPER_RELATED_OPERATION_MAJOR_UPGRADE) {
-            RememberPreviousVersion(version);
+    STDMETHODIMP OnDetectRelatedMsiPackage(LPCWSTR id, LPCWSTR productCode, LPCWSTR upgradeCode, BOOL perMachine,
+                                           LPCWSTR version, BOOTSTRAPPER_RELATED_OPERATION operation, BOOL*) override {
+        if (wcscmp(id, L"ExoSnapMsi") == 0) {
+            const auto expectedUpgrade =
+                machineScope_ ? exosnap::update::kMachineMsiUpgradeCode : exosnap::update::kUserMsiUpgradeCode;
+            if (!productCode || !*productCode || !upgradeCode || _wcsicmp(upgradeCode, expectedUpgrade) != 0 ||
+                (perMachine != FALSE) != machineScope_) {
+                invalidMsiDetection_ = true;
+            } else {
+                relatedMsiProducts_.emplace_back(productCode);
+            }
+            if (operation == BOOTSTRAPPER_RELATED_OPERATION_MAJOR_UPGRADE)
+                RememberPreviousVersion(version);
         }
         return S_OK;
     }
@@ -115,13 +237,32 @@ class Bootstrapper final : public CBalBaseBootstrapperApplication {
             Finish(status, false);
             return S_OK;
         }
-        Emit(SetupEventKind::Detected, status);
+        detectedInstallation_ = ReadInstallation();
+        if (const auto admitted = ValidateInstallation(detectedInstallation_); FAILED(admitted)) {
+            Finish(admitted, false);
+            return S_OK;
+        }
+        if (detectedInstallation_.product)
+            installPath_ = detectedInstallation_.product->install_dir;
+        Emit(SetupEventKind::Detected, status, 0, installPath_.c_str());
         if (display_ != BOOTSTRAPPER_DISPLAY_FULL ||
             (action_ != BOOTSTRAPPER_ACTION_INSTALL && action_ != BOOTSTRAPPER_ACTION_MODIFY &&
              action_ != BOOTSTRAPPER_ACTION_REPAIR && action_ != BOOTSTRAPPER_ACTION_UNINSTALL)) {
             PostThreadMessageW(workerId_, PlanMessage, 0, 0);
         }
         return S_OK;
+    }
+
+    STDMETHODIMP OnPlanMsiPackage(LPCWSTR id, BOOL execute, BOOTSTRAPPER_ACTION_STATE action,
+                                  BOOTSTRAPPER_MSI_FILE_VERSIONING recommended, BOOL* cancel,
+                                  BURN_MSI_PROPERTY* property, INSTALLUILEVEL* ui, BOOL* disableExternalUi,
+                                  BOOTSTRAPPER_MSI_FILE_VERSIONING* versioning) override {
+        const auto result = CBalBaseBootstrapperApplication::OnPlanMsiPackage(
+            id, execute, action, recommended, cancel, property, ui, disableExternalUi, versioning);
+        if (SUCCEEDED(result) && execute && action == BOOTSTRAPPER_ACTION_STATE_REPAIR &&
+            wcscmp(id, L"ExoSnapMsi") == 0)
+            *versioning = BOOTSTRAPPER_MSI_FILE_VERSIONING_ALL;
+        return result;
     }
 
     STDMETHODIMP OnPlanComplete(HRESULT status) override {
@@ -219,6 +360,90 @@ class Bootstrapper final : public CBalBaseBootstrapperApplication {
         return SUCCEEDED(engine_->GetVariableString(name, value, &length)) ? value : L"";
     }
 
+    SetupInstallation ReadInstallation() {
+        using namespace exosnap::update;
+        if (invalidMsiDetection_)
+            return {};
+        const auto user = ReadInstallRecord(HKEY_CURRENT_USER, L"Software\\ExoSnap");
+        const auto machine = ReadInstallRecord(HKEY_LOCAL_MACHINE, L"Software\\ExoSnap");
+        const auto legacyMachine = ReadInstallRecord(HKEY_LOCAL_MACHINE, L"Software\\Codexo\\ExoSnap");
+        const auto legacyUser = ReadInstallRecord(HKEY_CURRENT_USER, L"Software\\Codexo\\ExoSnap");
+        if (!user.valid || !machine.valid || !legacyMachine.valid || !legacyUser.valid)
+            return {};
+        const bool uninstall = action_ == BOOTSTRAPPER_ACTION_UNINSTALL;
+        if (!uninstall &&
+            (machineScope_ ? (user.present || legacyUser.present) : (machine.present || legacyMachine.present)))
+            return {SetupInstallationKind::OtherScope, {}};
+        const auto& current = machineScope_ ? machine : user;
+        const auto& legacy = machineScope_ ? legacyMachine : legacyUser;
+        const auto registrations = ReadMsiRegistrations();
+        auto selected = SelectSetupInstallation(
+            registrations, machineScope_ ? MsiInstallScope::Machine : MsiInstallScope::User, uninstall,
+            current.present || legacy.present || installed_ || !relatedMsiProducts_.empty());
+        if (!selected.product)
+            return selected;
+        const auto& product = *selected.product;
+        const bool existingMaintenance = installed_ || uninstall || action_ == BOOTSTRAPPER_ACTION_REPAIR;
+        for (const auto& related : relatedMsiProducts_) {
+            if (_wcsicmp(related.c_str(), product.product_code.c_str()) != 0)
+                return {};
+        }
+        const InstallRecord* matchingRecord = nullptr;
+        for (const auto* record : {&current, &legacy}) {
+            if (record->path.empty()) {
+                if (!SetupMayMaintainOwner(record->owner, existingMaintenance))
+                    return {SetupInstallationKind::ExternalOwner, {}};
+                continue;
+            }
+            const auto match = MatchMsiRegistration(registrations, record->path);
+            if (match.kind == MsiRegistrationMatchKind::Present && SameMsiRegistration(*match.product, product)) {
+                matchingRecord = record;
+                break;
+            }
+        }
+        if ((!current.path.empty() || !legacy.path.empty()) && !matchingRecord)
+            return {};
+        if (matchingRecord && !SetupMayMaintainOwner(matchingRecord->owner, existingMaintenance))
+            return {SetupInstallationKind::ExternalOwner, {}};
+
+        // The installed bundle (or a related bundle with this fixed UpgradeCode)
+        // and the actual hidden MSI establish the maintenance owner. A writable
+        // SetupManaged marker alone must not make a raw MSI into a Burn install.
+        LONGLONG bundleInstalled = 0;
+        const bool ownBundle =
+            SUCCEEDED(engine_->GetVariableNumeric(L"WixBundleInstalled", &bundleInstalled)) && bundleInstalled != 0;
+        if ((!ownBundle && !relatedSetup_) || !IsHiddenMsi(product))
+            return {SetupInstallationKind::ExternalOwner, {}};
+        return selected;
+    }
+
+    HRESULT ValidateInstallation(const SetupInstallation& installation) {
+        if (installation.kind == SetupInstallationKind::Fresh || installation.kind == SetupInstallationKind::Registered)
+            return S_OK;
+        LPCWSTR message = L"Windows Installer could not confirm the existing ExoSnap product, scope and location. "
+                          L"Use its registered installer to repair or remove it.";
+        if (installation.kind == SetupInstallationKind::OtherScope)
+            message = machineScope_ ? L"ExoSnap is installed for this user. Use the current-user Setup."
+                                    : L"ExoSnap is installed for all users. Use Setup-AllUsers.exe.";
+        else if (installation.kind == SetupInstallationKind::ExternalOwner)
+            message = L"This installation is maintained by an MSI installer or package manager. Use that installer "
+                      L"to maintain it.";
+        const auto failure = HRESULT_FROM_WIN32(ERROR_PRODUCT_VERSION);
+        engine_->Log(BOOTSTRAPPER_LOG_LEVEL_ERROR, message);
+        Emit(SetupEventKind::Error, failure, 0, message);
+        return failure;
+    }
+
+    HRESULT RecheckInstallation() {
+        const auto current = ReadInstallation();
+        const auto status = ValidateInstallation(current);
+        if (FAILED(status))
+            return status;
+        if (SameSetupInstallation(detectedInstallation_, current))
+            return S_OK;
+        return ValidateInstallation({});
+    }
+
     void RememberPreviousVersion(LPCWSTR version) {
         int comparison = 0;
         if (version && SUCCEEDED(engine_->CompareVersions(version, version_.c_str(), &comparison)) && comparison < 0) {
@@ -234,20 +459,26 @@ class Bootstrapper final : public CBalBaseBootstrapperApplication {
               bool restart = false) {
         std::lock_guard lock(callbackMutex_);
         if (callback_) {
-            const SetupEvent event{
-                kind,
-                status,
-                progress,
-                installed_,
-                restart,
-                canCancel_,
-                text,
-                installed_ ? version_.c_str() : previousVersion_.empty() ? nullptr : previousVersion_.c_str()};
+            const SetupEvent event{kind,
+                                   status,
+                                   progress,
+                                   installed_,
+                                   restart,
+                                   canCancel_,
+                                   text,
+                                   installed_                 ? version_.c_str()
+                                   : previousVersion_.empty() ? nullptr
+                                                              : previousVersion_.c_str(),
+                                   machineScope_,
+                                   runtimeRequired_,
+                                   dataCleanupFailed_};
             callback_(callbackContext_, &event);
         }
     }
 
     void Finish(HRESULT status, bool restart) {
+        if (SUCCEEDED(status) && action_ == BOOTSTRAPPER_ACTION_UNINSTALL && removeUserData_)
+            dataCleanupFailed_ = !RemoveLocalData();
         canCancel_ = false;
         busy_ = false;
         exitCode_ = FAILED(status) ? (HRESULT_FACILITY(status) == FACILITY_WIN32 ? HRESULT_CODE(status)
@@ -295,18 +526,20 @@ class Bootstrapper final : public CBalBaseBootstrapperApplication {
                                                                         : BOOTSTRAPPER_ACTION_INSTALL;
                     window_ = request->window;
                     status = engine_->SetVariableNumeric(L"ExoSnapDesktopShortcut", request->desktopShortcut);
-                    if (SUCCEEDED(status)) {
-                        status = engine_->SetVariableNumeric(L"ExoSnapRemoveUserData",
-                                                             action_ == BOOTSTRAPPER_ACTION_UNINSTALL &&
-                                                                 request->removeUserData);
-                    }
+                    removeUserData_ =
+                        action_ == BOOTSTRAPPER_ACTION_UNINSTALL && request->removeUserData && host_.allow_data_cleanup;
                 }
+                if (SUCCEEDED(status))
+                    status = RecheckInstallation();
                 if (SUCCEEDED(status)) {
                     status = engine_->Plan(action_);
                 }
                 break;
             }
             case ApplyMessage:
+                status = RecheckInstallation();
+                if (FAILED(status))
+                    break;
                 // Burn requires an owner throughout Apply, including automatically planned actions.
                 if (!window_ && !applyOwner) {
                     applyOwner = CreateWindowExW(0, L"STATIC", L"", WS_POPUP, 0, 0, 0, 0, nullptr, nullptr,
@@ -431,6 +664,12 @@ class Bootstrapper final : public CBalBaseBootstrapperApplication {
     IBootstrapperEngine* engine_;
     BOOTSTRAPPER_ACTION action_;
     BOOTSTRAPPER_DISPLAY display_;
+    bool machineScope_ = false, runtimeRequired_ = false;
+    bool relatedSetup_ = false, removeUserData_ = false, dataCleanupFailed_ = false;
+    bool invalidMsiDetection_ = false;
+    SetupInstallation detectedInstallation_;
+    std::vector<std::wstring> relatedMsiProducts_;
+    std::wstring defaultInstallPath_;
     std::wstring workingDirectory_, version_, logPath_, installPath_, previousVersion_;
     SetupHost host_;
     std::thread worker_, ui_;

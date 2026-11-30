@@ -6,29 +6,23 @@
   <Bundle Name="ExoSnap"
           Version="$(var.BundleVersion)"
           Manufacturer="Codexo"
-          UpgradeCode="{15DD5AFF-4C08-4549-BB4E-ECBF10913E77}"
+          UpgradeCode="$(var.BundleUpgradeCode)"
           IconSourceFile="$(var.IconPath)"
           AboutUrl="https://github.com/Exoridus/exosnap"
           HelpUrl="https://github.com/Exoridus/exosnap/issues"
           Copyright="Copyright 2026 Codexo">
 
-    <!-- The installed x64 runtime publishes this key. A version-typed
-         variable keeps the comparison numeric; a missing or older value
-         fails the condition below and the embedded redistributable runs. -->
+    <!-- Match the MSI's actual runtime-file witness. A stale registry version
+         must not skip the embedded prerequisite when its binary is missing. -->
     <Variable Name="VCRedistVersion" Type="version" Value="0.0.0.0" />
-    <util:RegistrySearch Id="VCRedistVersionSearch"
-                         Variable="VCRedistVersion"
-                         Root="HKLM"
-                         Key="SOFTWARE\Microsoft\VisualStudio\14.0\VC\Runtimes\x64"
-                         Value="Version"
-                         Result="value"
-                         Bitness="always64" />
+    <util:FileSearch Id="VCRedistVersionSearch" Variable="VCRedistVersion"
+                     Path="[System64Folder]vcruntime140.dll" Result="version" />
 
-    <!-- Direct Setup options. Both default off and are passed to the MSI as
-         properties; the MSI owns the shortcut component and the local-data
-         removal, so nothing here is a second implementation. -->
+    <!-- The fixed-scope MSI owns the optional shortcut. Data removal stays in
+         the original unelevated Setup process after successful uninstall. -->
     <Variable Name="ExoSnapDesktopShortcut" Type="numeric" Value="0" />
-    <Variable Name="ExoSnapRemoveUserData" Type="numeric" Value="0" />
+
+    <Variable Name="ExoSnapScope" Type="string" Value="$(var.InstallScope)" />
 
     <BootstrapperApplication>
       <BootstrapperApplicationDll Id="ExoSnapNativeBA" SourceFile="$(var.BootstrapperPath)" />
@@ -37,6 +31,7 @@
 
     <Chain>
       <ExePackage Id="VCRedistX64"
+                  PerMachine="yes"
                   SourceFile="$(var.VCRedistPath)"
                   Compressed="yes"
                   Vital="yes"
@@ -60,7 +55,6 @@
              upgrade. A raw MSI install keeps its normal ARP entry. -->
         <MsiProperty Name="ARPSYSTEMCOMPONENT" Value="1" />
         <MsiProperty Name="EXOSNAP_DESKTOP_SHORTCUT" Value="[ExoSnapDesktopShortcut]" />
-        <MsiProperty Name="EXOSNAP_REMOVE_USER_DATA" Value="[ExoSnapRemoveUserData]" />
       </MsiPackage>
     </Chain>
   </Bundle>

@@ -236,6 +236,12 @@ pub(super) fn write(out: &Path, package: &PackageResult, vc_redist: Option<&Path
     if let Some(msi) = &package.installer {
         artifacts.push(artifact("MSI", msi)?);
     }
+    if let Some(msi) = &package.user_installer {
+        artifacts.push(artifact("Current-user MSI", msi)?);
+    }
+    if let Some(setup) = &package.setup_all_users {
+        artifacts.push(artifact("All-users Setup", setup)?);
+    }
     if let Some(setup) = &package.setup {
         artifacts.push(artifact("Offline Setup", setup)?);
     }
@@ -298,7 +304,9 @@ mod tests {
             base_version: "0.10.1".into(),
             portable: zip,
             installer: None,
+            user_installer: None,
             setup: None,
+            setup_all_users: None,
             staging: stage,
             file_count: 3,
             dependency_audit: BTreeMap::new(),

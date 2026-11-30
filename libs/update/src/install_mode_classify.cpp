@@ -82,4 +82,27 @@ InstallMode ClassifyInstallMode(const std::optional<InstallStamp>& stamp,
     return ClassifyDistributionContext(stamp, running_exe_dir).install_mode;
 }
 
+DistributionContext ClassifyDistributionContext(std::span<const InstallStamp> stamps,
+                                                const MsiRegistrationSnapshot& registrations,
+                                                const std::wstring& directory, bool adjacent_scoop_metadata) {
+    if (MatchInstallStamp(stamps, directory))
+        return ClassifyDistributionContext(stamps, directory, adjacent_scoop_metadata);
+    const auto match = MatchMsiRegistration(registrations, directory);
+    if (match.kind != MsiRegistrationMatchKind::Absent)
+        return {match.kind == MsiRegistrationMatchKind::Present ? InstallMode::Installed : InstallMode::Portable,
+                DistributionOwner::UnknownManaged};
+    return ClassifyDistributionContext(stamps, directory, adjacent_scoop_metadata);
+}
+
+std::optional<RegisteredInstallation> BindRegisteredInstallation(std::span<const InstallStamp> stamps,
+                                                                 const MsiRegistrationSnapshot& registrations,
+                                                                 const std::wstring& directory) {
+    const auto* stamp = MatchInstallStamp(stamps, directory);
+    const auto match = MatchMsiRegistration(registrations, directory);
+    if (!stamp || match.kind != MsiRegistrationMatchKind::Present || match.product->user_managed ||
+        match.product->scope != stamp->scope)
+        return std::nullopt;
+    return RegisteredInstallation{match.product->scope, stamp->setup_managed, match.product->product_code};
+}
+
 } // namespace exosnap::update

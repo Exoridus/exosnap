@@ -71,7 +71,9 @@ pub struct PackageResult {
     pub base_version: String,
     pub portable: PathBuf,
     pub installer: Option<PathBuf>,
+    pub user_installer: Option<PathBuf>,
     pub setup: Option<PathBuf>,
+    pub setup_all_users: Option<PathBuf>,
     pub staging: PathBuf,
     pub file_count: usize,
     pub dependency_audit: BTreeMap<String, usize>,
@@ -647,7 +649,7 @@ fn xml_attr(value: &str) -> String {
 /// A WiX v4 fragment listing every staged file, referenced from Package.wxs
 /// as the `StagingFiles` component group. Generated because WiX v4 has no
 /// harvest command and no `<Files>` glob.
-pub fn harvest_fragment(root: &Path) -> Result<String> {
+pub fn harvest_fragment(root: &Path, per_user: bool) -> Result<String> {
     let files = walk_files(root)?;
     let mut by_dir: BTreeMap<String, Vec<PathBuf>> = BTreeMap::new();
     let mut dirs: BTreeSet<String> = BTreeSet::new();
@@ -666,6 +668,12 @@ pub fn harvest_fragment(root: &Path) -> Result<String> {
                 .unwrap_or_default();
         }
         by_dir.entry(dir).or_default().push(f.clone());
+    }
+    if per_user {
+        for dir in &dirs {
+            by_dir.entry(dir.clone()).or_default();
+        }
+        by_dir.entry(String::new()).or_default();
     }
     fn children<'a>(parent: &str, dirs: &'a BTreeSet<String>) -> Vec<&'a String> {
         dirs.iter()
@@ -700,6 +708,12 @@ pub fn harvest_fragment(root: &Path) -> Result<String> {
         lines.push("    </DirectoryRef>".into());
     }
     let mut groups = Vec::new();
+    let file_key_path = if per_user { "no" } else { "yes" };
+    let user_key_path = |name: &str| {
+        format!(
+            r#"        <RegistryValue Root="HKCU" Key="Software\ExoSnap\InstalledComponents" Name="{name}" Type="integer" Value="1" KeyPath="yes" />"#
+        )
+    };
     for (dir, files) in &by_dir {
         let (dir_id, suffix) = if dir.is_empty() {
             ("INSTALLFOLDER".to_string(), "root".to_string())
@@ -710,15 +724,31 @@ pub fn harvest_fragment(root: &Path) -> Result<String> {
         lines.push(format!(
             "    <ComponentGroup Id=\"{group}\" Directory=\"{dir_id}\">"
         ));
-        for f in files {
+        if per_user {
+            let cleanup = format!("cleanup_{suffix}");
+            lines.push(format!(r#"      <Component Id="{cleanup}" Guid="*">"#));
+            lines.push(user_key_path(&cleanup));
             lines.push(format!(
-                "      <Component Id=\"comp_{}\" Guid=\"*\">",
-                wix_id(&relative(root, f))
+                r#"        <RemoveFolder Id="{cleanup}" On="uninstall" />"#
             ));
+            lines.push("      </Component>".into());
+        }
+        for f in files {
+            let relative_path = relative(root, f);
+            let id = format!("comp_{}", wix_id(&relative_path));
+            let guid = if per_user {
+                user_file_component_guid(&relative_path)
+            } else {
+                "*".into()
+            };
+            lines.push(format!("      <Component Id=\"{id}\" Guid=\"{guid}\">"));
             lines.push(format!(
-                "        <File Source=\"{}\" KeyPath=\"yes\" />",
+                "        <File Source=\"{}\" KeyPath=\"{file_key_path}\" />",
                 xml_attr(&f.display().to_string())
             ));
+            if per_user {
+                lines.push(user_key_path(&id));
+            }
             lines.push("      </Component>".into());
         }
         lines.push("    </ComponentGroup>".into());
@@ -732,6 +762,20 @@ pub fn harvest_fragment(root: &Path) -> Result<String> {
     lines.push("  </Fragment>".into());
     lines.push("</Wix>".into());
     Ok(lines.join("\n") + "\n")
+}
+
+fn user_file_component_guid(path: &str) -> String {
+    let hash = crate::bundle::sha256_bytes(
+        format!("ExoSnap per-user MSI file:{}", path.to_lowercase()).as_bytes(),
+    );
+    format!(
+        "{{{}-{}-8{}-a{}-{}}}",
+        &hash[..8],
+        &hash[8..12],
+        &hash[13..16],
+        &hash[17..20],
+        &hash[20..32]
+    )
 }
 
 /// Administrative extraction of an MSI (no install, no registry, no elevation).
@@ -970,6 +1014,7 @@ fn build_setup(
     base: &str,
     msi: &Path,
     inputs: &SetupInputs,
+    per_user: bool,
 ) -> Result<PathBuf> {
     let wix = crate::tools::require("wix")?;
     let (hash, size) = validate_setup_inputs(inputs)?;
@@ -980,7 +1025,20 @@ fn build_setup(
         &payloads,
         setup_payload_xml(&inputs.runtime, &walk_files(&inputs.runtime)?),
     )?;
-    let bundle = out.join(format!("ExoSnap-{base}-Setup.exe"));
+    let (name, scope, upgrade_code) = if per_user {
+        (
+            crate::bundle::setup_name(base),
+            "user",
+            "{5069646F-83F6-4B85-AC4C-901ADDAA1226}",
+        )
+    } else {
+        (
+            crate::bundle::setup_all_users_name(base),
+            "machine",
+            "{15DD5AFF-4C08-4549-BB4E-ECBF10913E77}",
+        )
+    };
+    let bundle = out.join(name);
     println!("==> {}", bundle.display());
     println!(
         "  embedding {VC_REDIST_URL} ({size} bytes, {hash}); minimum runtime {VC_REDIST_MIN_VERSION}"
@@ -1000,6 +1058,10 @@ fn build_setup(
             .arg(&bundle)
             .arg("-d")
             .arg(format!("BundleVersion={base}.0"))
+            .arg("-d")
+            .arg(format!("BundleUpgradeCode={upgrade_code}"))
+            .arg("-d")
+            .arg(format!("InstallScope={scope}"))
             .arg("-d")
             .arg(format!("VCRedistPath={}", inputs.vc_redist.display()))
             .arg("-d")
@@ -1558,59 +1620,69 @@ pub fn run(args: &PackageArgs) -> Result<Option<PackageResult>> {
             args.vc_redist.as_deref(),
         )?)
     };
-    let installer = if let Some(inputs) = &installer_inputs {
+    let (installer, user_installer) = if let Some(inputs) = &installer_inputs {
         let wix = crate::tools::require("wix")?;
         let msi = out.join(format!("ExoSnap-{version}-{PLATFORM}.msi"));
+        let user_msi = out.join(crate::bundle::user_installer_name(&version));
         let fragment = out.join("_harvest.wxs");
-        fs::write(&fragment, harvest_fragment(&staging)?)?;
-        println!("==> {}", msi.display());
-        // The Windows Installer ProductVersion is numeric; the full identity
-        // lives in the file name and the executables' ProductVersion string.
-        run_checked(
-            Command::new(wix)
-                .args([
-                    "build",
-                    "-arch",
-                    "x64",
-                    "-ext",
-                    "WixToolset.Util.wixext/4.0.5",
-                    "-o",
-                ])
-                .arg(&msi)
-                .arg("-d")
-                .arg(format!("ProductVersion={base}"))
-                .arg("-d")
-                .arg(format!("VCRedistMinVersion={}", vc_redist_floor()))
-                .arg("-d")
-                .arg(format!(
-                    "AppIconPath={}",
-                    repo_root.join("app/assets/brand/exosnap-app.ico").display()
-                ))
-                .arg("-d")
-                .arg(format!(
-                    "DistributionOwnerProbePath={}",
-                    inputs.owner_probe.display()
-                ))
-                .arg(repo_root.join("packaging/msi/Package.wxs"))
-                .arg(&fragment),
-            "wix build",
-            Duration::from_secs(900),
-        )?;
-        let extracted = out.join("msi-extract");
-        msi_extract(&msi, &extracted)?;
-        verify_msi_runtime_parity(&staging, &extracted)?;
-        fs::remove_dir_all(&extracted).ok();
-        Some(msi)
+        for (artifact, per_user) in [(&msi, false), (&user_msi, true)] {
+            fs::write(&fragment, harvest_fragment(&staging, per_user)?)?;
+            println!("==> {}", artifact.display());
+            // The Windows Installer ProductVersion is numeric; the full identity
+            // lives in the file name and the executables' ProductVersion string.
+            run_checked(
+                Command::new(&wix)
+                    .args([
+                        "build",
+                        "-arch",
+                        "x64",
+                        "-ext",
+                        "WixToolset.Util.wixext/4.0.5",
+                        "-o",
+                    ])
+                    .arg(artifact)
+                    .arg("-d")
+                    .arg(format!("ExoSnapPerUser={}", u8::from(per_user)))
+                    .arg("-d")
+                    .arg(format!("ProductVersion={base}"))
+                    .arg("-d")
+                    .arg(format!("VCRedistMinVersion={}", vc_redist_floor()))
+                    .arg("-d")
+                    .arg(format!(
+                        "AppIconPath={}",
+                        repo_root.join("app/assets/brand/exosnap-app.ico").display()
+                    ))
+                    .arg("-d")
+                    .arg(format!(
+                        "DistributionOwnerProbePath={}",
+                        inputs.owner_probe.display()
+                    ))
+                    .arg(repo_root.join("packaging/msi/Package.wxs"))
+                    .arg(&fragment),
+                "wix build",
+                Duration::from_secs(900),
+            )?;
+            let extracted = out.join("msi-extract");
+            msi_extract(artifact, &extracted)?;
+            verify_msi_runtime_parity(&staging, &extracted)?;
+            fs::remove_dir_all(&extracted)?;
+        }
+        (Some(msi), Some(user_msi))
     } else {
-        None
+        (None, None)
     };
 
     let setup_inputs = installer_inputs
         .as_ref()
         .and_then(|inputs| inputs.setup.as_ref());
-    let setup = match (&installer, setup_inputs) {
-        (Some(msi), Some(inputs)) => Some(build_setup(&repo_root, &out, &base, msi, inputs)?),
-        _ => None,
+    let (setup, setup_all_users) = match (&installer, &user_installer, setup_inputs) {
+        (Some(msi), Some(user_msi), Some(inputs)) => (
+            Some(build_setup(
+                &repo_root, &out, &base, user_msi, inputs, true,
+            )?),
+            Some(build_setup(&repo_root, &out, &base, msi, inputs, false)?),
+        ),
+        _ => (None, None),
     };
 
     let audit = if let Some(inputs) = setup_inputs {
@@ -1633,7 +1705,9 @@ pub fn run(args: &PackageArgs) -> Result<Option<PackageResult>> {
         base_version: base,
         portable,
         installer,
+        user_installer,
         setup,
+        setup_all_users,
         staging,
         file_count,
         dependency_audit: BTreeMap::from([
@@ -1906,7 +1980,7 @@ mod tests {
         crate::context::extract_zip(&archive, &extracted).unwrap();
         verify_staged_diagnostics(&extracted.join("portable"), &public).unwrap();
 
-        let xml = harvest_fragment(&staging).unwrap();
+        let xml = harvest_fragment(&staging, false).unwrap();
         assert_eq!(xml.matches(DIAGNOSTICS_HELPER).count(), 1);
         assert!(xml.contains(diagnostics_pair::MANIFEST_NAME));
         assert!(xml.contains(diagnostics_pair::SIGNATURE_NAME));
@@ -2146,11 +2220,41 @@ mod tests {
         fs::create_dir_all(dir.path().join("plugins/platforms")).unwrap();
         fs::write(dir.path().join("exosnap.exe"), "x").unwrap();
         fs::write(dir.path().join("plugins/platforms/qwindows.dll"), "x").unwrap();
-        let xml = harvest_fragment(dir.path()).unwrap();
+        let xml = harvest_fragment(dir.path(), false).unwrap();
         assert_eq!(xml.matches("<File ").count(), 2);
         assert!(xml.contains("<Directory Id=\"dir_plugins\" Name=\"plugins\">"));
         assert!(xml.contains("<Directory Id=\"dir_plugins_platforms\" Name=\"platforms\">"));
         assert!(xml.contains("<ComponentGroupRef Id=\"StagingFiles_plugins_platforms\" />"));
+    }
+
+    #[test]
+    fn user_harvest_has_stable_file_guids_hkcu_keypaths_and_directory_cleanup() {
+        let first = tempfile::tempdir().unwrap();
+        let second = tempfile::tempdir().unwrap();
+        for root in [first.path(), second.path()] {
+            fs::create_dir_all(root.join("plugins/platforms")).unwrap();
+            fs::write(root.join("ExoSnap.exe"), b"launcher").unwrap();
+            fs::write(root.join("plugins/platforms/qwindows.dll"), b"plugin").unwrap();
+        }
+        let xml = harvest_fragment(first.path(), true).unwrap();
+        assert_eq!(xml.matches("<File ").count(), 2);
+        assert_eq!(xml.matches("<RemoveFolder ").count(), 3);
+        assert_eq!(xml.matches("Root=\"HKCU\"").count(), 5);
+        assert!(!xml.contains("Root=\"HKLM\""));
+        assert_eq!(xml.matches("KeyPath=\"no\"").count(), 2);
+        let other = harvest_fragment(second.path(), true).unwrap();
+        assert_eq!(
+            xml.replace(&xml_attr(&first.path().display().to_string()), "ROOT"),
+            other.replace(&xml_attr(&second.path().display().to_string()), "ROOT")
+        );
+        assert_eq!(
+            user_file_component_guid("runtime/ExoSnap.exe"),
+            user_file_component_guid("runtime/exosnap.exe")
+        );
+        assert_ne!(
+            user_file_component_guid("runtime/a.exe"),
+            user_file_component_guid("runtime/b.exe")
+        );
     }
 
     #[test]
@@ -2219,7 +2323,7 @@ mod tests {
     fn the_msi_identity_floor_and_off_by_default_options_are_pinned() {
         let package = packaging_source("packaging/msi/Package.wxs");
         assert!(
-            package.contains(r#"UpgradeCode="8988DAFC-3AE4-4788-BA6D-62E3F73C7A7D""#),
+            package.contains(r#"ProductUpgradeCode = "{8988DAFC-3AE4-4788-BA6D-62E3F73C7A7D}""#),
             "the permanent MSI UpgradeCode moved"
         );
         assert!(
@@ -2232,7 +2336,12 @@ mod tests {
         );
         assert!(package.contains(r#"Property Id="EXOSNAP_DESKTOP_SHORTCUT" Value="0""#));
         assert!(package.contains(r#"Property Id="EXOSNAP_REMOVE_USER_DATA" Value="0""#));
-        assert!(package.contains(r#"Value="%LOCALAPPDATA%\ExoSnap""#));
+        assert!(!package.contains("RemoveFolderEx"));
+        assert!(package.contains(r#"Condition="EXOSNAP_REMOVE_USER_DATA &lt;&gt; 1""#));
+        assert!(package.contains(r#"Scope="$(var.PackageScope)""#));
+        assert!(
+            package.contains(r#"ProductUpgradeCode = "{8D129210-E66F-46F7-A558-D77D9151F0A8}""#)
+        );
         assert!(
             !package.contains("VCREDISTX64_INSTALLED"),
             "presence without a version floor is not a sufficient prerequisite check"
@@ -2246,11 +2355,14 @@ mod tests {
         assert!(setup.contains(
             r#"<MsiProperty Name="EXOSNAP_DESKTOP_SHORTCUT" Value="[ExoSnapDesktopShortcut]" />"#
         ));
-        assert!(setup.contains(
-            r#"<MsiProperty Name="EXOSNAP_REMOVE_USER_DATA" Value="[ExoSnapRemoveUserData]" />"#
-        ));
+        assert!(!setup.contains("EXOSNAP_REMOVE_USER_DATA"));
         assert!(setup.contains(r#"Name="ExoSnapDesktopShortcut" Type="numeric" Value="0""#));
-        assert!(setup.contains(r#"Name="ExoSnapRemoveUserData" Type="numeric" Value="0""#));
+        assert!(!setup.contains("ExoSnapRemoveUserData"));
+        assert!(setup.contains(r#"PerMachine="yes""#));
+        assert!(setup.contains(r#"UpgradeCode="$(var.BundleUpgradeCode)""#));
+        assert!(setup.contains(r#"Name="ExoSnapScope" Type="string" Value="$(var.InstallScope)""#));
+        assert!(setup.contains(r#"Visible="no""#));
+        assert!(!setup.contains("ForcePerMachine"));
         assert!(setup.contains(r#"Permanent="yes""#));
         assert!(
             !setup.contains(r#"Cache="remove""#),

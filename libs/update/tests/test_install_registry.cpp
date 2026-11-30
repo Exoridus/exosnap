@@ -173,3 +173,16 @@ TEST_F(InstallRegistryTest, NullPaddingDoesNotChangeTheRegisteredDestination) {
               (DistributionContext{InstallMode::Installed, DistributionOwner::WinGet}));
     EXPECT_EQ(ReadInstallPath(directory), directory);
 }
+
+TEST_F(InstallRegistryTest, CustomScopeAndSetupMarkersDoNotProveAnInstalledMsiProduct) {
+    ASSERT_NO_FATAL_FAILURE(
+        WriteRecord(HKEY_LOCAL_MACHINE, L"Software\\ExoSnap", L"C:\\Program Files\\ExoSnap", L"direct"));
+    ASSERT_NO_FATAL_FAILURE(
+        WriteRecord(HKEY_CURRENT_USER, L"Software\\ExoSnap", L"D:\\UserPrograms\\ExoSnap", L"direct"));
+    const wchar_t managed[] = L"1";
+    ASSERT_NO_FATAL_FAILURE(
+        WriteValue(HKEY_CURRENT_USER, L"Software\\ExoSnap", L"SetupManaged", REG_SZ, managed, sizeof(managed)));
+
+    EXPECT_FALSE(ReadRegisteredInstallation(L"D:\\UserPrograms\\ExoSnap").has_value());
+    EXPECT_FALSE(ReadRegisteredInstallation(L"E:\\Unregistered\\ExoSnap").has_value());
+}

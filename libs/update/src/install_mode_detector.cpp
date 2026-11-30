@@ -1,6 +1,7 @@
 // install_mode_detector.cpp -- portable vs. installed detection.
 
 #include <update/install_mode_detector.h>
+#include <update/msi_registration.h>
 
 #include <cstddef>
 #include <cwchar>
@@ -196,6 +197,8 @@ std::optional<InstallStamp> ReadStamp(HKEY root, const wchar_t* key_path) {
     try {
         stamp.install_dir = ReadStringValue(key, L"InstallPath").value_or(std::wstring{});
         stamp.distribution_owner = ReadOwnerMarker(key);
+        stamp.scope = root == HKEY_LOCAL_MACHINE ? MsiInstallScope::Machine : MsiInstallScope::User;
+        stamp.setup_managed = ReadStringValue(key, L"SetupManaged") == L"1";
     } catch (...) {
         RegCloseKey(key);
         throw;
@@ -233,6 +236,10 @@ DistributionContext DetectDistributionContext(const std::wstring& application_di
         const std::wstring directory = PackageRootForExecutableDirectory(
             application_directory.empty() ? RunningExecutableDir() : application_directory);
         const auto stamps = ReadInstallationStamps();
+        if (!MatchInstallStamp(stamps, directory)) {
+            const auto registrations = ReadMsiRegistrations();
+            return ClassifyDistributionContext(stamps, registrations, directory, HasAdjacentScoopMetadata(directory));
+        }
         return ClassifyDistributionContext(stamps, directory, HasAdjacentScoopMetadata(directory));
     } catch (...) {
         return {InstallMode::Portable, DistributionOwner::UnknownManaged};
@@ -241,6 +248,12 @@ DistributionContext DetectDistributionContext(const std::wstring& application_di
 
 InstallMode DetectInstallMode() noexcept {
     return DetectDistributionContext().install_mode;
+}
+
+std::optional<RegisteredInstallation> ReadRegisteredInstallation(const std::wstring& application_directory) {
+    const auto stamps = ReadInstallationStamps();
+    const auto directory = PackageRootForExecutableDirectory(application_directory);
+    return BindRegisteredInstallation(stamps, ReadMsiRegistrations(), directory);
 }
 
 std::optional<std::wstring> ReadInstallPath(const std::wstring& matching_directory) {

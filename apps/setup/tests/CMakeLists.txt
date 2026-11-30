@@ -6,6 +6,14 @@ exosnap_add_gtest(
 )
 
 exosnap_add_gtest(
+    NAME test_setup_install_policy
+    TEST_PREFIX setup.
+    SOURCES test_setup_install_policy.cpp
+    LIBRARIES exosnap::update
+)
+target_include_directories(test_setup_install_policy PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/..")
+
+exosnap_add_gtest(
     NAME test_setup_visual
     TEST_PREFIX setup.
     SOURCES test_setup_visual.cpp

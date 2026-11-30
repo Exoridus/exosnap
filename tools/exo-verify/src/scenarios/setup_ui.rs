@@ -4,9 +4,10 @@
 //!
 //! The flow mirrors what the interactive Setup contract expects: the Install
 //! button is enabled without any licence acceptance control, the option
-//! checkboxes start unchecked and enabled, View license shows the embedded
+//! checkboxes start unchecked, View license shows the embedded
 //! offline license and returns, Launch starts the installed application, and
-//! the uninstall page offers the unchecked local-data option.
+//! the uninstall page enables local-data removal only in the original
+//! unelevated user context. This driver never interacts with UAC.
 
 use std::fs;
 use std::path::Path;
@@ -63,11 +64,16 @@ pub struct Run<'a> {
     pub expected_exe: &'a Path,
     pub screenshots: &'a Path,
     pub desktop_shortcut: bool,
+    pub remove_user_data_available: bool,
     pub remove_user_data: bool,
     pub click_launch: bool,
 }
 
 pub fn drive(run: &Run<'_>, ctx: &Context) -> Result<()> {
+    ensure!(
+        !run.remove_user_data || run.remove_user_data_available,
+        "local-data removal requires an unelevated Setup host"
+    );
     fs::create_dir_all(run.screenshots)
         .with_context(|| format!("create {}", run.screenshots.display()))?;
     unsafe {
@@ -171,7 +177,10 @@ fn uninstall_flow(automation: &IUIAutomation, run: &Run<'_>) -> Result<()> {
         Some(UIA_CheckBoxControlTypeId),
         120.0,
     )?;
-    ensure!(enabled(&remove), "the remove-data checkbox is disabled");
+    ensure!(
+        enabled(&remove) == run.remove_user_data_available,
+        "the remove-data checkbox does not match the Setup host's elevation context"
+    );
     let state = check_state(&remove)?;
     ensure!(
         state == "Off",

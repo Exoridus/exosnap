@@ -26,6 +26,8 @@ The [mandatory v0.11 hardware gates](../release-checklist.md#mandatory-v011-hard
 
 Run the required `diagnostics.present-unelevated` scenario in `release-hardware` from a standard Windows session. The verifier and the recorder must both run without elevation.
 
+The required `install.setup-unelevated-user` scenario also needs an operator-approved disposable Windows session with the pinned shared runtime already present. The verifier must be unelevated. It qualifies current-user Setup, cached repair, scoped registration and explicit cleanup of only that user's local data. It never drives UAC; an elevated runner is unavailable for this qualification. Runtime-missing consent and denial, alternate administrator credentials, and Dark/Light English/German Setup captures require separate native evidence, including the content-driven decision height and disabled data-removal option in an elevated host.
+
 ## Candidate and execution lanes
 
 Recording Clip creation is disabled. New candidate plans require `clip.creation-unavailable`
@@ -35,7 +37,7 @@ creating jobs or media. The live-creation scenario remains available in source f
 future qualification. Frozen plans keep their original scenario identities. A historical
 `clip.recording-live` result cannot satisfy the current refusal contract.
 
-The `Build release candidate` workflow creates one official final-version build from a commit on `next`. Download `candidate-bundle/` and `candidate-plan.json` from the same Actions run. Keep them together with the separately signed disposable test-feed artifact. The bundle inventories the exact MSI, portable ZIP and verifier bytes; the plan freezes the source registry for that candidate.
+The `Build release candidate` workflow creates one official final-version build from a commit on `next`. Download `candidate-bundle/` and `candidate-plan.json` from the same Actions run. Keep them together with the separately signed disposable test-feed artifact. The scoped bundle inventories the exact current-user and machine MSIs, their corresponding Setup executables, the portable ZIP and verifier bytes; the plan freezes the source registry for that candidate. Both Setup artifacts are required when scoped installer artifacts are present; qualification cannot substitute one scope's package for the other.
 
 ```powershell
 exo-verify bundle verify candidate-bundle
@@ -46,16 +48,21 @@ exo-verify run --profile release-ci --lane release-ci-core --bundle candidate-bu
 exo-verify run --profile release-ci --lane release-ci-install --bundle candidate-bundle --out results/install
 exo-verify run --profile release-ci --lane release-ci-update --bundle candidate-bundle --out results/update
 exo-verify run --profile release-gpu --bundle candidate-bundle --out results/gpu
-# Run this required scenario without elevation. Add scenarios selected by the qualification scope.
-$selectedHardwareScenarios = @('diagnostics.present-unelevated')
-if ($selectedHardwareScenarios) {
-    exo-verify run --profile release-hardware --bundle candidate-bundle --only $selectedHardwareScenarios --out results/hardware
-}
+# Run from an unelevated Windows session; the recorder must also remain unelevated.
+exo-verify run --profile release-hardware --bundle candidate-bundle `
+    --backend local --only diagnostics.present-unelevated --out results/hardware-present-unelevated
+# Run separately in an operator-approved disposable Windows session, signed in as an
+# actual standard-user account, with the pinned shared runtime already installed.
+exo-verify run --profile release-hardware --bundle candidate-bundle `
+    --backend local --attest disposable-os --attest operator `
+    --only install.setup-unelevated-user --out results/hardware-setup-user
 exo-verify report merge --bundle candidate-bundle --plan candidate-plan.json `
     --results results --out report
 exo-verify status --bundle candidate-bundle --plan candidate-plan.json `
     --results results --report report/release-report.json
 ```
+
+The attestation flags record an existing disposable environment and operator approval; they do not create that environment or change the account context. Filtered scenario runs provide only their selected evidence and do not replace qualification against the complete frozen plan.
 
 `run` selects where each lane runs from its scenarios' requirements (`--backend auto`, the default). A lane that needs a disposable OS runs itself on a runner attested with `--attest disposable-os`, otherwise inside Windows Sandbox or a Hyper-V VM. `--backend local|sandbox|hyperv` forces one for diagnostics and backend qualification. `--slot` names the qualification slot recorded with every result; it is derived from the environment when omitted. `exo-verify disposable probe` shows which backends this host can use.
 
@@ -79,6 +86,14 @@ exo-verify samples run media.* --out results/samples.result.json
 `--update-reference` rewrites a sample's reviewed reference and prints the change. It is a maintainer action and never runs in CI.
 
 Run installer and update lanes in a disposable guest. GPU and physical hardware lanes need declared capabilities and actual observations. `--only` narrows a diagnostic run; it does not remove a required scenario from the frozen plan. Keep results and media in a private untracked campaign directory. A missing lane is unavailable, never a pass.
+
+### Installation scope and maintenance
+
+Scoped candidate bundles contain the machine and current-user MSIs plus their matching Setup executables. `install.setup-cycle` and `install.setup-interactive` exercise both scopes with separate evidence directories; a legacy single-Setup bundle still represents a machine installation. The cache cycle removes the original Setup download, verifies forced exact-byte recorder repair through the matching MSI and cached Setup, preserves the visible bundle owner, and refuses an opposite-scope installation. The raw-MSI cycle also checks a custom Unicode user path, unrelated-file preservation and refusal of Setup takeover. These administrator-hosted cases do not qualify standard-user consent behavior.
+
+`install.msi-user-data-refusal` expects the legacy raw-MSI deletion flag to fail before modifying application files, registration, profile data or recordings. The interactive scenario expects profile cleanup to be disabled in an elevated Setup host. The separate required hardware-lane scenario `install.setup-unelevated-user` requires a disposable, operator-approved unelevated Windows session and the pinned system runtime already installed; it exercises explicit current-user cleanup without driving UAC. An elevated runner is unavailable for that scenario. Run it with an actual standard-user account and record the account context separately; a filtered administrator token alone does not establish standard-user coverage.
+
+Actual installation, upgrade, cancellation, rollback, missing-prerequisite consent and alternate administrator credentials remain Windows acceptance boundaries. Use Windows Installer product identity, context and InstallLocation when investigating missing custom metadata. Do not infer scope or permission to replace a tree from a writable product marker. An unresolved or contradictory record is a refusal, not evidence of a portable or fresh installation. Human-only Secure Desktop decisions remain outside automation.
 
 The CI update lane uses the production embedded Ed25519 public key. A separate signing job reads the production private key only from its GitHub secret and uploads only the test manifest and detached signature. The key is never written to a file, log, result or artifact. The manifest describes the candidate package hashes and local test-feed URLs. It is served only by a loopback HTTPS server in the disposable update job, where a temporary hosts entry and certificate redirect `api.github.com`. No release or Stable feed receives that manifest. The official application rejects `--update-base-url`; no user setting or environment variable enables a feed override. The temporary network redirect changes discovery transport only. The product still performs release discovery, version comparison, Ed25519 signature verification and package SHA-256 verification.
 
@@ -148,10 +163,10 @@ A Chocolatey rehearsal can install/upgrade its `vcredist140` dependency. Do not 
 
 ### Privileged diagnostics companion
 
-Use the exact official Setup, MSI and portable ZIP in a disposable Windows 11 x64 VM with a standard ExoSnap session and a human operator for consent. Combine these observations with the candidate's install, update and repair lanes.
+Use the exact official Setup, MSI and portable ZIP in a disposable Windows 11 x64 VM with a standard ExoSnap session and a human operator for consent. Combine these observations with the candidate's install, update and repair lanes. The existing protected sibling-helper requirement also applies to current-user installations: an ordinary writable LocalAppData installation must report administrator diagnostics unavailable while preserving recording and unprivileged diagnostics. It must not request consent or silently install a different machine-wide helper architecture.
 
 1. Extract the official ZIP into an ordinary writable directory in a disposable guest. With the default **Without administrator rights**, turn on In-depth and verify ordinary measurement without a UAC prompt. Switch In-depth off, select **Ask when enabled** in Settings > Support & diagnostics, and turn In-depth back on. Verify the protected-path status, absence of a UAC prompt or helper process, continued ordinary diagnostics and successful recording. Repeat the protected-path check with the Windows developer DLL redirection override enabled in a separate disposable guest. Record the effective policy for each run.
-2. Install ExoSnap with the official Setup. Confirm that the same MSI owns `exosnap-helper.exe` next to `exosnap.exe`. Running the helper directly without an authorized recorder connection must exit without opening trace sessions. Launch ExoSnap normally, select **Ask when enabled** and start a real recording. With recording active, turn on In-depth from the Diagnostics page and decline. The DPC/ISR row should report refusal. Verify that no helper started, the app PID and integrity level are unchanged, and the same recording session continues.
+2. Install ExoSnap with the official all-users Setup into its protected location. Confirm that the same MSI owns `exosnap-helper.exe` next to `exosnap.exe`. Running the helper directly without an authorized recorder connection must exit without opening trace sessions. Launch ExoSnap normally, select **Ask when enabled** and start a real recording. With recording active, turn on In-depth from the Diagnostics page and decline. The DPC/ISR row should report refusal. Verify that no helper started, the app PID and integrity level are unchanged, and the same recording session continues.
 3. During that same recording, toggle In-depth off and on and approve. Use Task Manager's Details view with the **Elevated** column. Only the temporary `exosnap-helper.exe` processes should be elevated. Confirm that the app PID, integrity level and recording session remain unchanged. Verify presentation attribution and confirm that an unavailable DPC/ISR trace leaves presentation and recording usable. Inspect the finalized recording for A/V integrity and retain any capture interruption while Windows displays its consent prompt.
 4. Repeat the In-depth on/off cycle three times. After each stop, the helper processes and owned sessions should disappear, and recording should continue. Verify the same cleanup when quitting. Compare `logman.exe query -ets` before and after each pass and check for the `ExoSnapDiagnosticsPresent-` and `ExoSnapDiagnosticsDpc-` prefixes. Check that pre-existing sessions remain. Repeat refusal and approval from an administrator-provisioned protected directory containing the official ZIP contents. Use a capture-capable guest or a coordinated physical host for the active recording checks.
 5. From the VM's approved administrative context, use Task Manager to end only the collector process. Distinguish it from its guard by the command line `--collect`. The guard should exit and remove its owned sessions, and the live app should withdraw the readings and stay usable. Repeat by ending only the app and then only the guard, verifying that no companion process or owned session remains. Re-enable successfully after each pass.
@@ -200,7 +215,7 @@ Extracted package trees and copied executables are working data, not evidence.
 Passing recordings are discarded unless explicitly requested.
 Failures retain available logs, analyzer output, short media, dumps and screenshots.
 
-`READY FOR APPROVAL` is a calculation, not release permission. The `Publish qualified release` workflow checks the frozen report and reuses the exact candidate MSI and ZIP bytes behind the `release` environment. Follow the [release checklist](../release-checklist.md#4-publication-boundary).
+`READY FOR APPROVAL` is a calculation, not release permission. The `Publish qualified release` workflow checks the frozen report and reuses the exact candidate MSI, Setup and ZIP bytes, including both scopes when present, behind the `release` environment. Follow the [release checklist](../release-checklist.md#4-publication-boundary).
 
 Prepare its qualification input after the final report is ready. `publication bundle` writes the full retained evidence set and a compact binding that names it by digest; the dispatch carries only the binding, so evidence size no longer limits what can be retained:
 
