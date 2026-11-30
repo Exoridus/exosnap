@@ -131,6 +131,54 @@ TEST(SetupControllerTest, OlderBundleOffersUpgradeWithBothVersions) {
     EXPECT_TRUE(controller.versionText().contains("0.11.0"));
 }
 
+TEST(SetupControllerTest, ClosingPendingUpdateReportsCancellationWithoutApplying) {
+    for (bool window_close : {false, true}) {
+        SCOPED_TRACE(window_close);
+        SetupController controller("0.12.0", "D:/Apps/ExoSnap");
+        auto event = Detected();
+        event.version = L"0.11.0";
+        event.runtime_required = true;
+        controller.receive(event);
+        ASSERT_EQ(controller.page(), "install");
+        int applies = 0;
+        std::uint32_t result = 0;
+        QObject::connect(&controller, &SetupController::applyRequested, [&](SetupAction, bool, bool) { ++applies; });
+        QObject::connect(&controller, &SetupController::finished, [&](std::uint32_t code) { result = code; });
+        if (window_close)
+            EXPECT_TRUE(controller.requestClose());
+        else
+            controller.activateSecondary();
+        EXPECT_EQ(result, 1602U);
+        EXPECT_EQ(applies, 0);
+    }
+}
+
+TEST(SetupControllerTest, ClosingMaintenanceBeforeApplyingReportsCancellation) {
+    for (bool uninstall : {false, true}) {
+        SCOPED_TRACE(uninstall);
+        SetupController controller("0.12.0", "D:/Apps/ExoSnap");
+        controller.receive(Detected(true));
+        if (uninstall)
+            controller.chooseUninstall();
+        std::uint32_t result = 0;
+        QObject::connect(&controller, &SetupController::finished, [&](std::uint32_t code) { result = code; });
+        EXPECT_TRUE(controller.requestClose());
+        EXPECT_EQ(result, 1602U);
+    }
+}
+
+TEST(SetupControllerTest, ClosingSuccessfulSetupPreservesTheCompletedResult) {
+    SetupController controller("0.12.0", "D:/Apps/ExoSnap");
+    controller.receive(Detected());
+    controller.activatePrimary();
+    controller.receive(SetupEvent{SetupEventKind::Completed});
+    ASSERT_EQ(controller.page(), "success");
+    std::uint32_t result = 1602;
+    QObject::connect(&controller, &SetupController::finished, [&](std::uint32_t code) { result = code; });
+    EXPECT_TRUE(controller.requestClose());
+    EXPECT_EQ(result, 0U);
+}
+
 TEST(SetupControllerTest, BackDiscardsDestructiveOptionAndRepairNeverDeletesData) {
     SetupController controller("0.11.0", "C:/Program Files/ExoSnap");
     controller.receive(Detected(true));

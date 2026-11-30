@@ -321,7 +321,9 @@ bool SetupController::requestClose() {
         emit changed();
         return false;
     }
-    emit finished(exit_code_);
+    // Closing a decision has no completed installation result. Report user
+    // cancellation so a waiting updater cannot mistake it for a successful apply.
+    emit finished(decision() ? 1602U : exit_code_);
     return true;
 }
 

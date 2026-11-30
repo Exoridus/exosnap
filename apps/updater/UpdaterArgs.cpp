@@ -20,12 +20,13 @@ void ArgError(const QString& message) {
 
 const QStringList& PreviewStateNames() {
     static const QStringList names = {
-        QStringLiteral("idle"),     QStringLiteral("checking"), QStringLiteral("available"),
-        QStringLiteral("ready"),    QStringLiteral("uptodate"), QStringLiteral("cancelled"),
-        QStringLiteral("download"), QStringLiteral("progress"), QStringLiteral("verifying"),
-        QStringLiteral("success"),  QStringLiteral("amber"),    QStringLiteral("red"),
-        QStringLiteral("green"),    QStringLiteral("reboot"),   QStringLiteral("reinstall"),
-        QStringLiteral("long"), QStringLiteral("unknown"), QStringLiteral("repair"), QStringLiteral("repair-failed"),
+        QStringLiteral("idle"),          QStringLiteral("checking"), QStringLiteral("available"),
+        QStringLiteral("ready"),         QStringLiteral("uptodate"), QStringLiteral("cancelled"),
+        QStringLiteral("download"),      QStringLiteral("progress"), QStringLiteral("verifying"),
+        QStringLiteral("success"),       QStringLiteral("amber"),    QStringLiteral("red"),
+        QStringLiteral("green"),         QStringLiteral("reboot"),   QStringLiteral("reinstall"),
+        QStringLiteral("long"),          QStringLiteral("unknown"),  QStringLiteral("repair"),
+        QStringLiteral("repair-failed"),
     };
     return names;
 }
@@ -35,18 +36,20 @@ bool IsKnownPreviewState(const QString& value) {
 }
 
 ManualContext ResolveManualContext(exosnap::update::InstallMode detected, const QString& registry_install_path,
-                                   const QString& exe_dir) {
+                                   const QString& updater_directory, const QString& package_directory) {
     ManualContext context;
     context.install_mode = detected;
     if (detected == exosnap::update::InstallMode::Installed && !registry_install_path.isEmpty()) {
         context.install_dir = QDir::cleanPath(registry_install_path);
         return context;
     }
-    // Portable, or an installed copy whose registry stamp is missing: this
-    // process was started by hand, so it is running FROM the installation --
-    // unlike the staged handoff copy, which deliberately lives elsewhere. That
-    // difference is exactly why `mode` is a field and not a derivation.
-    context.install_dir = QDir::cleanPath(exe_dir);
+    // Installed discovery belongs to the package root. A portable manual run
+    // instead owns the directory containing this updater, which is runtime/ in
+    // the deployed layout and the whole directory in a legacy flat layout.
+    const auto& transaction_directory =
+        detected == exosnap::update::InstallMode::Installed && !package_directory.isEmpty() ? package_directory
+                                                                                            : updater_directory;
+    context.install_dir = QDir::cleanPath(transaction_directory);
     return context;
 }
 
