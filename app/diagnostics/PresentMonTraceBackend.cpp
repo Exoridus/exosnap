@@ -31,6 +31,9 @@ class PresentMonTraceBackend final : public IPresentTraceBackend {
   public:
     explicit PresentMonTraceBackend(std::wstring session_name, const GUID& session_id = {})
         : session_name_(std::move(session_name)), session_id_(session_id) {
+        // Attribution uses held process handles; neither backend consumer reads
+        // the vendor's separate lifecycle queue. Disable it before tracing.
+        consumer_.mTrackProcessEvents = false;
     }
 
     PresentTraceOpenResult Open() override {
