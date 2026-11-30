@@ -7,10 +7,16 @@ namespace exosnap {
 
 namespace {
 
-// Same physical panel/model key (vendor + product code). Both non-empty/non-zero.
+// Same model key (vendor + product code), not a physical-panel identity.
 bool SameModel(const StableDisplayId& a, const StableDisplayId& b) {
     return !a.edid_vendor.empty() && a.edid_vendor == b.edid_vendor && a.edid_product != 0 &&
            a.edid_product == b.edid_product;
+}
+
+bool SavedPanelFactsMatch(const StableDisplayId& saved, const StableDisplayId& current) {
+    return (saved.edid_vendor.empty() || saved.edid_vendor == current.edid_vendor) &&
+           (saved.edid_product == 0 || saved.edid_product == current.edid_product) &&
+           (saved.serial.empty() || saved.serial == current.serial);
 }
 
 float ClampUnit(float v) {
@@ -35,24 +41,46 @@ std::optional<DisplayMatch> ResolveStableDisplay(const StableDisplayId& saved,
         return std::nullopt; // no stored preference
     }
 
-    // ---- Stage 1: exact device path (same connector) ----
+    // A connector can be reused by another panel. Known panel facts must still
+    // agree, and a shared model/serial must not masquerade as unique identity.
     if (!saved.device_path.empty()) {
+        std::optional<std::size_t> candidate;
         for (std::size_t i = 0; i < enumerated.size(); ++i) {
             if (enumerated[i].id.device_path == saved.device_path) {
-                return DisplayMatch{i, DisplayMatchConfidence::DevicePath};
+                if (candidate.has_value())
+                    return std::nullopt;
+                candidate = i;
             }
+        }
+        if (candidate.has_value() && SavedPanelFactsMatch(saved, enumerated[*candidate].id)) {
+            const auto peers = std::count_if(enumerated.begin(), enumerated.end(), [&](const auto& current) {
+                return saved.serial.empty() ? SameModel(saved, current.id) : SavedPanelFactsMatch(saved, current.id);
+            });
+            if (peers > 1)
+                return std::nullopt;
+            return DisplayMatch{*candidate, DisplayMatchConfidence::DevicePath};
         }
     }
 
     // ---- Stage 2: same panel via EDID serial (moved to another port) ----
     if (!saved.serial.empty() && SameModel(saved, saved)) {
+        std::optional<std::size_t> candidate;
         for (std::size_t i = 0; i < enumerated.size(); ++i) {
             const StableDisplayId& e = enumerated[i].id;
             if (SameModel(saved, e) && !e.serial.empty() && e.serial == saved.serial) {
-                return DisplayMatch{i, DisplayMatchConfidence::Serial};
+                if (candidate.has_value())
+                    return std::nullopt;
+                candidate = i;
             }
         }
+        if (candidate.has_value())
+            return DisplayMatch{*candidate, DisplayMatchConfidence::Serial};
     }
+
+    // Losing a known serial must not silently select a replacement of the same
+    // model, including when its serial is temporarily unavailable.
+    if (!saved.serial.empty())
+        return std::nullopt;
 
     // ---- Stage 3: unique single monitor of the same model ----
     if (!saved.edid_vendor.empty() && saved.edid_product != 0) {
@@ -76,15 +104,18 @@ std::optional<DisplayMatch> ResolveStableDisplay(const StableDisplayId& saved,
     }
 
     // ---- Stage 4: degraded identity — last-resort GDI-name match ----
-    // Only when the saved id never carried a device_path. A rich saved identity
-    // whose device_path did not match must stay UNRESOLVED rather than risk a
-    // silent mismatch to a different physical monitor.
-    if (saved.device_path.empty() && !saved.gdi_name.empty()) {
+    // A partial panel identity is still stronger than a reusable GDI name.
+    if (saved.device_path.empty() && saved.edid_vendor.empty() && saved.edid_product == 0 && !saved.gdi_name.empty()) {
+        std::optional<std::size_t> candidate;
         for (std::size_t i = 0; i < enumerated.size(); ++i) {
             if (enumerated[i].id.gdi_name == saved.gdi_name) {
-                return DisplayMatch{i, DisplayMatchConfidence::GdiName};
+                if (candidate.has_value())
+                    return std::nullopt;
+                candidate = i;
             }
         }
+        if (candidate.has_value())
+            return DisplayMatch{*candidate, DisplayMatchConfidence::GdiName};
     }
 
     return std::nullopt; // UNRESOLVED
