@@ -619,7 +619,7 @@ void EditSessionAdapter::setPositionUs(qint64 position_us) {
 
 // Explicitly clear the workspace and release decoder resources. Navigation never calls this.
 void EditSessionAdapter::close() {
-    resetWorkspace(false);
+    resetWorkspace(!project_path_.isEmpty() || workspace_.canUndo() || workspace_.canRedo());
     resetProject();
 }
 

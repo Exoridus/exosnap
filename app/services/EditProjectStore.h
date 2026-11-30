@@ -11,8 +11,8 @@ namespace exosnap::edit {
 class EditProjectStore {
     Q_DECLARE_TR_FUNCTIONS(EditProjectStore)
   public:
-    // A recovered copy is retired only if the bytes originally recovered are
-    // still present. Newer or replaced recovery files are left alone.
+    // Missing snapshots are already retired. Otherwise, removal requires the
+    // originally recovered bytes; locked or replaced files are left alone.
     static bool RemoveCheckpoint(const QString& path, const QByteArray& digest);
     // Read publishes validated outputs only on success (empty error text).
     static QString Read(const QString& path, EditSnapshot& snapshot, ProjectSessionState& state, QByteArray& digest);
