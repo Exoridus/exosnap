@@ -122,6 +122,110 @@ TEST(DisplayIdentityResolver, DegradedIdentityFallsBackToGdiName) {
     EXPECT_EQ(m->confidence, DisplayMatchConfidence::GdiName);
 }
 
+TEST(DisplayIdentityResolver, ReusedConnectorWithDifferentPanelFactsIsUnresolved) {
+    const auto saved = MakeId("port-a", "GSM", 100, "serial-a", "Panel", "display-1");
+    for (const auto& current : {
+             MakeId("port-a", "DEL", 100, "serial-a", "Panel", "display-1"),
+             MakeId("port-a", "GSM", 200, "serial-a", "Panel", "display-1"),
+             MakeId("port-a", "GSM", 100, "serial-b", "Panel", "display-1"),
+         }) {
+        EXPECT_FALSE(ResolveStableDisplay(saved, {MakeEnum(current, 1, {0, 0, 1920, 1080})}).has_value());
+    }
+}
+
+TEST(DisplayIdentityResolver, ReusedConnectorDoesNotHideOriginalPanelAtAnotherPort) {
+    const auto saved = MakeId("port-a", "GSM", 100, "serial-a", "Panel", "display-1");
+    const std::vector<EnumeratedDisplayIdentity> list{
+        MakeEnum(MakeId("port-a", "GSM", 100, "serial-b", "Panel", "display-1"), 1, {0, 0, 1920, 1080}),
+        MakeEnum(MakeId("port-b", "GSM", 100, "serial-a", "Panel", "display-2"), 2, {1920, 0, 3840, 1080})};
+    const auto match = ResolveStableDisplay(saved, list);
+    ASSERT_TRUE(match.has_value());
+    EXPECT_EQ(match->index, 1u);
+    EXPECT_EQ(match->confidence, DisplayMatchConfidence::Serial);
+}
+
+TEST(DisplayIdentityResolver, KnownPanelFactsCannotDisappearAtTheSameConnector) {
+    const auto saved = MakeId("port-a", "GSM", 100, "serial-a", "Panel", "display-1");
+    for (const auto& current : {
+             MakeId("port-a", "", 100, "serial-a", "Panel", "display-1"),
+             MakeId("port-a", "GSM", 0, "serial-a", "Panel", "display-1"),
+             MakeId("port-a", "GSM", 100, "", "Panel", "display-1"),
+         }) {
+        EXPECT_FALSE(ResolveStableDisplay(saved, {MakeEnum(current, 1, {0, 0, 1920, 1080})}).has_value());
+    }
+}
+
+TEST(DisplayIdentityResolver, KnownSerialNeverDowngradesToUniqueModel) {
+    const auto saved = MakeId("old-port", "GSM", 100, "serial-a", "Panel", "display-1");
+    for (const auto& serial : {"serial-b", ""}) {
+        const auto current = MakeId("new-port", "GSM", 100, serial, "Panel", "display-1");
+        EXPECT_FALSE(ResolveStableDisplay(saved, {MakeEnum(current, 1, {0, 0, 1920, 1080})}).has_value());
+    }
+}
+
+TEST(DisplayIdentityResolver, DuplicateConnectorIdentityIsUnresolved) {
+    const auto saved = MakeId("port-a", "GSM", 100, "serial-a", "Panel", "display-1");
+    const std::vector<EnumeratedDisplayIdentity> list{MakeEnum(saved, 1, {0, 0, 1920, 1080}),
+                                                      MakeEnum(saved, 2, {1920, 0, 3840, 1080})};
+    EXPECT_FALSE(ResolveStableDisplay(saved, list).has_value());
+}
+
+TEST(DisplayIdentityResolver, DuplicateSerialIdentityIsUnresolved) {
+    const std::vector<EnumeratedDisplayIdentity> list{
+        MakeEnum(MakeId("port-a", "GSM", 100, "serial-a", "Panel", "display-1"), 1, {0, 0, 1920, 1080}),
+        MakeEnum(MakeId("port-b", "GSM", 100, "serial-a", "Panel", "display-2"), 2, {1920, 0, 3840, 1080})};
+    for (const auto& path : {"old-port", "port-a"}) {
+        const auto saved = MakeId(path, "GSM", 100, "serial-a", "Panel", "display-1");
+        EXPECT_FALSE(ResolveStableDisplay(saved, list).has_value());
+    }
+}
+
+TEST(DisplayIdentityResolver, SeriallessTwinsAreAmbiguousEvenAtTheSavedConnector) {
+    const auto saved = MakeId("port-a", "GSM", 100, "", "Panel", "display-1");
+    const std::vector<EnumeratedDisplayIdentity> list{
+        MakeEnum(saved, 1, {0, 0, 1920, 1080}),
+        MakeEnum(MakeId("port-b", "GSM", 100, "", "Panel", "display-2"), 2, {1920, 0, 3840, 1080})};
+    EXPECT_FALSE(ResolveStableDisplay(saved, list).has_value());
+}
+
+TEST(DisplayIdentityResolver, PanelFactsWithoutConnectorNeverDowngradeToGdi) {
+    const auto current = MakeId("port-a", "DEL", 200, "serial-b", "Panel", "display-1");
+    for (const auto& saved : {
+             MakeId("", "GSM", 100, "serial-a", "Panel", "display-1"),
+             MakeId("", "GSM", 0, "", "Panel", "display-1"),
+             MakeId("", "", 100, "", "Panel", "display-1"),
+             MakeId("", "", 0, "serial-a", "Panel", "display-1"),
+         }) {
+        EXPECT_FALSE(ResolveStableDisplay(saved, {MakeEnum(current, 1, {0, 0, 1920, 1080})}).has_value());
+    }
+}
+
+TEST(DisplayIdentityResolver, DuplicateDegradedGdiIdentityIsUnresolved) {
+    const auto saved = MakeId("", "", 0, "", "", "display-1");
+    const std::vector<EnumeratedDisplayIdentity> list{
+        MakeEnum(MakeId("port-a", "GSM", 100, "serial-a", "Panel", "display-1"), 1, {0, 0, 1920, 1080}),
+        MakeEnum(MakeId("port-b", "DEL", 200, "serial-b", "Other", "display-1"), 2, {1920, 0, 3840, 1080})};
+    EXPECT_FALSE(ResolveStableDisplay(saved, list).has_value());
+}
+
+TEST(DisplayIdentityResolver, ConnectorOnlyIdentityRetainsItsDocumentedWeakFallback) {
+    const auto saved = MakeId("port-a", "", 0, "", "", "display-1");
+    const auto current = MakeId("port-a", "GSM", 100, "serial-a", "Panel", "display-2");
+    const auto match = ResolveStableDisplay(saved, {MakeEnum(current, 1, {0, 0, 1920, 1080})});
+    ASSERT_TRUE(match.has_value());
+    EXPECT_EQ(match->index, 0u);
+    EXPECT_EQ(match->confidence, DisplayMatchConfidence::DevicePath);
+}
+
+TEST(DisplayIdentityResolver, UniqueSeriallessPanelCanGainAdditionalFactsAtTheSameConnector) {
+    const auto saved = MakeId("port-a", "GSM", 100, "", "Old label", "display-1");
+    const auto current = MakeId("port-a", "GSM", 100, "serial-a", "New label", "display-2");
+    const auto match = ResolveStableDisplay(saved, {MakeEnum(current, 1, {0, 0, 1920, 1080})});
+    ASSERT_TRUE(match.has_value());
+    EXPECT_EQ(match->index, 0u);
+    EXPECT_EQ(match->confidence, DisplayMatchConfidence::DevicePath);
+}
+
 // ===========================================================================
 // Region math
 // ===========================================================================

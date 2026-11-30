@@ -9,10 +9,10 @@ namespace exosnap {
 // StableDisplayId
 //
 // Persisted connector and panel facts used to restore a display/region target.
-// The ranked matcher prefers an exact connector path, even when the panel on
-// that connector has changed. This is not proof of physical-panel identity.
-// Serial/model fallbacks can resolve a panel at another connector when the
-// original path is absent. Runtime capture still keys on the resolved live
+// The ranked matcher requires saved panel facts to agree at a connector and
+// refuses ambiguous identities. A known serial cannot fall back to a model-only
+// match. Serial-less panels and degraded connector/GDI-only records still lack
+// a physical-panel identity guarantee. Runtime capture keys on the resolved live
 // display name rather than this persistence record.
 //
 // Field sources (see DisplayIdentityEnumerator):
