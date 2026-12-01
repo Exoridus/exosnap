@@ -158,8 +158,8 @@ TEST_F(InstallRegistryTest, UnterminatedRegistryPathCannotAuthorizeInstallation)
     // count. A non-NUL sentinel keeps this fixture's stored value unterminated.
     const std::wstring backing = directory + L'#';
     const DWORD path_bytes = static_cast<DWORD>(directory.size() * sizeof(wchar_t));
-    ASSERT_NO_FATAL_FAILURE(WriteValue(HKEY_CURRENT_USER, L"Software\\ExoSnap", L"InstallPath", REG_SZ,
-                                       backing.data(), path_bytes));
+    ASSERT_NO_FATAL_FAILURE(
+        WriteValue(HKEY_CURRENT_USER, L"Software\\ExoSnap", L"InstallPath", REG_SZ, backing.data(), path_bytes));
 
     std::wstring stored(directory.size(), L'!');
     DWORD type = 0;
