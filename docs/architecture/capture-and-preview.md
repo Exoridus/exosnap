@@ -30,7 +30,7 @@ Keeping duplication open can affect desktop presentation paths on some systems. 
 | Access loss before the first display frame | Bounded start hold, up to 15 seconds; suspend the ordinary first-frame guard while reopening, then restart that guard |
 | GPU/device removal | Fail the recording and finalize what can be finalized |
 | Captured window closes | End the recording; never select a replacement window |
-| Window is minimized or has no new content | Preserve the last frame; lack of motion alone is not a failure. WGC keeps delivering frames of a minimized window at its iconic caption size; those frames, and stale ones of that size dequeued after restore, are held back rather than read as a resize |
+| Window is minimized or has no new content | Preserve the last frame; lack of motion alone is not a failure. Hold iconic frames instead of treating them as resizes. If WGC reports different content dimensions but the visible DWM bounds are still the same size as at startup, reopen WGC once at the fixed recording size. Continue when a matching frame arrives. If WGC is still delivering mismatched frames after five seconds, report a capture failure |
 | Source dimensions change | Stop with the old/new dimensions and require a new recording |
 | Webcam disappears | Hold its last image and retry the same camera |
 

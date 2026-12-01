@@ -2,6 +2,7 @@
 #include "EditTimelineModels.h"
 #include "EditTrackLayoutModel.h"
 #include <QCoreApplication>
+#include <QFile>
 
 #include "diagnostics/AppLog.h"
 #include "models/EditTimelineModel.h"
@@ -12,7 +13,6 @@
 
 #include <QDir>
 #include <QFileInfo>
-#include <QLockFile>
 #include <QPointer>
 #include <QThread>
 #include <QVariantMap>
@@ -33,15 +33,13 @@ namespace {
 
 // Only authored output participates. Source verification, audition, locks and
 // selection can change independently without creating work to discard.
-bool SameAuthoredWorkspace(const edit::EditSnapshot& before, const edit::EditSnapshot& after, bool project) {
+bool SameAuthoredWorkspace(const edit::EditSnapshot& before, const edit::EditSnapshot& after) {
     if (&before == &after)
         return true;
     if (before.tracks != after.tracks || before.junctions != after.junctions || before.spacers != after.spacers ||
         before.result_range != after.result_range || before.timeline_end != after.timeline_end ||
         before.output_fps != after.output_fps || before.output_width != after.output_width ||
         before.output_height != after.output_height || before.clips.size() != after.clips.size())
-        return false;
-    if (project && (before.assets.size() != after.assets.size() || before.locked_track_ids != after.locked_track_ids))
         return false;
     const auto find_asset = [](const auto& snapshot, edit::Id id) -> const edit::Asset* {
         const auto found = std::find_if(snapshot.assets.begin(), snapshot.assets.end(),
@@ -50,11 +48,13 @@ bool SameAuthoredWorkspace(const edit::EditSnapshot& before, const edit::EditSna
     };
     auto clips = before.clips;
     std::set<edit::Id> checked;
-    const auto same_asset = [&](const edit::Asset* old_asset, const edit::Asset* asset) {
+    for (const auto& clip : after.clips) {
+        if (!checked.insert(clip.asset).second)
+            continue;
+        const auto* old_asset = find_asset(before, clip.asset);
+        const auto* asset = find_asset(after, clip.asset);
         if (!old_asset || !asset || old_asset->path != asset->path ||
-            old_asset->source_version != asset->source_version ||
-            (project &&
-             (old_asset->id != asset->id || old_asset->name != asset->name || old_asset->markers != asset->markers)))
+            old_asset->source_version != asset->source_version)
             return false;
         const auto& old_mix = old_asset->input_mix_selection;
         const auto& mix = asset->input_mix_selection;
@@ -63,25 +63,37 @@ bool SameAuthoredWorkspace(const edit::EditSnapshot& before, const edit::EditSna
         // choice or a changed source binding.
         if (old_asset->mix_decision_required && mix &&
             mix->authority == edit::InputMixAuthority::VerifiedRecordedDefault) {
-            edit::RebaseImportedAudioDefaults(clips, asset->id, *mix);
+            edit::RebaseImportedAudioDefaults(clips, clip.asset, *mix);
         } else if (bool(old_mix) != bool(mix) ||
                    (mix && (old_mix->selected_stream_identities != mix->selected_stream_identities ||
                             old_mix->authority != mix->authority))) {
             return false;
         }
-        return true;
-    };
-    if (project) {
-        for (size_t i = 0; i < after.assets.size(); ++i)
-            if (!same_asset(before.assets[i].get(), after.assets[i].get()))
-                return false;
-    } else {
-        for (const auto& clip : after.clips)
-            if (checked.insert(clip.asset).second &&
-                !same_asset(find_asset(before, clip.asset), find_asset(after, clip.asset)))
-                return false;
     }
     return clips == after.clips;
+}
+
+bool SameProject(const edit::EditSnapshot& before, const edit::EditSnapshot& after) {
+    if (&before == &after)
+        return true;
+    if (before.assets.size() != after.assets.size() || before.locked_track_ids != after.locked_track_ids ||
+        !SameAuthoredWorkspace(before, after))
+        return false;
+    for (size_t i = 0; i < after.assets.size(); ++i) {
+        const auto& a = *before.assets[i];
+        const auto& b = *after.assets[i];
+        const bool a_confirmed = !a.mix_decision_required && a.input_mix_selection &&
+                                 a.input_mix_selection->authority == edit::InputMixAuthority::UserConfirmed;
+        const bool b_confirmed = !b.mix_decision_required && b.input_mix_selection &&
+                                 b.input_mix_selection->authority == edit::InputMixAuthority::UserConfirmed;
+        // Verification can bind a content digest after a user choice was saved.
+        if (a.id != b.id || a.path != b.path || a.source_version != b.source_version || a.markers != b.markers ||
+            a_confirmed != b_confirmed ||
+            (a_confirmed &&
+             a.input_mix_selection->selected_stream_identities != b.input_mix_selection->selected_stream_identities))
+            return false;
+    }
+    return true;
 }
 
 const QString kEmptyValue = QStringLiteral("\xe2\x80\x94");
@@ -117,15 +129,13 @@ int64_t SnapTrimBoundaryUs(int64_t requested_us, const std::vector<int64_t>& key
 EditSessionAdapter::EditSessionAdapter(QObject* parent) : QObject(parent) {
     initial_workspace_ = workspace_.snapshot();
     observed_workspace_ = initial_workspace_;
+    project_baseline_ = initial_workspace_;
     connect(this, &EditSessionAdapter::workspaceChanged, this, [this] {
         (void)closeGuardRevision();
         emit unsavedEditsChanged();
-    });
-    connect(this, &EditSessionAdapter::interactionSettingsChanged, this, [this] {
-        if (project_tracking_) {
-            (void)closeGuardRevision();
-            emit unsavedEditsChanged();
-        }
+        emit projectChanged();
+        if (recovery_lock_ && !project_timer_.isActive())
+            project_timer_.start();
     });
     track_layout_ = new EditTrackLayoutModel(this);
     media_model_ = new EditTimelineClipModel(this);
@@ -159,8 +169,6 @@ EditSessionAdapter::EditSessionAdapter(QObject* parent) : QObject(parent) {
     verification_pool_.setMaxThreadCount(1);
     keyframe_pool_.setThreadPriority(QThread::LowestPriority);
     verification_pool_.setThreadPriority(QThread::LowestPriority);
-    project_pool_.setMaxThreadCount(1);
-    project_pool_.setThreadPriority(QThread::LowPriority);
 }
 
 EditSessionAdapter::~EditSessionAdapter() {
@@ -171,6 +179,11 @@ EditSessionAdapter::~EditSessionAdapter() {
     import_cancelled_->store(true, std::memory_order_relaxed);
     keyframe_cancelled_->store(true, std::memory_order_relaxed);
     optional_io_budget_->Close();
+    if (preserve_checkpoint_)
+        preserveProjectRecovery();
+    project_pool_.waitForDone();
+    if (recovery_lock_ && (!preserve_checkpoint_ || discard_checkpoint_on_quit_))
+        QFile::remove(recovery_path_);
     keyframe_pool_.clear();
     metadata_pool_.clear();
     verification_pool_.clear();
@@ -501,23 +514,29 @@ void EditSessionAdapter::setExportRunning(bool running) {
     emit exportRunningChanged();
 }
 
+bool EditSessionAdapter::projectDirty() const {
+    return recovered_project_ || !matchesProjectState(project_state_) ||
+           !SameProject(*project_baseline_, *workspace_.snapshot());
+}
+
 bool EditSessionAdapter::hasUnsavedEdits() const {
-    return recovered_project_ || (project_tracking_ && editingOptions() != saved_options_) ||
-           !SameAuthoredWorkspace(*initial_workspace_, *workspace_.snapshot(), project_tracking_);
+    if (projects_active_)
+        return projectDirty();
+    return !SameAuthoredWorkspace(*initial_workspace_, *workspace_.snapshot());
 }
 
 bool EditSessionAdapter::canEstablishInitialWorkspace() const {
-    return !project_tracking_ && initial_workspace_->clips.empty() && workspace_.clips().empty() && !hasUnsavedEdits();
+    return initial_workspace_->clips.empty() && workspace_.clips().empty() && !hasUnsavedEdits();
 }
 
 quint64 EditSessionAdapter::closeGuardRevision() const {
     const auto current = workspace_.snapshot();
-    const auto options = editingOptions();
-    if ((project_tracking_ && observed_options_ != options) ||
-        !SameAuthoredWorkspace(*observed_workspace_, *current, project_tracking_))
+    if (projects_active_ ? !SameProject(*observed_workspace_, *current) || !matchesProjectState(observed_project_state_)
+                         : !SameAuthoredWorkspace(*observed_workspace_, *current))
         ++close_guard_revision_;
+    if (projects_active_ && !matchesProjectState(observed_project_state_))
+        observed_project_state_ = projectSessionState();
     observed_workspace_ = current;
-    observed_options_ = options;
     return close_guard_revision_;
 }
 
@@ -600,17 +619,11 @@ void EditSessionAdapter::setPositionUs(qint64 position_us) {
 
 // Explicitly clear the workspace and release decoder resources. Navigation never calls this.
 void EditSessionAdapter::close() {
-    if (project_tracking_) {
-        newProject(closeGuardRevision());
-        if (project_busy_)
-            return;
-    } else {
-        resetWorkspace();
-    }
-    emit closeRequested();
+    resetWorkspace(!project_path_.isEmpty() || workspace_.canUndo() || workspace_.canRedo());
+    resetProject();
 }
 
-void EditSessionAdapter::resetWorkspace() {
+void EditSessionAdapter::resetWorkspace(bool force) {
     cancelSourceReplacement();
     cancelSourceAudioChoice();
     source_cancelled_->store(true, std::memory_order_relaxed);
@@ -631,10 +644,12 @@ void EditSessionAdapter::resetWorkspace() {
     media_revision_ = (std::numeric_limits<edit::Revision>::max)();
     // A fixture context carries a duration but no master path, and must close
     // just as completely as a real clip -- hence not `open_` alone.
-    const bool had_clip = project_tracking_ || open_ || duration_ms_ > 0 || !context_.output_path.isEmpty() ||
+    const bool had_clip = open_ || duration_ms_ > 0 || !context_.output_path.isEmpty() ||
                           !workspace_.assets().empty() || !workspace_.clips().empty() || hasUnsavedEdits();
-    if (!had_clip)
+    if (!had_clip && !force) {
+        emit closeRequested();
         return;
+    }
 
     const bool was_open = open_;
     // A keyframe scan still running for this clip belongs to a generation nobody
@@ -648,10 +663,6 @@ void EditSessionAdapter::resetWorkspace() {
         emit auditionChanged();
     }
     selection_.clear();
-    if (clip_clipboard_) {
-        clip_clipboard_.reset();
-        emit clipboardChanged();
-    }
     time_selection_in_us_ = time_selection_out_us_ = -1;
     selected_gap_ = {};
     selected_gap_track_ = selected_spacer_ = selected_transition_ = 0;
@@ -684,6 +695,7 @@ void EditSessionAdapter::resetWorkspace() {
         emit openChanged();
 
     emit clipClosed();
+    emit closeRequested();
 }
 
 QString EditSessionAdapter::formatTimestamp(qint64 position_ms) const {

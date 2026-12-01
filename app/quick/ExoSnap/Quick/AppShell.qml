@@ -189,7 +189,7 @@ Item {
         case ShellAdapter.SettingsPage:
             return settingsLoader.status === Loader.Ready;
         case ShellAdapter.DiagnosticsPage:
-            return diagnosticsLoader.status === Loader.Ready && diagnosticsLoader.item.overviewReady;
+            return diagnosticsLoader.status === Loader.Ready;
         case ShellAdapter.LogsPage:
             return diagnosticsLoader.status === Loader.Ready && diagnosticsLoader.item.logsViewReady;
         case ShellAdapter.AboutPage:

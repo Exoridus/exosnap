@@ -707,7 +707,9 @@ int RunQuickAutoEdit(QCoreApplication& app, QuickApplication& application, QQuic
         }
     }
 
-    if (!session->open()) {
+    const bool imported =
+        waitFor("the recording import", kClipOpenTimeoutMs, 50, [session]() { return !session->importPending(); });
+    if (!imported || !session->open()) {
         log.record(QStringLiteral("open"), false, QStringLiteral("the edit session never opened a clip"));
         writeReport(options.report_path,
                     QJsonObject{{QStringLiteral("stages"), log.stages}, {QStringLiteral("passed"), false}});

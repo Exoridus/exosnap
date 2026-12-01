@@ -3,11 +3,11 @@
 #include "models/EditClipboard.h"
 #include "models/EditContext.h"
 #include "models/EditPointerGeometry.h"
-#include "models/EditProjectFile.h"
 #include "models/EditSelection.h"
 #include "models/EditSourceImport.h"
 #include "models/EditWorkspace.h"
 
+#include <QLockFile>
 #include <QObject>
 #include <QPointer>
 #include <QString>
@@ -20,7 +20,6 @@
 
 #include <exosnap/engine/mp4_remuxer.h>
 
-#include <array>
 #include <atomic>
 #include <cstdint>
 #include <functional>
@@ -34,7 +33,6 @@
 #include <vector>
 
 class QMimeData;
-class QLockFile;
 
 namespace exosnap {
 class BackgroundStorageBudget;
@@ -75,6 +73,10 @@ class EditSessionAdapter : public QObject {
     Q_MOC_INCLUDE("EditTrackLayoutModel.h")
     Q_MOC_INCLUDE("EditTimelineModels.h")
 
+    Q_PROPERTY(QString projectPath READ projectPath NOTIFY projectChanged FINAL)
+    Q_PROPERTY(bool projectBusy READ projectBusy NOTIFY projectChanged FINAL)
+    Q_PROPERTY(bool projectDirty READ projectDirty NOTIFY projectChanged FINAL)
+    Q_PROPERTY(QStringList recoverableProjects READ recoverableProjects NOTIFY projectChanged FINAL)
     Q_PROPERTY(bool open READ open NOTIFY openChanged FINAL)
     Q_PROPERTY(QUrl layoutSettingsLocation READ layoutSettingsLocation CONSTANT FINAL)
     Q_PROPERTY(bool deliveryPending READ deliveryPending NOTIFY clipChanged FINAL)
@@ -116,11 +118,6 @@ class EditSessionAdapter : public QObject {
     Q_PROPERTY(QString workspaceError READ workspaceError NOTIFY workspaceChanged FINAL)
     Q_PROPERTY(bool hasPendingImportedMedia READ hasPendingImportedMedia NOTIFY pendingPlacementChanged FINAL)
     Q_PROPERTY(bool importPending READ importPending NOTIFY importPendingChanged FINAL)
-    Q_PROPERTY(QString projectName READ projectName NOTIFY projectChanged FINAL)
-    Q_PROPERTY(QString projectMessage READ projectMessage NOTIFY projectChanged FINAL)
-    Q_PROPERTY(bool projectBusy READ projectBusy NOTIFY projectChanged FINAL)
-    Q_PROPERTY(bool projectHasPath READ projectHasPath NOTIFY projectChanged FINAL)
-    Q_PROPERTY(bool projectRecoveryAvailable READ projectRecoveryAvailable NOTIFY projectChanged FINAL)
     Q_PROPERTY(QVariantList transitions READ transitions NOTIFY workspaceChanged FINAL)
     Q_PROPERTY(qulonglong selectedTransition READ selectedTransition NOTIFY workspaceChanged FINAL)
     Q_PROPERTY(bool snapping READ snappingEnabled WRITE setSnapping NOTIFY interactionSettingsChanged FINAL)
@@ -160,6 +157,27 @@ class EditSessionAdapter : public QObject {
     Q_PROPERTY(bool fixedTimelineEnd READ fixedTimelineEnd NOTIFY workspaceChanged FINAL)
 
   public:
+    Q_INVOKABLE void initializeProjects();
+    Q_INVOKABLE void preserveProjectRecovery();
+    void discardProjectRecoveryOnQuit();
+    Q_INVOKABLE void newProject(qulonglong discard_revision = 0, bool discard = false);
+    Q_INVOKABLE void openProject(const QUrl& url, qulonglong discard_revision = 0, bool discard = false);
+    Q_INVOKABLE void saveProject(const QUrl& url);
+    Q_INVOKABLE void saveCurrentProject() {
+        saveProject(QUrl::fromLocalFile(project_path_));
+    }
+    Q_INVOKABLE void recoverProject(const QString& path, qulonglong discard_revision = 0, bool discard = false);
+    const QString& projectPath() const {
+        return project_path_;
+    }
+    bool projectBusy() const {
+        return project_busy_;
+    }
+    bool projectDirty() const;
+    const QStringList& recoverableProjects() const {
+        return recoverable_projects_;
+    }
+
     enum RangeBandTarget {
         RangeBandNone = static_cast<int>(edit::RangePointerTarget::None),
         RangeBandCreate = static_cast<int>(edit::RangePointerTarget::Create),
@@ -486,27 +504,6 @@ class EditSessionAdapter : public QObject {
     [[nodiscard]] bool importPending() const noexcept {
         return pending_imports_ > 0;
     }
-
-    void enableProjectRecovery(const QString& configuration_directory);
-    void finishProjectRecovery(bool discard = false);
-    Q_INVOKABLE void newProject(qulonglong consent_revision);
-    Q_INVOKABLE void openProject(const QUrl& url, qulonglong consent_revision);
-    Q_INVOKABLE void saveProject(const QUrl& destination = {});
-    Q_INVOKABLE void recoverProject(qulonglong consent_revision);
-    Q_INVOKABLE void discardProjectRecovery();
-    [[nodiscard]] QString projectName() const;
-    [[nodiscard]] const QString& projectMessage() const {
-        return project_message_;
-    }
-    [[nodiscard]] bool projectBusy() const {
-        return project_busy_;
-    }
-    [[nodiscard]] bool projectHasPath() const {
-        return !project_path_.isEmpty();
-    }
-    [[nodiscard]] bool projectRecoveryAvailable() const {
-        return project_recovery_available_;
-    }
     // Advances once per timeline edit attempt that reached the model or was
     // refused by it, whether or not anything changed. Compared before and after
     // an intent, it separates "the edit was refused" from "nothing was
@@ -616,7 +613,7 @@ class EditSessionAdapter : public QObject {
     void setExportRunning(bool running);
     [[nodiscard]] bool hasUnsavedEdits() const;
     // Changes whenever authored content changes, including undo and reset.
-    Q_INVOKABLE [[nodiscard]] quint64 closeGuardRevision() const;
+    [[nodiscard]] Q_INVOKABLE quint64 closeGuardRevision() const;
 
     // A trim handle was released at these millisecond positions. Clamps against
     // the other handle and the clip length, snaps, stores, and reports the frame
@@ -647,6 +644,9 @@ class EditSessionAdapter : public QObject {
     edit::Id addProbedMediaForHarness(const QString& path, const engine::EditMediaMetadata& metadata, bool append);
 
   signals:
+    void projectChanged();
+    void projectSaved();
+    void projectError(const QString& message);
     void selectionChanged();
     void editRangeCommitted(qint64 start_us, qint64 end_us);
     void editRangeCleared();
@@ -665,7 +665,6 @@ class EditSessionAdapter : public QObject {
     void selectedClipSummaryChanged();
     void sourceVerificationChanged(qulonglong asset);
     void importPendingChanged();
-    void projectChanged();
     void pendingPlacementChanged();
     void directoryDropRequested(qulonglong request_id, const QVariantList& roots, const QVariantList& candidates,
                                 qint64 at_us, const QString& reason);
@@ -693,6 +692,41 @@ class EditSessionAdapter : public QObject {
     void closeRequested();
 
   private:
+    QString project_path_;
+    QByteArray project_digest_;
+    bool project_busy_ = false;
+    bool recovered_project_ = false;
+    QString recovery_path_;
+    QString recovered_from_;
+    QByteArray recovered_digest_;
+    QStringList recoverable_projects_;
+    bool projects_active_ = false;
+    std::unique_ptr<QLockFile> recovery_lock_;
+    QTimer project_timer_;
+    QThreadPool project_pool_;
+    bool recovery_busy_ = false;
+    std::shared_ptr<const edit::EditSnapshot> project_baseline_;
+    std::shared_ptr<const edit::EditSnapshot> recovery_snapshot_;
+    edit::ProjectSessionState project_state_;
+    edit::ProjectSessionState recovery_state_;
+    mutable edit::ProjectSessionState observed_project_state_;
+    uint64_t recovery_generation_ = 0;
+    bool preserve_checkpoint_ = false;
+    bool discard_checkpoint_on_quit_ = false;
+    edit::ProjectSessionState projectSessionState() const {
+        return {markers_, autoCrossfade};
+    }
+    bool matchesProjectState(const edit::ProjectSessionState& state) const {
+        return autoCrossfade == state.auto_crossfade && markers_ == state.markers;
+    }
+    void resetProject();
+    void resetWorkspace(bool force);
+    bool allowProjectReplacement(qulonglong discard_revision, bool discard);
+    void loadProject(const QString& path, qulonglong discard_revision, bool discard, bool recovery);
+    void checkpointProject();
+    void retireCheckpoint();
+    void refreshRecoveries();
+    void initializeProjectRecovery(const QString& location);
     bool auto_key_ = false;
     friend class EditSessionAdapterTestPeer;
     void scheduleSourceVerification(std::function<void()> task);
@@ -878,36 +912,12 @@ class EditSessionAdapter : public QObject {
     void startKeyframeScan(std::shared_ptr<const engine::MediaReadCapability> source = {});
     void setTrimUs(int64_t start_us, int64_t end_us);
     bool canEstablishInitialWorkspace() const;
-    void resetWorkspace();
-    using EditingOptions = std::array<bool, 4>;
-    [[nodiscard]] EditingOptions editingOptions() const;
-    void setProjectOptions(const EditingOptions& options);
-    void readProject(const QString& path, quint64 consent_revision, bool recovery);
-    void restoreProjectSources();
-    void scheduleProjectRecovery();
-    void clearOwnedRecovery(bool discard_pending = false);
-    void projectError(edit::ProjectFileError error);
 
     EditContext context_;
     edit::Workspace workspace_;
     std::shared_ptr<const edit::EditSnapshot> initial_workspace_;
     mutable std::shared_ptr<const edit::EditSnapshot> observed_workspace_;
     mutable quint64 close_guard_revision_ = 0;
-    bool project_tracking_ = false;
-    bool recovered_project_ = false;
-    bool project_busy_ = false;
-    bool project_recovery_available_ = false;
-    bool project_recovery_write_pending_ = false;
-    quint64 project_recovery_revision_ = 0;
-    std::shared_ptr<const edit::EditSnapshot> project_recovery_snapshot_;
-    QString project_path_;
-    QString project_message_;
-    QString project_recovery_path_;
-    QByteArray project_digest_;
-    EditingOptions saved_options_{true, false, true, true};
-    mutable EditingOptions observed_options_{saved_options_};
-    std::unique_ptr<QLockFile> project_recovery_lock_;
-    QTimer project_recovery_timer_;
     EditTrackLayoutModel* track_layout_ = nullptr;
     QString workspace_error_;
     QVariantList facts_;
@@ -933,7 +943,6 @@ class EditSessionAdapter : public QObject {
     QThreadPool keyframe_pool_;
     QThreadPool metadata_pool_;
     QThreadPool verification_pool_;
-    QThreadPool project_pool_;
 };
 
 } // namespace exosnap::quick

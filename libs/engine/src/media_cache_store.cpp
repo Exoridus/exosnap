@@ -633,8 +633,8 @@ bool MediaCacheStore::Writer::Read(std::uint64_t offset, std::span<std::uint8_t>
     if (state_->store->retired.load(std::memory_order_acquire) || !state_->active || offset > state_->payload_size ||
         bytes.size() > state_->payload_size - offset)
         return false;
-    return SeekTo(state_->file.get(), kFixedHeaderBytes + state_->key.size() + offset) &&
-           (bytes.empty() || std::fread(bytes.data(), 1, bytes.size(), state_->file.get()) == bytes.size());
+    return bytes.empty() || (SeekTo(state_->file.get(), kFixedHeaderBytes + state_->key.size() + offset) &&
+                             std::fread(bytes.data(), 1, bytes.size(), state_->file.get()) == bytes.size());
 }
 
 bool MediaCacheStore::Writer::Publish(std::string& error, const std::function<bool()>& continue_io) {

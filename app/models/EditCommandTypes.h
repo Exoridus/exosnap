@@ -262,6 +262,9 @@ struct Asset {
     bool mix_decision_required = false;
     std::optional<OriginalRecipeAnchor> original_recipe;
     uint64_t source_version = 0;
+    // Legacy sources without a stream descriptor still require an exact
+    // content identity before reopening media from a project path.
+    std::optional<std::array<uint8_t, 32>> legacy_content_sha256;
 };
 
 struct Clip {
@@ -632,6 +635,12 @@ using EditCommand =
                  AddSpacer, MoveSpacer, TrimSpacer, RemoveSpacer, CloseGap, SplitRange, AdjustRangeGain, RenameTrack,
                  PasteClips, ReplaceAssetSource, CrossfadeAtCut, RemoveOverlap>;
 
+struct ProjectSessionState {
+    std::vector<RecordingMarker> markers;
+    bool auto_crossfade = true;
+    bool operator==(const ProjectSessionState&) const = default;
+};
+
 struct EditSnapshot {
     Revision revision = 0;
     std::vector<std::shared_ptr<const Asset>> assets;
@@ -648,12 +657,6 @@ struct EditSnapshot {
     TimelineEnd timeline_end;
     uint64_t source_version_high_watermark = 0;
 };
-
-inline bool ProjectEntityCountFits(const EditSnapshot& snapshot) {
-    constexpr size_t limit = 4096;
-    return snapshot.assets.size() <= limit && snapshot.tracks.size() <= limit && snapshot.clips.size() <= limit &&
-           snapshot.junctions.size() <= limit && snapshot.spacers.size() <= limit;
-}
 
 struct EditPreview {
     Revision base_revision = 0;

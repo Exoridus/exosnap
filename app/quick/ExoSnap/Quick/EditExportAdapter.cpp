@@ -167,15 +167,15 @@ struct EditExportAdapter::PreparedExport {
 
     bool VerifySource(engine::TimelineMediaSource& source, std::string& error,
                       const std::atomic<bool>& cancelled) const {
+        if (source.identity_proof && (!source.access || source.identity_proof->Source() != source.access)) {
+            error = "The export identity proof does not match its admitted source.";
+            return false;
+        }
         const auto imported =
             std::find_if(assets.begin(), assets.end(), [&](const auto& asset) { return asset.id == source.id; });
         if (imported == assets.end() || imported->state != edit::AssetState::Available) {
-            error = EditExportAdapter::tr("An export source is unavailable. Verify or relink it in Project media.")
+            error = QCoreApplication::translate("EditExportAdapter", "Relink the unavailable source before exporting.")
                         .toStdString();
-            return false;
-        }
-        if (source.identity_proof && (!source.access || source.identity_proof->Source() != source.access)) {
-            error = "The export identity proof does not match its admitted source.";
             return false;
         }
         if (!source.access) {
@@ -186,7 +186,7 @@ struct EditExportAdapter::PreparedExport {
             }
             source.access = *acquired.value();
         }
-        std::optional<std::array<uint8_t, 32>> expected;
+        auto expected = imported->legacy_content_sha256;
         if (imported->source_descriptor) {
             const auto& fingerprint = imported->source_descriptor->asset_identity_fingerprint;
             if (std::any_of(fingerprint.begin(), fingerprint.end(), [](uint8_t byte) { return byte != 0; }))
@@ -287,20 +287,11 @@ struct EditExportAdapter::PreparedExport {
             QVariantMap row{{QStringLiteral("asset"), QVariant::fromValue<qulonglong>(clip.asset)},
                             {QStringLiteral("position"), position}};
             QString name;
-            if (source != snapshot.sources.end()) {
-                const auto& streams = source->metadata.streams;
-                const auto physical = std::find_if(streams.begin(), streams.end(), [&](const auto& stream) {
-                    return stream.kind == engine::TimelineStreamKind::Audio &&
-                           stream.container_index == clip.stream->container_index;
-                });
-                if (physical != streams.end() && physical->stream_identity)
-                    for (const auto& track : source->metadata.audio_metadata.actual_tracks)
-                        if (track.track_id == *physical->stream_identity) {
-                            name = QString::fromStdString(track.name);
-                            row.insert(QStringLiteral("role"), QString::fromStdString(track.role));
-                            break;
-                        }
-            }
+            if (source != snapshot.sources.end())
+                if (const auto* track = FindEditExportAudioTrack(source->metadata, *clip.stream)) {
+                    name = QString::fromStdString(track->name);
+                    row.insert(QStringLiteral("role"), QString::fromStdString(track->role));
+                }
             // Foreign media rarely names its streams; the reviewer still has to
             // tell which file and stream a row stands for.
             if (name.isEmpty())

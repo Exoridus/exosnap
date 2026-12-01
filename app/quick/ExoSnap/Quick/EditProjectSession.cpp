@@ -1,397 +1,401 @@
 #include "EditSessionAdapter.h"
+#include "models/EditProjectMedia.h"
+#include "services/EditProjectStore.h"
+#include "settings/ConfigPaths.h"
 
+#include <QDateTime>
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
-#include <QLockFile>
-#include <QMetaObject>
-#include <QPointer>
+#include <QUuid>
 
 #include <exosnap/engine/edit_player_engine.h>
 
-#include <Windows.h>
-
 namespace exosnap::quick {
 namespace {
-
-constexpr int kRecoveryIntervalMs = 8000;
-
-using PathPin = std::unique_ptr<void, decltype(&CloseHandle)>;
-
-bool PinLocalComponent(const QString& component, bool directory, bool optional, std::vector<PathPin>& pins) {
-    const auto native = QDir::toNativeSeparators(component).toStdWString();
-    const auto handle = CreateFileW(native.c_str(), FILE_READ_ATTRIBUTES, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
-                                    FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS, nullptr);
-    if (handle == INVALID_HANDLE_VALUE)
-        return optional && GetLastError() == ERROR_FILE_NOT_FOUND;
-    PathPin pin(handle, CloseHandle);
-    FILE_ATTRIBUTE_TAG_INFO attributes{};
-    if (!GetFileInformationByHandleEx(handle, FileAttributeTagInfo, &attributes, sizeof(attributes)) ||
-        (attributes.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 ||
-        ((attributes.FileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) != directory)
-        return false;
-    pins.push_back(std::move(pin));
-    return true;
+std::array<uint8_t, 32> ExpectedIdentity(const edit::Asset& asset) {
+    if (asset.source_descriptor)
+        return asset.source_descriptor->asset_identity_fingerprint;
+    return asset.legacy_content_sha256.value_or(std::array<uint8_t, 32>{});
 }
 
-std::vector<PathPin> PinLocalProjectSource(const QString& path) {
-    const auto normal = QDir::fromNativeSeparators(path);
-    if (normal.size() < 3 || normal.at(1) != QLatin1Char(':') || normal.at(2) != QLatin1Char('/') ||
-        normal.mid(2).contains(QLatin1Char(':')))
-        return {};
-    if (GetDriveTypeW(QDir::toNativeSeparators(normal.first(3)).toStdWString().c_str()) != DRIVE_FIXED)
-        return {};
-    // Retain each ancestor until the path-based media APIs have opened the local files.
-    std::vector<PathPin> pins;
-    for (qsizetype end = normal.indexOf(QLatin1Char('/'), 3); end >= 0; end = normal.indexOf(QLatin1Char('/'), end + 1))
-        if (!PinLocalComponent(normal.first(end), true, false, pins))
-            return {};
-    if (!PinLocalComponent(normal, false, false, pins) ||
-        !PinLocalComponent(normal + QStringLiteral(".exosnap.json"), false, true, pins))
-        return {};
-    return pins;
+bool KnownIdentity(const std::array<uint8_t, 32>& identity) {
+    return std::any_of(identity.begin(), identity.end(), [](uint8_t byte) { return byte != 0; });
 }
 
-edit::ProjectDocument CaptureDocument(const edit::EditSnapshot& snapshot, const std::array<bool, 4>& options) {
-    return {snapshot, options[0], options[1], options[2], options[3]};
-}
-
-QString ProjectPath(const QString& requested) {
-    if (requested.isEmpty())
-        return {};
-    const QFileInfo file(requested);
-    if (file.isSymLink() || file.isJunction())
-        return {};
-    const auto canonical = file.canonicalFilePath();
-    if (!canonical.isEmpty())
-        return canonical;
-    const auto parent = QFileInfo(file.absolutePath()).canonicalFilePath();
-    return parent.isEmpty() ? QString() : QDir(parent).filePath(file.fileName());
+template <class Publications>
+void BindProjectIdentities(edit::EditSnapshot& captured, const Publications& sources, bool verify_pending,
+                           const engine::BackgroundIoAdmission& admission,
+                           const std::shared_ptr<std::atomic<bool>>& generation) {
+    for (auto& source : captured.assets) {
+        const auto publication = sources.find(source->id);
+        if ((KnownIdentity(ExpectedIdentity(*source)) && !source->mix_decision_required) ||
+            publication == sources.end() || !publication->second.access ||
+            publication->second.version != source->source_version)
+            continue;
+        auto proof = publication->second.proof;
+        if (!proof && verify_pending) {
+            const auto verified = engine::VerifyMediaIdentity(
+                publication->second.access,
+                KnownIdentity(ExpectedIdentity(*source)) ? std::optional{ExpectedIdentity(*source)} : std::nullopt, {},
+                admission, generation.get());
+            if (verified.succeeded())
+                proof = *verified.value();
+        }
+        if (!proof ||
+            (KnownIdentity(ExpectedIdentity(*source)) && ExpectedIdentity(*source) != proof->Identity().sha256))
+            continue;
+        auto asset = std::make_shared<edit::Asset>(*source);
+        if (asset->source_descriptor) {
+            auto descriptor = std::make_shared<edit::ValidatedSourceDescriptor>(*asset->source_descriptor);
+            descriptor->asset_identity_fingerprint = proof->Identity().sha256;
+            asset->source_descriptor = std::move(descriptor);
+            if (asset->input_mix_selection)
+                asset->input_mix_selection->asset_identity_fingerprint = proof->Identity().sha256;
+        } else {
+            asset->legacy_content_sha256 = proof->Identity().sha256;
+        }
+        if (asset->mix_decision_required) {
+            auto metadata = publication->second.metadata;
+            if (verify_pending &&
+                (!metadata || metadata->audio_metadata.status == engine::AudioMetadataStatus::Pending))
+                metadata = std::make_shared<engine::EditMediaMetadata>(
+                    engine::ProbeEditMedia(publication->second.access, {}, admission, generation.get(), true));
+            if (metadata && metadata->audio_metadata.status == engine::AudioMetadataStatus::Verified &&
+                metadata->audio_metadata.manifest && !metadata->audio_metadata.monitoring_confirmation_required)
+                edit::FinalizeProjectRecordedDefault(
+                    *asset, captured.clips,
+                    edit::DescribeSourceImport(*metadata, asset->duration, publication->second.access));
+        }
+        source = std::move(asset);
+    }
 }
 
 } // namespace
 
-EditSessionAdapter::EditingOptions EditSessionAdapter::editingOptions() const {
-    return {snapping, ripple, autoCrossfade, linkedSelection};
+void EditSessionAdapter::initializeProjects() {
+    if (recovery_lock_)
+        return;
+    initializeProjectRecovery(settings::ResolveAppDataDir());
 }
 
-void EditSessionAdapter::setProjectOptions(const EditingOptions& options) {
-    snapping = options[0];
-    ripple = options[1];
-    autoCrossfade = options[2];
-    linkedSelection = options[3];
-}
-
-QString EditSessionAdapter::projectName() const {
-    return project_path_.isEmpty() ? tr("Untitled project") : QFileInfo(project_path_).completeBaseName();
-}
-
-void EditSessionAdapter::enableProjectRecovery(const QString& configuration_directory) {
-    project_tracking_ = true;
-    const auto directory = QDir(configuration_directory).filePath(QStringLiteral("editor-recovery"));
-    if (!QDir().mkpath(directory)) {
-        project_message_ = tr("Automatic project recovery is unavailable.");
-        emit projectChanged();
+void EditSessionAdapter::initializeProjectRecovery(const QString& location) {
+    projects_active_ = true;
+    QDir dir(location);
+    if (!dir.mkpath(QStringLiteral("editor-recovery")) || !dir.cd(QStringLiteral("editor-recovery"))) {
+        emit projectError(tr("The editor recovery folder is unavailable."));
         return;
     }
-    const auto path = QDir(directory).filePath(QStringLiteral("draft.exosnap"));
-    auto lock = std::make_unique<QLockFile>(QDir(directory).filePath(QStringLiteral("owner.lock")));
+    const auto stamp = QDateTime::currentDateTime().toString(QStringLiteral("yyyy-MM-dd HH-mm-ss"));
+    recovery_path_ = dir.filePath(stamp + QLatin1Char(' ') + QUuid::createUuid().toString(QUuid::WithoutBraces) +
+                                  QStringLiteral(".exorecovery"));
+    auto lock = std::make_unique<QLockFile>(recovery_path_ + QStringLiteral(".lock"));
     lock->setStaleLockTime(0);
-    if (!lock->tryLock()) {
-        project_message_ = tr("Automatic project recovery is in use by another ExoSnap instance.");
-        emit projectChanged();
+    if (!lock->tryLock(0)) {
+        emit projectError(tr("The editor recovery folder is unavailable."));
         return;
     }
-    project_recovery_lock_ = std::move(lock);
-    project_recovery_path_ = path;
-    project_recovery_available_ = QFile::exists(path);
-    connect(&project_recovery_timer_, &QTimer::timeout, this, &EditSessionAdapter::scheduleProjectRecovery);
-    project_recovery_timer_.start(kRecoveryIntervalMs);
+    recovery_lock_ = std::move(lock);
+    project_pool_.setMaxThreadCount(1);
+    project_timer_.setSingleShot(true);
+    project_timer_.setInterval(2000);
+    connect(&project_timer_, &QTimer::timeout, this, &EditSessionAdapter::checkpointProject);
+    const auto changed = [this] {
+        if (matchesProjectState(observed_project_state_))
+            return;
+        (void)closeGuardRevision();
+        emit projectChanged();
+        emit unsavedEditsChanged();
+        if (!project_timer_.isActive())
+            project_timer_.start();
+    };
+    connect(this, &EditSessionAdapter::markersChanged, this, changed);
+    connect(this, &EditSessionAdapter::interactionSettingsChanged, this, changed);
+    connect(this, &EditSessionAdapter::sourceVerificationChanged, this, [this](qulonglong id) {
+        if (sourceProof(id) && projectDirty()) {
+            recovery_snapshot_.reset();
+            project_timer_.start();
+        }
+    });
+    refreshRecoveries();
+    if (projectDirty())
+        project_timer_.start();
+}
+
+void EditSessionAdapter::refreshRecoveries() {
+    recoverable_projects_.clear();
+    const auto dir = QFileInfo(recovery_path_).absoluteDir();
+    for (const auto& file : dir.entryInfoList({QStringLiteral("*.exorecovery")}, QDir::Files, QDir::Time)) {
+        const QString path = file.absoluteFilePath();
+        if (path == recovery_path_)
+            continue;
+        QLockFile lock(path + QStringLiteral(".lock"));
+        lock.setStaleLockTime(0);
+        if (lock.tryLock(0))
+            recoverable_projects_.append(path);
+    }
     emit projectChanged();
 }
 
-void EditSessionAdapter::projectError(edit::ProjectFileError error) {
-    switch (error) {
-    case edit::ProjectFileError::None:
-        project_message_.clear();
-        break;
-    case edit::ProjectFileError::Io:
-        project_message_ = tr("The project file could not be read or written.");
-        break;
-    case edit::ProjectFileError::Invalid:
-        project_message_ = tr("The project is damaged or contains unsupported edit data.");
-        break;
-    case edit::ProjectFileError::UnsupportedVersion:
-        project_message_ = tr("This project was saved in an unsupported format version.");
-        break;
-    case edit::ProjectFileError::Changed:
-        project_message_ = tr("The project changed on disk. Save As to keep your edits in a separate file.");
-        break;
-    }
+void EditSessionAdapter::retireCheckpoint() {
+    project_timer_.stop();
+    recovery_snapshot_.reset();
+    recovery_state_ = {};
+    ++recovery_generation_;
+    recovery_busy_ = false;
+    const auto path = recovery_path_;
+    if (recovery_lock_)
+        project_pool_.start([path] { QFile::remove(path); });
 }
 
-void EditSessionAdapter::newProject(qulonglong consent_revision) {
-    if (project_busy_ || consent_revision != closeGuardRevision())
+void EditSessionAdapter::preserveProjectRecovery() {
+    if (!recovery_lock_ || discard_checkpoint_on_quit_ || !projectDirty())
         return;
-    project_tracking_ = true;
-    resetWorkspace();
-    recovered_project_ = false;
+    preserve_checkpoint_ = true;
+    ++recovery_generation_;
+    recovery_busy_ = false;
+    recovery_snapshot_.reset();
+    checkpointProject();
+}
+
+void EditSessionAdapter::discardProjectRecoveryOnQuit() {
+    // A save failure already queued on the UI thread can still request preservation.
+    discard_checkpoint_on_quit_ = true;
+    retireCheckpoint();
+}
+
+void EditSessionAdapter::checkpointProject() {
+    if (!recovery_lock_ || discard_checkpoint_on_quit_ || recovery_busy_)
+        return;
+    if (!projectDirty()) {
+        if (recovery_snapshot_)
+            retireCheckpoint();
+        return;
+    }
+    const auto snapshot = workspace_.snapshot();
+    if (snapshot == recovery_snapshot_ && matchesProjectState(recovery_state_))
+        return;
+    recovery_busy_ = true;
+    const auto path = recovery_path_;
+    project_pool_.start([this, path, snapshot, state = projectSessionState(), generation = recovery_generation_,
+                         sources = source_publications_] {
+        QByteArray digest;
+        auto captured = *snapshot;
+        BindProjectIdentities(captured, sources, false, {}, {});
+        const auto error = edit::EditProjectStore::Write(path, {}, std::move(captured), digest, true, state);
+        QMetaObject::invokeMethod(this, [this, snapshot, state, generation, error] {
+            if (generation != recovery_generation_)
+                return;
+            recovery_busy_ = false;
+            if (error.isEmpty()) {
+                recovery_snapshot_ = snapshot;
+                recovery_state_ = state;
+            } else
+                emit projectError(error);
+            if (snapshot != workspace_.snapshot() || !matchesProjectState(state))
+                project_timer_.start();
+        });
+    });
+}
+
+bool EditSessionAdapter::allowProjectReplacement(qulonglong discard_revision, bool discard) {
+    if (project_busy_)
+        return false;
+    if (!discard)
+        return !projectDirty();
+    if (discard_revision == closeGuardRevision())
+        return true;
+    emit projectError(tr("The project changed before discard was confirmed. Review it and try again."));
+    return false;
+}
+
+void EditSessionAdapter::newProject(qulonglong discard_revision, bool discard) {
+    if (!allowProjectReplacement(discard_revision, discard))
+        return;
+    resetWorkspace(true);
+    resetProject();
+}
+
+void EditSessionAdapter::resetProject() {
+    undo_selection_.reset();
+    pending_track_delete_ = 0;
+    pending_track_delete_revision_ = 0;
+    loop_snap_bounds_.reset();
+    clip_clipboard_.reset();
+    emit clipboardChanged();
+    retireCheckpoint();
     project_path_.clear();
     project_digest_.clear();
-    project_message_.clear();
-    saved_options_ = {true, false, true, true};
-    setProjectOptions(saved_options_);
-    clearOwnedRecovery();
+    recovered_project_ = false;
+    recovered_from_.clear();
+    recovered_digest_.clear();
+    project_baseline_ = workspace_.snapshot();
+    autoCrossfade = true;
+    project_state_ = projectSessionState();
+    preserve_checkpoint_ = false;
     emit interactionSettingsChanged();
     emit projectChanged();
+    emit unsavedEditsChanged();
 }
 
-void EditSessionAdapter::openProject(const QUrl& url, qulonglong consent_revision) {
-    readProject(url.isLocalFile() ? url.toLocalFile() : QString(), consent_revision, false);
-}
-
-void EditSessionAdapter::recoverProject(qulonglong consent_revision) {
-    if (project_recovery_available_)
-        readProject(project_recovery_path_, consent_revision, true);
-}
-
-void EditSessionAdapter::readProject(const QString& requested, quint64 consent_revision, bool recovery) {
-    if (project_busy_ || consent_revision != closeGuardRevision())
+void EditSessionAdapter::saveProject(const QUrl& url) {
+    if (project_busy_ || !url.isLocalFile() || !preflightPendingDraft())
         return;
+    const auto path = QFileInfo(url.toLocalFile()).absoluteFilePath();
+    if (!path.endsWith(QStringLiteral(".exoproj"), Qt::CaseInsensitive)) {
+        emit projectError(tr("Choose a filename ending in .exoproj."));
+        return;
+    }
+    const auto expected = path == project_path_ ? project_digest_ : QByteArray{};
+    const auto snapshot = workspace_.snapshot();
+    const auto recovered_path = recovered_from_;
+    const auto recovered_digest = recovered_digest_;
+    const auto generation = source_cancelled_;
+    preserve_checkpoint_ = true;
     project_busy_ = true;
-    project_message_.clear();
     emit projectChanged();
-    QPointer<EditSessionAdapter> self(this);
-    project_pool_.start([self, requested, consent_revision, recovery, recovery_path = project_recovery_path_] {
-        const auto path = ProjectPath(requested);
-        const bool allowed =
-            !path.isEmpty() && (recovery || path.compare(ProjectPath(recovery_path), Qt::CaseInsensitive) != 0);
-        auto result =
-            allowed ? edit::ReadProjectFile(path) : edit::ProjectReadResult{.error = edit::ProjectFileError::Io};
-        edit::Workspace restored;
-        if (result.error == edit::ProjectFileError::None && !restored.restoreProject(result.document.timeline))
-            result.error = edit::ProjectFileError::Invalid;
-        if (!self)
-            return;
-        QMetaObject::invokeMethod(
-            self,
-            [self, path, consent_revision, recovery, error = result.error, digest = std::move(result.digest),
-             options = EditingOptions{result.document.snapping, result.document.ripple, result.document.auto_crossfade,
-                                      result.document.linked_selection},
-             restored = std::move(restored)]() mutable {
-                self->project_busy_ = false;
-                self->projectError(error);
-                if (error == edit::ProjectFileError::None && consent_revision != self->closeGuardRevision()) {
-                    self->project_message_ =
-                        tr("The timeline changed while opening the project. Open it again to replace it.");
-                } else if (error == edit::ProjectFileError::None) {
-                    self->project_tracking_ = true;
-                    self->resetWorkspace();
-                    if (!recovery)
-                        self->clearOwnedRecovery();
-                    self->workspace_ = std::move(restored);
-                    self->recovered_project_ = recovery;
-                    self->project_path_ = recovery ? QString() : path;
-                    self->project_digest_ = recovery ? QByteArray() : std::move(digest);
-                    self->initial_workspace_ = recovery ? edit::Workspace{}.snapshot() : self->workspace_.snapshot();
-                    self->saved_options_ = recovery ? EditingOptions{true, false, true, true} : options;
-                    self->setProjectOptions(options);
-                    self->project_recovery_available_ = !recovery && self->project_recovery_available_;
-                    self->publishWorkspace(true);
-                    emit self->interactionSettingsChanged();
-                    self->restoreProjectSources();
+    const auto sources = source_publications_;
+    const auto admission = background_io_;
+    project_pool_.start([this, path, expected, snapshot, generation, sources, admission, recovered_path,
+                         recovered_digest, state = projectSessionState()] {
+        auto captured = *snapshot;
+        BindProjectIdentities(captured, sources, true, admission, generation);
+        QByteArray digest;
+        const auto error = edit::EditProjectStore::Write(path, expected, std::move(captured), digest, false, state);
+        const bool recovery_retired =
+            error.isEmpty() &&
+            (recovered_path.isEmpty() || edit::EditProjectStore::RemoveCheckpoint(recovered_path, recovered_digest));
+        QMetaObject::invokeMethod(this, [this, path, snapshot, generation, error, digest, state, recovery_retired] {
+            project_busy_ = false;
+            if (!error.isEmpty()) {
+                preserve_checkpoint_ = true;
+                emit projectError(error);
+            } else if (generation == source_cancelled_) {
+                preserve_checkpoint_ = false;
+                project_path_ = path;
+                project_digest_ = digest;
+                project_baseline_ = snapshot;
+                project_state_ = state;
+                recovered_project_ = false;
+                if (!recovered_from_.isEmpty()) {
+                    if (recovery_retired) {
+                        recovered_from_.clear();
+                        recovered_digest_.clear();
+                    } else {
+                        emit projectError(tr("The project was saved, but its recovery snapshot could not be removed. "
+                                             "Save again to retry."));
+                    }
+                    refreshRecoveries();
                 }
-                emit self->projectChanged();
-            },
-            Qt::QueuedConnection);
+                if (!projectDirty())
+                    retireCheckpoint();
+                emit projectSaved();
+            }
+            emit projectChanged();
+            emit unsavedEditsChanged();
+        });
     });
 }
 
-void EditSessionAdapter::saveProject(const QUrl& destination) {
-    if (project_busy_ || !preflightPendingDraft())
+void EditSessionAdapter::openProject(const QUrl& url, qulonglong discard_revision, bool discard) {
+    if (url.isLocalFile())
+        loadProject(QFileInfo(url.toLocalFile()).absoluteFilePath(), discard_revision, discard, false);
+}
+
+void EditSessionAdapter::recoverProject(const QString& path, qulonglong discard_revision, bool discard) {
+    if (recoverable_projects_.contains(path))
+        loadProject(path, discard_revision, discard, true);
+}
+
+void EditSessionAdapter::loadProject(const QString& path, qulonglong discard_revision, bool discard, bool recovery) {
+    if (!allowProjectReplacement(discard_revision, discard))
         return;
-    const auto requested = destination.isEmpty()       ? project_path_
-                           : destination.isLocalFile() ? destination.toLocalFile()
-                                                       : QString();
-    project_tracking_ = true;
-    const auto snapshot = workspace_.snapshot();
-    const auto options = editingOptions();
+    const auto before = closeGuardRevision();
+    const auto session = source_cancelled_;
+    const auto admission = background_io_;
     project_busy_ = true;
-    project_message_.clear();
     emit projectChanged();
-    QPointer<EditSessionAdapter> self(this);
-    project_pool_.start([self, requested, snapshot, options, project_path = project_path_,
-                         project_digest = project_digest_, recovery_path = project_recovery_path_] {
-        const auto path = ProjectPath(requested);
-        const auto expected = path.compare(project_path, Qt::CaseInsensitive) == 0
-                                  ? std::optional<QByteArray>(project_digest)
-                                  : std::nullopt;
+    project_pool_.start([this, path, before, session, admission, recovery] {
         QByteArray digest;
-        const bool allowed = !path.isEmpty() && path.compare(ProjectPath(recovery_path), Qt::CaseInsensitive) != 0;
-        const auto error = allowed ? edit::WriteProjectFile(path, CaptureDocument(*snapshot, options), expected, digest)
-                                   : edit::ProjectFileError::Io;
-        if (!self)
-            return;
-        QMetaObject::invokeMethod(
-            self,
-            [self, path, snapshot, options, error, digest = std::move(digest)] {
-                self->project_busy_ = false;
-                self->projectError(error);
-                if (error == edit::ProjectFileError::None) {
-                    self->recovered_project_ = false;
-                    self->project_path_ = path;
-                    self->project_digest_ = digest;
-                    self->initial_workspace_ = snapshot;
-                    self->saved_options_ = options;
-                    if (!self->hasUnsavedEdits())
-                        self->clearOwnedRecovery();
-                    emit self->unsavedEditsChanged();
+        edit::EditSnapshot snapshot;
+        edit::ProjectSessionState state;
+        QString error = edit::EditProjectStore::Read(path, snapshot, state, digest);
+        std::map<edit::Id, SourcePublication> publications;
+        if (error.isEmpty())
+            for (auto& source : snapshot.assets) {
+                auto asset = std::make_shared<edit::Asset>(*source);
+                source = asset;
+                asset->state = edit::AssetState::Missing;
+                const auto expected = ExpectedIdentity(*asset);
+                if (session->load() || !KnownIdentity(expected))
+                    continue;
+                const auto sourcePath = QString::fromStdWString(asset->path);
+                if (sourcePath.startsWith(QStringLiteral("//")) || !QFileInfo(sourcePath).isFile())
+                    continue;
+                const auto acquired = engine::AcquireMediaReadCapability(asset->path);
+                if (!acquired.succeeded())
+                    continue;
+                const auto access = *acquired.value();
+                const auto verified = engine::VerifyMediaIdentity(access, expected, {}, admission, session.get());
+                if (!verified.succeeded())
+                    continue;
+                auto metadata = engine::ProbeEditMedia(access, {}, admission, session.get(), true);
+                if (!metadata.error.empty())
+                    continue;
+                auto imported = edit::DescribeSourceImport(metadata, asset->duration, access);
+                if (asset->source_descriptor) {
+                    if (!imported.descriptor ||
+                        !edit::BindProjectStreamLayout(*asset->source_descriptor, *imported.descriptor, metadata))
+                        continue;
+                    auto descriptor = std::make_shared<edit::ValidatedSourceDescriptor>(*asset->source_descriptor);
+                    descriptor->file_identity = imported.descriptor->file_identity;
+                    descriptor->asset_identity_fingerprint = expected;
+                    asset->source_descriptor = std::move(descriptor);
+                    if (metadata.audio_metadata.status == engine::AudioMetadataStatus::Verified &&
+                        metadata.audio_metadata.manifest && !metadata.audio_metadata.monitoring_confirmation_required)
+                        edit::FinalizeProjectRecordedDefault(*asset, snapshot.clips, imported);
                 }
-                emit self->projectChanged();
-            },
-            Qt::QueuedConnection);
-    });
-}
-
-void EditSessionAdapter::clearOwnedRecovery(bool discard_pending) {
-    if (!project_recovery_lock_ || (project_recovery_available_ && !discard_pending))
-        return;
-    project_recovery_snapshot_.reset();
-    if (discard_pending) {
-        project_busy_ = true;
-        emit projectChanged();
-    }
-    const auto path = project_recovery_path_;
-    QPointer<EditSessionAdapter> self(this);
-    project_pool_.start([self, path, discard_pending] {
-        const bool removed = !QFile::exists(path) || QFile::remove(path);
-        if (!self || (removed && !discard_pending))
-            return;
-        QMetaObject::invokeMethod(
-            self,
-            [self, removed, discard_pending] {
-                if (discard_pending)
-                    self->project_busy_ = false;
-                self->project_recovery_available_ = !removed;
-                self->project_message_ =
-                    removed ? QString() : tr("The project recovery snapshot could not be removed.");
-                emit self->projectChanged();
-            },
-            Qt::QueuedConnection);
-    });
-}
-
-void EditSessionAdapter::discardProjectRecovery() {
-    if (project_busy_ || !project_recovery_available_)
-        return;
-    clearOwnedRecovery(true);
-}
-
-void EditSessionAdapter::scheduleProjectRecovery() {
-    if (project_recovery_available_ || project_recovery_write_pending_ || project_busy_)
-        return;
-    const auto revision = closeGuardRevision();
-    const auto snapshot = workspace_.snapshot();
-    if (snapshot == project_recovery_snapshot_ && revision == project_recovery_revision_)
-        return;
-    if (!hasUnsavedEdits()) {
-        if (project_recovery_snapshot_)
-            clearOwnedRecovery();
-        return;
-    }
-    project_recovery_write_pending_ = true;
-    const auto path = project_recovery_path_;
-    const auto options = editingOptions();
-    QPointer<EditSessionAdapter> self(this);
-    project_pool_.start([self, path, snapshot, options, revision] {
-        QByteArray digest;
-        const auto error = edit::WriteProjectFile(path, CaptureDocument(*snapshot, options), std::nullopt, digest);
-        if (!self)
-            return;
-        QMetaObject::invokeMethod(
-            self,
-            [self, snapshot, revision, error] {
-                self->project_recovery_write_pending_ = false;
-                if (error == edit::ProjectFileError::None) {
-                    self->project_recovery_snapshot_ = snapshot;
-                    self->project_recovery_revision_ = revision;
-                } else {
-                    self->project_message_ = tr("The automatic project recovery snapshot could not be written.");
-                    emit self->projectChanged();
-                }
-            },
-            Qt::QueuedConnection);
-    });
-}
-
-void EditSessionAdapter::finishProjectRecovery(bool discard) {
-    project_recovery_timer_.stop();
-    project_pool_.waitForDone();
-    if (!project_recovery_lock_ || project_recovery_available_)
-        return;
-    if (!discard && hasUnsavedEdits()) {
-        QByteArray digest;
-        const auto result = edit::WriteProjectFile(
-            project_recovery_path_, CaptureDocument(*workspace_.snapshot(), editingOptions()), std::nullopt, digest);
-        if (result != edit::ProjectFileError::None)
-            return;
-    } else {
-        QFile::remove(project_recovery_path_);
-    }
-    project_recovery_lock_.reset();
-}
-
-void EditSessionAdapter::restoreProjectSources() {
-    const auto snapshot = workspace_.snapshot();
-    const auto cancelled = source_cancelled_;
-    const auto admission = optionalIoAdmission();
-    QPointer<EditSessionAdapter> self(this);
-    scheduleSourceVerification([self, snapshot, cancelled, admission] {
-        for (const auto& source : snapshot->assets) {
-            if (cancelled->load(std::memory_order_relaxed))
-                return;
-            if (!source->source_descriptor)
-                continue;
-            const auto& expected = source->source_descriptor->asset_identity_fingerprint;
-            if (std::none_of(expected.begin(), expected.end(), [](auto byte) { return byte != 0; }))
-                continue;
-            const auto pins = PinLocalProjectSource(QString::fromStdWString(source->path));
-            if (pins.empty())
-                continue;
-            const auto acquired = engine::AcquireMediaReadCapability(std::filesystem::path(source->path));
-            if (!acquired.succeeded())
-                continue;
-            const auto access = *acquired.value();
-            const auto proof = engine::VerifyMediaIdentity(access, expected, {}, admission, cancelled.get());
-            if (!proof.succeeded())
-                continue;
-            auto metadata = engine::ProbeEditMedia(access, {}, admission, cancelled.get(), true);
-            if (!metadata.error.empty())
-                continue;
-            auto imported = edit::DescribeSourceImport(metadata, source->duration, access);
-            if (!imported.descriptor || !self)
-                continue;
-            QMetaObject::invokeMethod(
-                self,
-                [self, source, cancelled, access, proof = *proof.value(), metadata = std::move(metadata),
-                 verified = std::make_shared<edit::ValidatedSourceDescriptor>(*imported.descriptor)]() mutable {
-                    if (cancelled != self->source_cancelled_ ||
-                        !self->workspace_.bindProjectAsset(source->id, source->source_version, std::move(verified)))
-                        return;
-                    self->source_publications_[source->id] = {
-                        access,
-                        proof,
-                        std::make_shared<engine::EditMediaMetadata>(std::move(metadata)),
-                        {},
-                        false,
-                        false,
-                        source->source_version};
-                    self->syncMedia(true);
-                    emit self->sourceVerificationChanged(source->id);
-                    emit self->workspaceChanged();
-                },
-                Qt::QueuedConnection);
-        }
+                asset->state = edit::AssetState::Available;
+                publications.emplace(
+                    asset->id, SourcePublication{access,
+                                                 *verified.value(),
+                                                 std::make_shared<const engine::EditMediaMetadata>(std::move(metadata)),
+                                                 {},
+                                                 false,
+                                                 false,
+                                                 asset->source_version});
+            }
+        auto candidate = std::make_shared<edit::Workspace>();
+        if (error.isEmpty() && !candidate->restoreProject(snapshot))
+            error = tr("The project contains invalid editor data.");
+        QMetaObject::invokeMethod(this, [this, before, session, path, digest, recovery, error, candidate,
+                                         state = std::move(state), publications = std::move(publications)]() mutable {
+            project_busy_ = false;
+            if (!error.isEmpty())
+                emit projectError(error);
+            else if (before != closeGuardRevision() || session != source_cancelled_)
+                emit projectError(tr("The workspace changed while opening the project. Open it again to continue."));
+            else {
+                newProject(before, true);
+                workspace_ = std::move(*candidate);
+                source_publications_ = std::move(publications);
+                initial_workspace_ = workspace_.snapshot();
+                project_baseline_ = initial_workspace_;
+                project_path_ = recovery ? QString{} : path;
+                project_digest_ = recovery ? QByteArray{} : digest;
+                recovered_project_ = recovery;
+                recovered_from_ = recovery ? path : QString{};
+                recovered_digest_ = recovery ? digest : QByteArray{};
+                overview_revision_ = (std::numeric_limits<edit::Revision>::max)();
+                project_state_ = state;
+                autoCrossfade = state.auto_crossfade;
+                markers_ = std::move(state.markers);
+                emit interactionSettingsChanged();
+                emit markersChanged();
+                publishWorkspace(true);
+            }
+            emit projectChanged();
+        });
     });
 }
 

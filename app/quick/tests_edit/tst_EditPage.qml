@@ -51,25 +51,27 @@ Item {
             signalName: "historyRequestedUs"
         }
 
-        function test_project_new_shortcut_requires_discard_consent_data() {
-            return [{tag: "dark", appearance: "dark"}, {tag: "light", appearance: "light"}];
-        }
-
-        function test_project_new_shortcut_requires_discard_consent(data) {
-            verify(testEditHarness.setVisualAppearance(data.appearance));
+        function test_projectCommandsProtectAuthoredChangesAtNarrowWidth() {
             testEditHarness.seedReviewEditorWorkspace();
             const page = make();
-            const before = JSON.stringify(testEditHarness.reviewEditorCheckpoint());
-            verify(testPageSession.hasUnsavedEdits);
-            const confirmation = findChild(page, "editProjectDiscard");
-            verify(confirmation);
-            keyClick(Qt.Key_N, Qt.ControlModifier);
-            tryCompare(confirmation, "visible", true);
-            tryVerify(() => page.Window.window.activeFocusItem?.text === confirmation.cancelText);
+            page.width = 640;
+            const access = findChild(page, "editProjectAccess");
+            verify(access && access.visible);
+            verify(testPageSession.projectDirty);
+            const before = testPageSession.durationUs;
+            access.requestProjectAction("new");
+            verify(before > 0);
+            compare(testPageSession.durationUs, before);
             keyClick(Qt.Key_Escape);
-            tryCompare(confirmation, "visible", false);
-            compare(JSON.stringify(testEditHarness.reviewEditorCheckpoint()), before);
-            verify(testPageSession.hasUnsavedEdits);
+            compare(testPageSession.durationUs, before);
+            access.requestProjectAction("new");
+            const cancel = findChild(page, "editProjectCancel");
+            tryCompare(cancel, "activeFocus", true);
+            const discard = findChild(page, "editProjectDiscard");
+            verify(discard.visible);
+            mouseClick(discard);
+            compare(testPageSession.durationUs, 0);
+            compare(testPageSession.projectDirty, false);
         }
 
         function test_recording_identity_survives_rename_but_not_replacement() {
