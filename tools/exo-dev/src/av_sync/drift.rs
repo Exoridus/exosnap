@@ -76,8 +76,8 @@ pub fn pair_marker_events(
         pairs.push(MarkerPair::new(
             flashes[flash_index].time_s,
             beeps[beep_index].time_s,
-            flashes[flash_index].uncertainty_s(),
-            beeps[beep_index].uncertainty_s(),
+            flashes[flash_index].uncertainty_s,
+            beeps[beep_index].uncertainty_s,
         ));
     }
     pairs.sort_by(|a, b| a.event_pts().partial_cmp(&b.event_pts()).unwrap());

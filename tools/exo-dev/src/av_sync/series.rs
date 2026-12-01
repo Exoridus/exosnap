@@ -15,18 +15,8 @@ use crate::process;
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Event {
     pub time_s: f64,
-    /// The sampling gap the edge was interpolated across (or its floor or
-    /// cap), not the series' nominal interval. A marker that lands right
-    /// after a dropped sample is located less precisely than one in a clean
-    /// stretch, and the verdict has to carry that difference.
-    pub sample_interval_s: f64,
-}
-
-impl Event {
-    /// Half-width of the interval the true edge lies in.
-    pub fn uncertainty_s(self) -> f64 {
-        self.sample_interval_s / 2.0
-    }
+    /// Estimated standard uncertainty of the interpolated edge, in seconds.
+    pub uncertainty_s: f64,
 }
 
 /// A time-value sample series, e.g. luma or audio RMS level over the clip.
@@ -172,9 +162,7 @@ pub fn median_sample_interval(series: &Series) -> f64 {
 /// The uncertainty returned is the standard edge-jitter estimate, the
 /// baseline noise divided by the slope at the crossing, floored by the
 /// quantisation of the sampling grid and capped at half the gap, which is
-/// what an uninterpolated crossing is worth. A step that goes from dark to
-/// bright inside one sample carries no sub-sample information and lands at
-/// that cap.
+/// what an uninterpolated crossing is worth.
 fn interpolate_crossing(
     previous: Option<(f64, f64)>,
     time: f64,
@@ -243,11 +231,11 @@ pub fn detect_events(series: &Series, threshold_frac: f64) -> Vec<Event> {
                 None => nominal,
                 Some((previous_time, _)) => (t - previous_time).max(0.0),
             };
-            let (crossing, residual_gap) =
+            let (crossing, uncertainty) =
                 interpolate_crossing(previous, t, v, threshold, gap, noise);
             events.push(Event {
                 time_s: crossing,
-                sample_interval_s: residual_gap,
+                uncertainty_s: uncertainty,
             });
             above = true;
         } else if v < threshold {
@@ -280,8 +268,8 @@ mod tests {
             values: vec![0.0, 0.0, 1.0, 1.0],
         };
         let found = detect_events(&series, 0.5);
-        let expected = 0.04 / 12f64.sqrt() / 2.0;
-        assert!((found[0].uncertainty_s() - expected).abs() < 1e-9);
+        let expected = 0.04 / 12f64.sqrt();
+        assert!((found[0].uncertainty_s - expected).abs() < 1e-9);
     }
 
     #[test]
@@ -300,7 +288,7 @@ mod tests {
             },
             0.5,
         );
-        assert!(after_gap[0].uncertainty_s() > clean[0].uncertainty_s());
+        assert!(after_gap[0].uncertainty_s > clean[0].uncertainty_s);
     }
 
     #[test]
