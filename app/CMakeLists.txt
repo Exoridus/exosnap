@@ -950,6 +950,7 @@ exosnap_add_gtest(
     SOURCES
         tests/test_elevation.cpp
         tests/test_privileged_diagnostics_protocol.cpp
+        tests/test_privileged_diagnostics_guard_start.cpp
         diagnostics/PrivilegedDiagnosticsIntegrity.cpp
         diagnostics/PrivilegedDiagnosticsPath.cpp
     LIBRARIES exosnap::update exosnap_monocypher advapi32 bcrypt ole32 shell32
