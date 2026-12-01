@@ -154,8 +154,26 @@ TEST_F(InstallRegistryTest, MissingInstalledMarkerCannotAuthorizeMatchedPath) {
 TEST_F(InstallRegistryTest, UnterminatedRegistryPathCannotAuthorizeInstallation) {
     const std::wstring directory = L"D:\\UserPrograms\\ExoSnap";
     ASSERT_NO_FATAL_FAILURE(WriteRecord(HKEY_CURRENT_USER, L"Software\\ExoSnap", directory, L"winget"));
+    // RegSetValueExW can include the NUL immediately beyond the supplied byte
+    // count. A non-NUL sentinel keeps this fixture's stored value unterminated.
+    const std::wstring backing = directory + L'#';
+    const DWORD path_bytes = static_cast<DWORD>(directory.size() * sizeof(wchar_t));
     ASSERT_NO_FATAL_FAILURE(WriteValue(HKEY_CURRENT_USER, L"Software\\ExoSnap", L"InstallPath", REG_SZ,
-                                       directory.data(), static_cast<DWORD>(directory.size() * sizeof(wchar_t))));
+                                       backing.data(), path_bytes));
+
+    std::wstring stored(directory.size(), L'!');
+    DWORD type = 0;
+    DWORD stored_bytes = path_bytes;
+    HKEY key = nullptr;
+    ASSERT_EQ(RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\ExoSnap", 0, KEY_QUERY_VALUE | KEY_WOW64_64KEY, &key),
+              ERROR_SUCCESS);
+    const auto status =
+        RegQueryValueExW(key, L"InstallPath", nullptr, &type, reinterpret_cast<LPBYTE>(stored.data()), &stored_bytes);
+    EXPECT_EQ(RegCloseKey(key), ERROR_SUCCESS);
+    ASSERT_EQ(status, ERROR_SUCCESS);
+    ASSERT_EQ(type, REG_SZ);
+    ASSERT_EQ(stored_bytes, path_bytes);
+    ASSERT_EQ(stored, directory);
 
     EXPECT_EQ(DetectDistributionContext(directory),
               (DistributionContext{InstallMode::Portable, DistributionOwner::Direct}));
