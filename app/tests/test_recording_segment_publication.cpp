@@ -11,16 +11,24 @@
 #include <QFile>
 #include <QFileInfo>
 #include <QIODevice>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
 #include <QString>
+#include <QStringLiteral>
 #include <QTemporaryDir>
 #include <QtTypes>
 
 #include <algorithm>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <functional>
+#include <future>
+#include <map>
 #include <optional>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -68,6 +76,7 @@ class RecordingSegmentPublicationTest : public ::testing::Test {
         entry.final_output_path = FinalPath(0);
         entry.started_at = QStringLiteral("2026-01-01T00:00:00Z");
         ASSERT_TRUE(store_.Add(entry));
+        recovery_entries_.insert_or_assign(entry.artefact_path, entry);
     }
 
     static QByteArray Payload(uint32_t index) {
@@ -80,6 +89,13 @@ class RecordingSegmentPublicationTest : public ::testing::Test {
 
     bool Move(const std::filesystem::path& source, const std::filesystem::path& destination) {
         return QFile::rename(QString::fromStdWString(source.wstring()), QString::fromStdWString(destination.wstring()));
+    }
+
+    void Remember(const RecordingSegmentRecoveryResult& tracked) {
+        if (tracked.completed)
+            recovery_entries_.insert_or_assign(tracked.completed->artefact_path, *tracked.completed);
+        if (tracked.next)
+            recovery_entries_.insert_or_assign(tracked.next->artefact_path, *tracked.next);
     }
 
     void ExpectFile(const QString& path, const QByteArray& contents) const {
@@ -108,6 +124,7 @@ class RecordingSegmentPublicationTest : public ::testing::Test {
     QTemporaryDir directory_;
     RecoveryManifestStore store_{directory_.filePath(QStringLiteral("recovery.json"))};
     QString first_manifest_id_ = QStringLiteral("original-recording-entry");
+    std::map<QString, RecoveryManifestEntry> recovery_entries_;
     std::vector<CompletedRecordingSegment> segments_;
     std::vector<QString> sources_;
 };
@@ -115,7 +132,7 @@ class RecordingSegmentPublicationTest : public ::testing::Test {
 TEST_F(RecordingSegmentPublicationTest, RegistersEverySourceBeforePublishingAndRetiresOnlyCompletedEntries) {
     size_t moves = 0;
     const auto result = PublishRecordingSegments(
-        segments_, FinalPath(0).toStdWString(), &store_, first_manifest_id_,
+        segments_, FinalPath(0).toStdWString(), &store_, recovery_entries_,
         [&](uint32_t index) { return std::optional<std::filesystem::path>{FinalPath(index).toStdWString()}; },
         [&](const auto& source, const auto& destination) {
             ExpectRecoverableTail(static_cast<uint32_t>(moves));
@@ -138,7 +155,7 @@ TEST_F(RecordingSegmentPublicationTest, RegistersEverySourceBeforePublishingAndR
 TEST_F(RecordingSegmentPublicationTest, ResolverFailurePreservesPublishedPrefixAndRegistersUnpublishedTail) {
     size_t resolutions = 0;
     const auto result = PublishRecordingSegments(
-        segments_, FinalPath(0).toStdWString(), &store_, first_manifest_id_,
+        segments_, FinalPath(0).toStdWString(), &store_, recovery_entries_,
         [&](uint32_t index) -> std::optional<std::filesystem::path> {
             ++resolutions;
             if (index == 1)
@@ -156,6 +173,276 @@ TEST_F(RecordingSegmentPublicationTest, ResolverFailurePreservesPublishedPrefixA
     ExpectRecoverableTail(1);
 }
 
+TEST_F(RecordingSegmentPublicationTest, PublicationRetiresOwnedRolloverEntriesWithoutChangingTheirIds) {
+    std::vector<QString> ids{first_manifest_id_, QStringLiteral("rollover-1"), QStringLiteral("rollover-2")};
+    for (uint32_t index = 1; index < segments_.size(); ++index) {
+        RecoveryManifestEntry entry;
+        entry.id = ids[index];
+        entry.artefact_path = sources_[index];
+        entry.intended_container = QStringLiteral("mkv");
+        entry.started_at = QStringLiteral("2026-01-01T00:00:00Z");
+        ASSERT_TRUE(store_.Add(entry));
+        recovery_entries_.insert_or_assign(entry.artefact_path, entry);
+    }
+    const auto result = PublishRecordingSegments(
+        segments_, FinalPath(0).toStdWString(), &store_, recovery_entries_,
+        [&](uint32_t index) {
+            const auto entries = RecoveryManifestStore(store_.StorePath()).Entries();
+            EXPECT_EQ(entries.size(), static_cast<qsizetype>(segments_.size() - index));
+            for (uint32_t remaining = index; remaining < segments_.size(); ++remaining) {
+                const auto entry = std::find_if(entries.begin(), entries.end(),
+                                                [&](const auto& value) { return value.id == ids[remaining]; });
+                EXPECT_NE(entry, entries.end());
+                if (entry != entries.end()) {
+                    EXPECT_EQ(entry->artefact_path, sources_[remaining]);
+                    EXPECT_EQ(entry->started_at, QStringLiteral("2026-01-01T00:00:00Z"));
+                }
+            }
+            return std::optional<std::filesystem::path>{FinalPath(index).toStdWString()};
+        },
+        [&](const auto& source, const auto& destination) { return Move(source, destination); });
+
+    EXPECT_EQ(result.failure, RecordingSegmentPublicationFailure::None);
+    EXPECT_EQ(result.published_count, 3u);
+    EXPECT_TRUE(RecoveryManifestStore(store_.StorePath()).Entries().empty());
+    for (uint32_t index = 0; index < segments_.size(); ++index)
+        ExpectFile(FinalPath(index), Payload(index));
+}
+
+TEST_F(RecordingSegmentPublicationTest, PublicationPreservesEntriesForOtherSources) {
+    const auto unrelated_path = directory_.filePath(QStringLiteral("another-recording.mkv.partial"));
+    QFile unrelated(unrelated_path);
+    ASSERT_TRUE(unrelated.open(QIODevice::WriteOnly));
+    ASSERT_EQ(unrelated.write("unrelated-media"), 15);
+    unrelated.close();
+    RecoveryManifestEntry entry;
+    entry.id = QStringLiteral("another-recording");
+    entry.artefact_path = unrelated_path;
+    entry.intended_container = QStringLiteral("mkv");
+    ASSERT_TRUE(store_.Add(entry));
+    recovery_entries_.insert_or_assign(entry.artefact_path, entry);
+
+    const auto result = PublishRecordingSegments(
+        segments_, FinalPath(0).toStdWString(), &store_, recovery_entries_,
+        [&](uint32_t index) { return std::optional<std::filesystem::path>{FinalPath(index).toStdWString()}; },
+        [&](const auto& source, const auto& destination) { return Move(source, destination); });
+
+    EXPECT_EQ(result.failure, RecordingSegmentPublicationFailure::None);
+    const auto remaining = RecoveryManifestStore(store_.StorePath()).Entries();
+    ASSERT_EQ(remaining.size(), 1);
+    EXPECT_EQ(remaining.front().id, entry.id);
+    EXPECT_EQ(remaining.front().artefact_path, unrelated_path);
+    ExpectFile(unrelated_path, "unrelated-media");
+}
+
+TEST_F(RecordingSegmentPublicationTest, RolloverTracksEachActualSourceAndKeepsFailedFinalizationRecoverable) {
+    const auto first = TrackRecordingSegmentRecovery(sources_[0], sources_[1], true, FinalPath(0).toStdWString(),
+                                                     &store_, recovery_entries_.at(sources_[0]));
+    ASSERT_TRUE(first.completed.has_value());
+    ASSERT_TRUE(first.next.has_value());
+    EXPECT_NE(first.next->id, first_manifest_id_);
+    const auto second =
+        TrackRecordingSegmentRecovery(sources_[1], sources_[2], true, FinalPath(0).toStdWString(), &store_, first.next);
+    ASSERT_TRUE(second.completed.has_value());
+    ASSERT_TRUE(second.next.has_value());
+    EXPECT_NE(second.next->id, first.next->id);
+    const auto last =
+        TrackRecordingSegmentRecovery(sources_[2], {}, false, FinalPath(0).toStdWString(), &store_, second.next);
+    EXPECT_TRUE(last.completed.has_value());
+    EXPECT_FALSE(last.next.has_value());
+
+    const auto entries = RecoveryManifestStore(store_.StorePath()).Entries();
+    ASSERT_EQ(entries.size(), 3);
+    const std::vector<QString> ids{first_manifest_id_, first.next->id, second.next->id};
+    for (uint32_t index = 0; index < sources_.size(); ++index) {
+        const auto entry =
+            std::find_if(entries.begin(), entries.end(), [&](const auto& value) { return value.id == ids[index]; });
+        ASSERT_NE(entry, entries.end());
+        EXPECT_EQ(entry->artefact_path, sources_[index]);
+        EXPECT_EQ(entry->finalized, index < 2);
+        EXPECT_EQ(entry->intended_container, QStringLiteral("mkv"));
+        ExpectFile(entry->artefact_path, Payload(index));
+    }
+}
+
+TEST_F(RecordingSegmentPublicationTest, FailedRolloverCommitDoesNotClaimTheNextSourceIsProtected) {
+    RecoveryManifestStoreTestPeer::BeforeCommit(store_, [&](const QString& id) {
+        if (id == first_manifest_id_)
+            return;
+        const auto digest = QCryptographicHash::hash(id.toUtf8(), QCryptographicHash::Sha256).toHex();
+        const auto path = QDir(store_.StorePath() + QStringLiteral(".entries"))
+                              .filePath(QString::fromLatin1(digest) + QStringLiteral(".json"));
+        ASSERT_TRUE(QDir().mkpath(path));
+    });
+    const auto result = TrackRecordingSegmentRecovery(sources_[0], sources_[1], true, FinalPath(0).toStdWString(),
+                                                      &store_, recovery_entries_.at(sources_[0]));
+    EXPECT_TRUE(result.completed.has_value());
+    EXPECT_FALSE(result.next.has_value());
+    const auto entries = RecoveryManifestStore(store_.StorePath()).Entries();
+    ASSERT_EQ(entries.size(), 1);
+    EXPECT_EQ(entries.front().id, first_manifest_id_);
+    EXPECT_EQ(entries.front().artefact_path, sources_[0]);
+    EXPECT_TRUE(entries.front().finalized);
+    for (uint32_t index = 0; index < sources_.size(); ++index)
+        ExpectFile(sources_[index], Payload(index));
+}
+
+TEST_F(RecordingSegmentPublicationTest, FailedPublicationPreservesTheExistingRolloverTailIds) {
+    const auto first = TrackRecordingSegmentRecovery(sources_[0], sources_[1], true, FinalPath(0).toStdWString(),
+                                                     &store_, recovery_entries_.at(sources_[0]));
+    ASSERT_TRUE(first.next.has_value());
+    const auto second =
+        TrackRecordingSegmentRecovery(sources_[1], sources_[2], true, FinalPath(0).toStdWString(), &store_, first.next);
+    ASSERT_TRUE(second.next.has_value());
+    Remember(first);
+    Remember(second);
+    const auto result = PublishRecordingSegments(
+        segments_, FinalPath(0).toStdWString(), &store_, recovery_entries_,
+        [&](uint32_t index) -> std::optional<std::filesystem::path> {
+            if (index == 1)
+                return std::nullopt;
+            return FinalPath(index).toStdWString();
+        },
+        [&](const auto& source, const auto& destination) { return Move(source, destination); });
+    EXPECT_EQ(result.failure, RecordingSegmentPublicationFailure::DestinationUnavailable);
+    EXPECT_EQ(result.published_count, 1u);
+    ExpectFile(FinalPath(0), Payload(0));
+    ExpectRecoverableTail(1);
+    const auto entries = RecoveryManifestStore(store_.StorePath()).Entries();
+    EXPECT_TRUE(
+        std::any_of(entries.begin(), entries.end(), [&](const auto& entry) { return entry.id == first.next->id; }));
+    EXPECT_TRUE(
+        std::any_of(entries.begin(), entries.end(), [&](const auto& entry) { return entry.id == second.next->id; }));
+}
+
+TEST_F(RecordingSegmentPublicationTest, LaterRolloverCanProtectACompletedSourceWithoutAnEarlierEntry) {
+    const auto result =
+        TrackRecordingSegmentRecovery(sources_[1], sources_[2], true, FinalPath(0).toStdWString(), &store_, {});
+    EXPECT_TRUE(result.completed.has_value());
+    ASSERT_TRUE(result.next.has_value());
+    const auto entries = RecoveryManifestStore(store_.StorePath()).Entries();
+    ASSERT_EQ(entries.size(), 3);
+    for (uint32_t index = 0; index < sources_.size(); ++index) {
+        const auto entry = std::find_if(entries.begin(), entries.end(),
+                                        [&](const auto& value) { return value.artefact_path == sources_[index]; });
+        ASSERT_NE(entry, entries.end());
+        EXPECT_EQ(entry->finalized, index == 1);
+        if (index == 2) {
+            EXPECT_EQ(entry->id, result.next->id);
+        }
+    }
+}
+
+TEST_F(RecordingSegmentPublicationTest, MissingCommittedEntryIsReportedUnprotectedWhileNextEntrySucceeds) {
+    ASSERT_TRUE(store_.Remove(first_manifest_id_));
+    EXPECT_TRUE(store_.UpdateFinalized(first_manifest_id_, true));
+    const auto result = TrackRecordingSegmentRecovery(sources_[0], sources_[1], true, FinalPath(0).toStdWString(),
+                                                      &store_, recovery_entries_.at(sources_[0]));
+    EXPECT_FALSE(result.completed.has_value());
+    ASSERT_TRUE(result.next.has_value());
+    const auto entries = RecoveryManifestStore(store_.StorePath()).Entries();
+    ASSERT_EQ(entries.size(), 1);
+    EXPECT_EQ(entries.front().id, result.next->id);
+    EXPECT_EQ(entries.front().artefact_path, sources_[1]);
+    ExpectFile(sources_[0], Payload(0));
+}
+
+TEST_F(RecordingSegmentPublicationTest, TombstonedCommittedEntryIsReportedUnprotectedWhileNextEntrySucceeds) {
+    ASSERT_TRUE(store_.Remove(first_manifest_id_));
+    const QJsonObject entry{{QStringLiteral("id"), first_manifest_id_},
+                            {QStringLiteral("artefact_path"), sources_[0]},
+                            {QStringLiteral("intended_container"), QStringLiteral("mkv")}};
+    const auto bytes = QJsonDocument(QJsonObject{{QStringLiteral("schema_version"), 1},
+                                                 {QStringLiteral("entries"), QJsonArray{entry}}})
+                           .toJson();
+    QFile legacy(store_.StorePath());
+    ASSERT_TRUE(legacy.open(QIODevice::WriteOnly));
+    ASSERT_EQ(legacy.write(bytes), bytes.size());
+    legacy.close();
+    ASSERT_TRUE(store_.Remove(first_manifest_id_));
+    EXPECT_TRUE(store_.UpdateFinalized(first_manifest_id_, true));
+    const auto result = TrackRecordingSegmentRecovery(sources_[0], sources_[1], true, FinalPath(0).toStdWString(),
+                                                      &store_, recovery_entries_.at(sources_[0]));
+    EXPECT_FALSE(result.completed.has_value());
+    ASSERT_TRUE(result.next.has_value());
+    const auto entries = RecoveryManifestStore(store_.StorePath()).Entries();
+    ASSERT_EQ(entries.size(), 1);
+    EXPECT_EQ(entries.front().id, result.next->id);
+    EXPECT_EQ(entries.front().artefact_path, sources_[1]);
+    ExpectFile(sources_[0], Payload(0));
+}
+
+TEST_F(RecordingSegmentPublicationTest, PublicationDoesNotWaitForAnUnrelatedEntryCommit) {
+    using namespace std::chrono_literals;
+    std::promise<void> entered;
+    auto reached_commit = entered.get_future();
+    std::promise<void> release;
+    const auto released = release.get_future().share();
+    const QString unrelated_id = QStringLiteral("retired-recording");
+    RecoveryManifestEntry unrelated;
+    unrelated.id = unrelated_id;
+    unrelated.artefact_path = directory_.filePath(QStringLiteral("retired.mkv.partial"));
+    unrelated.intended_container = QStringLiteral("mkv");
+    ASSERT_TRUE(store_.Add(unrelated));
+    RecoveryManifestStoreTestPeer::BeforeCommit(store_, [&](const QString& id) {
+        if (id == unrelated_id) {
+            entered.set_value();
+            released.wait();
+        }
+    });
+    std::jthread stalled([&] { EXPECT_TRUE(store_.Add(unrelated)); });
+    const bool waiting = reached_commit.wait_for(5s) == std::future_status::ready;
+    auto publication = std::async(std::launch::async, [&] {
+        return PublishRecordingSegments(
+            segments_, FinalPath(0).toStdWString(), &store_, recovery_entries_,
+            [&](uint32_t index) { return std::optional<std::filesystem::path>{FinalPath(index).toStdWString()}; },
+            [&](const auto& source, const auto& destination) { return Move(source, destination); });
+    });
+    const bool independent = publication.wait_for(2s) == std::future_status::ready;
+    release.set_value();
+    stalled.join();
+    const auto result = publication.get();
+    EXPECT_TRUE(waiting);
+    EXPECT_TRUE(independent);
+    EXPECT_EQ(result.failure, RecordingSegmentPublicationFailure::None);
+    for (uint32_t index = 0; index < segments_.size(); ++index)
+        ExpectFile(FinalPath(index), Payload(index));
+}
+
+TEST_F(RecordingSegmentPublicationTest, RolloverDoesNotWaitForAnUnrelatedEntryCommit) {
+    using namespace std::chrono_literals;
+    std::promise<void> entered;
+    auto reached_commit = entered.get_future();
+    std::promise<void> release;
+    const auto released = release.get_future().share();
+    const QString unrelated_id = QStringLiteral("retired-recording");
+    RecoveryManifestEntry unrelated;
+    unrelated.id = unrelated_id;
+    unrelated.artefact_path = directory_.filePath(QStringLiteral("retired.mkv.partial"));
+    unrelated.intended_container = QStringLiteral("mkv");
+    ASSERT_TRUE(store_.Add(unrelated));
+    RecoveryManifestStoreTestPeer::BeforeCommit(store_, [&](const QString& id) {
+        if (id == unrelated_id) {
+            entered.set_value();
+            released.wait();
+        }
+    });
+    std::jthread stalled([&] { EXPECT_TRUE(store_.Add(unrelated)); });
+    const bool waiting = reached_commit.wait_for(5s) == std::future_status::ready;
+    auto tracking = std::async(std::launch::async, [&] {
+        return TrackRecordingSegmentRecovery(sources_[0], sources_[1], true, FinalPath(0).toStdWString(), &store_,
+                                             recovery_entries_.at(sources_[0]));
+    });
+    const bool independent = tracking.wait_for(2s) == std::future_status::ready;
+    release.set_value();
+    stalled.join();
+    const auto result = tracking.get();
+    EXPECT_TRUE(waiting);
+    EXPECT_TRUE(independent);
+    EXPECT_TRUE(result.completed.has_value());
+    EXPECT_TRUE(result.next.has_value());
+}
+
 TEST_F(RecordingSegmentPublicationTest, MoveFailurePreservesExistingDestinationAndUnpublishedTail) {
     QFile occupied(FinalPath(1));
     ASSERT_TRUE(occupied.open(QIODevice::WriteOnly));
@@ -163,7 +450,7 @@ TEST_F(RecordingSegmentPublicationTest, MoveFailurePreservesExistingDestinationA
     occupied.close();
     size_t moves = 0;
     const auto result = PublishRecordingSegments(
-        segments_, FinalPath(0).toStdWString(), &store_, first_manifest_id_,
+        segments_, FinalPath(0).toStdWString(), &store_, recovery_entries_,
         [&](uint32_t index) { return std::optional<std::filesystem::path>{FinalPath(index).toStdWString()}; },
         [&](const auto& source, const auto& destination) {
             ++moves;
@@ -183,7 +470,7 @@ TEST_F(RecordingSegmentPublicationTest, MoveFailurePreservesExistingDestinationA
 TEST_F(RecordingSegmentPublicationTest, MissingRecoveryStoreDoesNotResolveOrPublishSources) {
     size_t operations = 0;
     const auto result = PublishRecordingSegments(
-        segments_, FinalPath(0).toStdWString(), nullptr, first_manifest_id_,
+        segments_, FinalPath(0).toStdWString(), nullptr, recovery_entries_,
         [&](uint32_t index) {
             ++operations;
             return std::optional<std::filesystem::path>{FinalPath(index).toStdWString()};
@@ -214,7 +501,7 @@ TEST_F(RecordingSegmentPublicationTest, FailedManifestCommitStopsBeforeAnyMoveAn
     });
     size_t operations = 0;
     const auto result = PublishRecordingSegments(
-        segments_, FinalPath(0).toStdWString(), &store_, first_manifest_id_,
+        segments_, FinalPath(0).toStdWString(), &store_, recovery_entries_,
         [&](uint32_t index) {
             ++operations;
             return std::optional<std::filesystem::path>{FinalPath(index).toStdWString()};

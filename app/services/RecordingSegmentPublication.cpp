@@ -6,22 +6,62 @@
 
 #include <QDateTime>
 #include <QString>
+#include <QStringLiteral>
 #include <QUuid>
 #include <Qt>
 
-#include <algorithm>
 #include <cstdint>
 #include <filesystem>
 #include <functional>
+#include <map>
 #include <optional>
 #include <span>
 #include <vector>
 
 namespace exosnap {
+namespace {
+
+RecoveryManifestEntry NewSegmentRecoveryEntry(const QString& source_path, const std::filesystem::path& output_path) {
+    RecoveryManifestEntry entry;
+    entry.id = QUuid::createUuid().toString(QUuid::WithoutBraces);
+    entry.artefact_path = source_path;
+    entry.intended_container = QStringLiteral("mkv");
+    entry.final_output_path = QString::fromStdWString(output_path.wstring());
+    entry.final_output_is_preferred = true;
+    entry.started_at = QDateTime::currentDateTimeUtc().toString(Qt::ISODate);
+    return entry;
+}
+
+} // namespace
+
+RecordingSegmentRecoveryResult TrackRecordingSegmentRecovery(const QString& source_path, const QString& next_path,
+                                                             bool finalized, const std::filesystem::path& output_path,
+                                                             RecoveryManifestStore* recovery_store,
+                                                             std::optional<RecoveryManifestEntry> current) {
+    RecordingSegmentRecoveryResult result;
+    if (!recovery_store)
+        return result;
+    if (!current || (current->artefact_path == source_path && !current->id.isEmpty())) {
+        // A missing snapshot after an earlier failed Add can be established here.
+        // A known snapshot still needs a successful commit; it is not proof of protection.
+        auto entry = current ? *current : NewSegmentRecoveryEntry(source_path, output_path);
+        entry.finalized = finalized;
+        const bool committed =
+            current ? recovery_store->UpdateFinalizedIfPresent(entry.id, finalized) : recovery_store->Add(entry);
+        if (committed)
+            result.completed = entry;
+    }
+    if (!next_path.isEmpty()) {
+        const auto entry = NewSegmentRecoveryEntry(next_path, output_path);
+        if (recovery_store->Add(entry))
+            result.next = entry;
+    }
+    return result;
+}
 
 RecordingSegmentPublicationResult PublishRecordingSegments(
     std::span<CompletedRecordingSegment> segments, const std::filesystem::path& output_path,
-    RecoveryManifestStore* recovery_store, const QString& first_manifest_id,
+    RecoveryManifestStore* recovery_store, const std::map<QString, RecoveryManifestEntry>& tracked_entries,
     const std::function<std::optional<std::filesystem::path>(uint32_t)>& resolve_destination,
     const std::function<bool(const std::filesystem::path&, const std::filesystem::path&)>& publish) {
     RecordingSegmentPublicationResult result;
@@ -30,27 +70,23 @@ RecordingSegmentPublicationResult PublishRecordingSegments(
     if (!recovery_store)
         return {RecordingSegmentPublicationFailure::RecoveryTracking, 0, segments.front().file_path};
 
-    const auto existing = recovery_store->Entries();
     std::vector<QString> manifest_ids;
     manifest_ids.reserve(segments.size());
-    // The original session entry only names segment zero. Protect every source
-    // before renaming that file, so recovery never relies on an orphaned entry.
+    // Rollover already protects its sources individually. Preserve those ids,
+    // including the active tail, while repairing missing tracking before any move.
     for (const auto& segment : segments) {
-        RecoveryManifestEntry entry;
-        if (segment.index == 0 && !first_manifest_id.isEmpty()) {
-            const auto prior = std::find_if(existing.begin(), existing.end(),
-                                            [&](const auto& value) { return value.id == first_manifest_id; });
-            if (prior != existing.end())
-                entry = *prior;
-            entry.id = first_manifest_id;
-        } else {
-            entry.id = QUuid::createUuid().toString(QUuid::WithoutBraces);
-        }
+        const auto prior = tracked_entries.find(segment.file_path);
+        RecoveryManifestEntry entry = prior != tracked_entries.end() &&
+                                              prior->second.artefact_path == segment.file_path &&
+                                              !prior->second.id.isEmpty()
+                                          ? prior->second
+                                          : NewSegmentRecoveryEntry(segment.file_path, output_path);
         entry.artefact_path = segment.file_path;
         entry.intended_container = QStringLiteral("mkv");
         // This is a recovery naming preference, never ownership of the destination.
         // Recovery selects an unused name even if an earlier segment already occupies it.
-        entry.final_output_path = QString::fromStdWString(output_path.wstring());
+        if (entry.final_output_path.isEmpty())
+            entry.final_output_path = QString::fromStdWString(output_path.wstring());
         entry.final_output_is_preferred = true;
         if (entry.started_at.isEmpty())
             entry.started_at = QDateTime::currentDateTimeUtc().toString(Qt::ISODate);
