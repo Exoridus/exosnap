@@ -1,11 +1,29 @@
 #pragma once
 
 #include <exosnap/engine/edit_export_issue.h>
+#include <exosnap/engine/edit_timeline_export.h>
 
 #include <QCoreApplication>
 #include <QString>
 
+#include <algorithm>
+
 namespace exosnap::quick {
+
+inline const engine::ContainerAudioTrack* FindEditExportAudioTrack(const engine::EditMediaMetadata& metadata,
+                                                                   const engine::TimelineStreamRef& stream) {
+    // Export verification probes foreign media again, giving it fresh runtime
+    // identities. Resolve its reviewed labels through the current physical stream.
+    const auto physical = std::find_if(metadata.streams.begin(), metadata.streams.end(), [&](const auto& value) {
+        return value.kind == engine::TimelineStreamKind::Audio && value.container_index == stream.container_index;
+    });
+    if (physical == metadata.streams.end() || !physical->stream_identity)
+        return nullptr;
+    const auto track =
+        std::find_if(metadata.audio_metadata.actual_tracks.begin(), metadata.audio_metadata.actual_tracks.end(),
+                     [&](const auto& value) { return value.track_id == *physical->stream_identity; });
+    return track == metadata.audio_metadata.actual_tracks.end() ? nullptr : &*track;
+}
 
 inline QString TranslateEditExportIssue(const engine::EditExportIssue& issue, bool original_copy_qualified) {
     using engine::EditExportIssueCode;

@@ -114,6 +114,41 @@ TEST(EditProjectStore, ConflictsAndWriteLocksPreservePublishedFile) {
     EXPECT_EQ(Contents(path), original + "changed");
 }
 
+TEST(EditProjectStore, RetiringTheSameCheckpointTwiceSucceeds) {
+    QTemporaryDir temp;
+    ASSERT_TRUE(temp.isValid());
+    const auto path = temp.filePath(QStringLiteral("interrupted.exorecovery"));
+    QByteArray digest;
+    ASSERT_TRUE(EditProjectStore::Write(path, {}, *Workspace{}.snapshot(), digest, true, {}).isEmpty());
+
+    EXPECT_TRUE(EditProjectStore::RemoveCheckpoint(path, digest));
+    EXPECT_FALSE(QFileInfo::exists(path));
+    EXPECT_TRUE(EditProjectStore::RemoveCheckpoint(path, digest));
+}
+
+TEST(EditProjectStore, RetirementKeepsLockedOrReplacedCheckpoints) {
+    QTemporaryDir temp;
+    ASSERT_TRUE(temp.isValid());
+    const auto path = temp.filePath(QStringLiteral("interrupted.exorecovery"));
+    QByteArray digest;
+    ASSERT_TRUE(EditProjectStore::Write(path, {}, *Workspace{}.snapshot(), digest, true, {}).isEmpty());
+    const auto original = Contents(path);
+    QLockFile lock(path + QStringLiteral(".lock"));
+    lock.setStaleLockTime(0);
+    ASSERT_TRUE(lock.tryLock(0));
+    EXPECT_FALSE(EditProjectStore::RemoveCheckpoint(path, digest));
+    EXPECT_EQ(Contents(path), original);
+    lock.unlock();
+
+    QByteArray replacement_digest;
+    ASSERT_TRUE(
+        EditProjectStore::Write(path, {}, *Workspace{}.snapshot(), replacement_digest, true, {{}, false}).isEmpty());
+    const auto replacement = Contents(path);
+    ASSERT_NE(replacement_digest, digest);
+    EXPECT_FALSE(EditProjectStore::RemoveCheckpoint(path, digest));
+    EXPECT_EQ(Contents(path), replacement);
+}
+
 TEST(EditProjectStore, TraversalAndFutureSchemaLeaveOutputsUntouched) {
     QTemporaryDir temp;
     ASSERT_TRUE(temp.isValid());
