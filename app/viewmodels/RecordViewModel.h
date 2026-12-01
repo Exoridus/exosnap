@@ -157,10 +157,13 @@ struct UiRecordingResult {
 // which. An empty filter still matches everything, so a caller that does not care
 // is unaffected.
 [[nodiscard]] inline bool CaptureTargetMatchesFilter(const exosnap::engine::CaptureTarget& target,
-                                                     exosnap::engine::CaptureTarget::Kind kind,
-                                                     std::string_view filter) {
+                                                     exosnap::engine::CaptureTarget::Kind kind, std::string_view filter,
+                                                     uintptr_t hwnd = 0) {
     if (target.kind != kind) {
         return false;
+    }
+    if (hwnd != 0) {
+        return kind == exosnap::engine::CaptureTarget::Kind::Window && target.native_id == hwnd;
     }
     if (filter.empty()) {
         return true;

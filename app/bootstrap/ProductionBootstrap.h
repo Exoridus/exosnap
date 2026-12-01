@@ -19,7 +19,6 @@
 //
 #include <QIcon>
 #include <QString>
-#include <QStringList>
 
 #include <string>
 
@@ -148,8 +147,9 @@ enum class SentryTestEventOutcome {
 };
 
 // RAII: the destructor performs the normal-shutdown sequence (detach the engine
-// log sink, mark a clean exit and flush crash capture). Construct it in main() and let scope exit do the work, so an
-// early `return` out of a harness path cannot skip it.
+// log sink, mark a clean exit, flush crash capture, run a pending elevated
+// relaunch). Construct it in main() and let scope exit do the work, so an early
+// `return` out of a harness path cannot skip it.
 class ProductionBootstrap {
   public:
     explicit ProductionBootstrap(BootstrapOptions options = {});
@@ -172,7 +172,7 @@ class ProductionBootstrap {
     void RecordStartupMilestone(const QString& label, qint64 elapsed_ms);
 
     // Takes the named single-instance mutex, or activates the already-running
-    // instance's window and reports AlreadyRunning. The mutex lives until exit.
+    // instance's window and reports AlreadyRunning. The mutex is held until process exit.
     [[nodiscard]] SingleInstanceOutcome AcquireSingleInstance();
 
     // Resolves + creates the crash directory and starts the capture engine

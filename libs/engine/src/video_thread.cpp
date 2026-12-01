@@ -168,6 +168,15 @@ int RectHeight(const RECT& r) noexcept {
     return r.bottom - r.top;
 }
 
+std::optional<CaptureContentSize> WgcVisibleWindowSize(HWND hwnd) noexcept {
+    RECT bounds{};
+    if (SUCCEEDED(DwmGetWindowAttribute(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, &bounds, sizeof(bounds))) &&
+        RectWidth(bounds) > 0 && RectHeight(bounds) > 0) {
+        return CaptureContentSize{RectWidth(bounds), RectHeight(bounds)};
+    }
+    return std::nullopt;
+}
+
 // A cursor handle identifies the shape: the OS hands out one per loaded cursor
 // resource, so Arrow and I-beam differ here even though neither carries a name.
 // Logged so a shape change can be told apart from a position change without
@@ -985,6 +994,8 @@ void VideoThread::RunAttachment(const std::shared_ptr<NativeState>& native, cons
     }
 
     // Capture dimensions
+    const auto initialVisibleWindowSize =
+        targetHwnd != nullptr && !IsIconic(targetHwnd) ? WgcVisibleWindowSize(targetHwnd) : std::nullopt;
     const int32_t sourceWidthSigned =
         useOdCapture ? static_cast<int32_t>(odSrc.Width()) : static_cast<int32_t>(item.Size().Width);
     const int32_t sourceHeightSigned =
@@ -1037,7 +1048,7 @@ void VideoThread::RunAttachment(const std::shared_ptr<NativeState>& native, cons
     auto& framePool = native->frame_pool;
     auto& captureSession = native->capture_session;
     auto& closedToken = native->closed_token;
-    auto initializeWgcCapture = [&]() -> bool {
+    auto initializeWgcCapture = [&](std::optional<winrt::Windows::Graphics::SizeInt32> recordingSize = {}) -> bool {
         if (!useOdCapture && !captureSession) {
             try {
                 winrt::com_ptr<IDXGIDevice> dxgiDev = d3dDevice.as<IDXGIDevice>();
@@ -1045,7 +1056,7 @@ void VideoThread::RunAttachment(const std::shared_ptr<NativeState>& native, cons
                 winrt::check_hresult(CreateDirect3D11DeviceFromDXGIDevice(dxgiDev.get(), insp.put()));
                 auto d3dWinRTDev = insp.as<winrt::Windows::Graphics::DirectX::Direct3D11::IDirect3DDevice>();
 
-                auto capSz = item.Size();
+                const auto capSz = recordingSize ? *recordingSize : item.Size();
                 // BGRA8 for the SDR window path (unchanged); scRGB FP16 when the hosting
                 // display is HDR-active and HDR handling is on (wgcPlan). FP16 delivers
                 // the real HDR signal instead of DWM's silent SDR tone-map.
@@ -1095,10 +1106,12 @@ void VideoThread::RunAttachment(const std::shared_ptr<NativeState>& native, cons
                              std::span<const logging::LogField>(intervalFields, std::size(intervalFields)));
                 captureSession.StartCapture();
 
-                closedToken = item.Closed([weak = std::weak_ptr<NativeState>(native)](const auto&, const auto&) {
-                    if (const auto owner = weak.lock())
-                        owner->source_lost.store(true, std::memory_order_release);
-                });
+                if (!closedToken) {
+                    closedToken = item.Closed([weak = std::weak_ptr<NativeState>(native)](const auto&, const auto&) {
+                        if (const auto owner = weak.lock())
+                            owner->source_lost.store(true, std::memory_order_release);
+                    });
+                }
             } catch (const winrt::hresult_error& e) {
                 char buf[96];
                 snprintf(buf, sizeof(buf), "WGC frame pool init failed 0x%08X",
@@ -2785,23 +2798,51 @@ void VideoThread::RunAttachment(const std::shared_ptr<NativeState>& native, cons
     // real change ends the recording explicitly (same contract as the OD path),
     // never silent corner content. A minimized window is not a resize: it keeps
     // delivering frames at its iconic caption size, and those are held back.
-    WgcFrameGeometryTracker wgcGeometry({static_cast<int32_t>(sourceWidth), static_cast<int32_t>(sourceHeight)});
-    bool wgcHoldingMinimized = false;
-    auto classifyWgcFrame = [&](const winrt::Windows::Graphics::Capture::Direct3D11CaptureFrame& frame) {
+    const CaptureContentSize wgcSessionSize{sourceWidthSigned, sourceHeightSigned};
+    WgcFrameGeometryTracker wgcGeometry(wgcSessionSize, initialVisibleWindowSize);
+    bool wgcHoldingFrame = false;
+    auto classifyWgcFrame = [&](winrt::Windows::Graphics::Capture::Direct3D11CaptureFrame& frame) {
         const auto content = frame.ContentSize();
+        const CaptureContentSize contentSize{content.Width, content.Height};
         const bool minimized = targetHwnd != nullptr && IsIconic(targetHwnd) != FALSE;
-        const WgcFrameGeometry verdict = wgcGeometry.Classify({content.Width, content.Height}, minimized);
+        const bool checkVisibleSize = targetHwnd != nullptr && !minimized && contentSize != wgcSessionSize;
+        const auto visibleSize = checkVisibleSize ? WgcVisibleWindowSize(targetHwnd) : std::nullopt;
+        auto verdict = wgcGeometry.Classify(contentSize, minimized, visibleSize,
+                                            visibleSize ? std::chrono::steady_clock::now()
+                                                        : std::chrono::steady_clock::time_point{});
+        if (verdict == WgcFrameGeometry::IncompatibleContent) {
+            m_state.RecordFailure(E_FAIL, ErrorPhase::VideoCapture,
+                                  "WGC did not recover compatible frames after a window geometry transition");
+            return WgcFrameGeometry::SourceResized;
+        }
+        if (verdict == WgcFrameGeometry::RefreshCapture) {
+            const logging::LogField fields[] = {
+                {"content_size", std::to_string(content.Width) + "x" + std::to_string(content.Height)},
+                {"session_size", std::to_string(sourceWidth) + "x" + std::to_string(sourceHeight)}};
+            logging::log(logging::LogLevel::Info, "video_thread", "refreshing WGC for unchanged window geometry",
+                         std::span<const logging::LogField>(fields, std::size(fields)));
+            frame.Close();
+            // Keep the existing item and its Closed subscription. Re-resolving
+            // the HWND could attach the recorder to a different target.
+            captureSession.Close();
+            framePool.Close();
+            captureSession = nullptr;
+            framePool = nullptr;
+            if (!initializeWgcCapture(winrt::Windows::Graphics::SizeInt32{wgcSessionSize.width, wgcSessionSize.height}))
+                return WgcFrameGeometry::SourceResized;
+            verdict = WgcFrameGeometry::HoldLastFrame;
+        }
         const bool holding = verdict == WgcFrameGeometry::HoldLastFrame;
-        if (holding != wgcHoldingMinimized && verdict != WgcFrameGeometry::SourceResized) {
+        if (holding != wgcHoldingFrame && verdict != WgcFrameGeometry::SourceResized) {
             const logging::LogField fields[] = {
                 {"content_size", std::to_string(content.Width) + "x" + std::to_string(content.Height)},
                 {"window_minimized", BoolText(minimized)}};
             logging::log(logging::LogLevel::Info, "video_thread",
-                         holding ? "captured window minimized; holding last frame"
+                         holding ? "WGC window transition; holding last frame"
                                  : "captured window restored; encoding new frames",
                          std::span<const logging::LogField>(fields, std::size(fields)));
         }
-        wgcHoldingMinimized = holding;
+        wgcHoldingFrame = holding;
         if (verdict == WgcFrameGeometry::SourceResized) {
             std::ostringstream err;
             err << "capture source size changed during session from " << sourceWidth << "x" << sourceHeight << " to "

@@ -1,13 +1,13 @@
 //! Privileged and independently observed presentation gates.
 
 use crate::capability::Capability;
-use crate::context::Context;
+use crate::context::{App, Context};
 use crate::plan::Tier;
 use crate::scenario::{Lane, Scenario, ScenarioClass, Step, Stop};
 use serde_json::{Value, json};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use super::common::{self, secs};
 use crate::{infra_ensure, product_ensure};
@@ -21,7 +21,7 @@ pub fn scenarios() -> Vec<Scenario> {
             class: ScenarioClass::Contract,
             contract: "an elevated product process opens present diagnostics and classifies real decoded presents during a recording",
             lane: Lane::Hardware,
-            also: &[],
+            also: &[Lane::Preflight],
             tier: Tier::Required,
             requires: &[
                 Capability::Windows,
@@ -39,7 +39,7 @@ pub fn scenarios() -> Vec<Scenario> {
             class: ScenarioClass::Hardware,
             contract: "over a shared capture window, an independent PresentMon ETW capture attributed to this product process shows a present count, mode set and mode-transition activity that agree with what the product's own present diagnostics reported growing over the same window",
             lane: Lane::Hardware,
-            also: &[],
+            also: &[Lane::Preflight],
             tier: Tier::Required,
             requires: &[
                 Capability::Windows,
@@ -55,29 +55,148 @@ pub fn scenarios() -> Vec<Scenario> {
 
 fn elevated_observation(ctx: &mut Context) -> Step {
     let mut app = ctx.launch(&[])?;
+    let verdict = (|| {
+        let present = observe_presents(ctx, &mut app, secs(30.0), true)?;
+        ctx.evidence.put("present", present.clone());
+        judge_elevated_present(&present)
+    })();
+    close_present_app(ctx, app, verdict)
+}
+
+pub(super) fn observe_presents(
+    ctx: &mut Context,
+    app: &mut App,
+    timeout: Duration,
+    record: bool,
+) -> Step<Value> {
     app.call("diagnostics.setInDepth", json!({"enabled": true}))?;
-    let environment = app.call("environment.snapshot", json!({}))?;
-    let screen = common::primary_screen(&environment, true)
-        .ok_or_else(|| Stop::infra("the elevated product reported no display"))?;
-    common::select_display(&mut app, &common::screen_device(screen)?)?;
-    common::start_recording(&mut app)?;
-    let deadline = Instant::now() + secs(30.0);
-    let mut present = Value::Null;
-    while Instant::now() < deadline {
-        present = app.call("environment.snapshot", json!({}))?["present"].clone();
-        if present["available"] == true
-            && present["presentCount"]
-                .as_f64()
-                .is_some_and(|count| count > 0.0)
-        {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(500));
+    let initial = app.call("environment.snapshot", json!({}))?["present"].clone();
+    ctx.evidence.put("presentAfterOptIn", initial.clone());
+    if initial["available"] != true && initial["state"] != "stopped" {
+        return Ok(initial);
     }
-    let result = common::stop_recording(&mut app)?;
-    ctx.evidence.put("present", present.clone());
-    ctx.evidence.put("recordResult", result);
-    judge_elevated_present(&present)
+    select_product_present_source(ctx, app)?;
+    // The unelevated Quick scenario can observe the live window without an
+    // encoder. The elevated gate explicitly requires an active recording.
+    if record {
+        common::disable_recording_audio(app)?;
+        common::start_recording(app)?;
+    }
+    let observation = app
+        .client
+        .poll("environment.snapshot", json!({}), timeout, |environment| {
+            has_present_sample(&environment["present"])
+        });
+    let observation = match observation {
+        Ok(Some(environment)) => Ok(environment),
+        Ok(None) => app.call("environment.snapshot", json!({})),
+        Err(error) => Err(error),
+    };
+    if record {
+        ctx.evidence
+            .put("recordResult", common::stop_recording(app)?);
+    }
+    Ok(observation?["present"].clone())
+}
+
+pub(super) fn close_present_app(ctx: &mut Context, mut app: App, verdict: Step) -> Step {
+    // The job's forced cleanup bypasses ETW teardown. Release our trace even
+    // if the observation failed or the close guard refuses a normal quit.
+    let disabled = app.call("diagnostics.setInDepth", json!({"enabled": false}));
+    let closed = app.close_gracefully(secs(15.0));
+    if let Err(error) = &verdict {
+        ctx.evidence
+            .put("presentObservationError", format!("{error:?}"));
+    }
+    if let Err(error) = &disabled {
+        ctx.evidence.put("presentDisableError", error.to_string());
+    }
+    if let Err(error) = &closed {
+        ctx.evidence
+            .put("presentShutdownError", format!("{error:?}"));
+    }
+    final_present_verdict(
+        verdict,
+        disabled.map(drop).map_err(Stop::Infra),
+        closed.map(drop),
+    )
+}
+
+fn final_present_verdict(observation: Step, disabled: Step, closed: Step) -> Step {
+    match (observation, closed) {
+        (Err(error @ Stop::Fail(_)), _) => Err(error),
+        (_, Err(error @ Stop::Fail(_))) => Err(error),
+        (observation, closed) => observation.and(disabled).and(closed),
+    }
+}
+
+fn has_present_sample(present: &Value) -> bool {
+    present["available"] == true
+        && present["presentCount"]
+            .as_f64()
+            .is_some_and(|count| count > 0.0)
+}
+
+fn select_product_present_source(ctx: &mut Context, app: &mut App) -> Step<u32> {
+    // A display target follows the foreground process. Capture the product's
+    // own D3D-rendered window to prove attribution to a known process.
+    let commands = app.call("ipc.describe", json!({}))?;
+    if !supports_exact_window_selection(&commands) {
+        return Err(Stop::unavailable(
+            "the recorder does not advertise exact HWND selection",
+        ));
+    }
+    common::configure_exact(app, &[("app.hideWindowFromCapture", json!(false))])?;
+    let pid = app.child.id();
+    let windows = app.call("windows.snapshot", json!({}))?;
+    let hwnd = recorder_main_hwnd(&windows, pid)
+        .ok_or_else(|| Stop::infra("the launched recorder has no valid main window handle"))?;
+    common::select_window_by_hwnd(app, hwnd)?;
+    let selected_pid = common::record_snapshot(app)?["presentAttributionPid"].as_u64();
+    ctx.evidence.put(
+        "presentSource",
+        json!({"expectedPid": pid, "hwnd": hwnd, "attributedPid": selected_pid}),
+    );
+    infra_ensure!(
+        selected_pid == Some(u64::from(pid)),
+        "capture target attribution expected product process {pid}, observed {selected_pid:?}"
+    );
+    Ok(pid)
+}
+
+fn supports_exact_window_selection(description: &Value) -> bool {
+    description["commands"]
+        .as_array()
+        .and_then(|commands| {
+            commands
+                .iter()
+                .find(|command| command["name"] == "record.selectTarget")
+        })
+        .and_then(|command| command["parameters"].as_array())
+        .is_some_and(|parameters| {
+            parameters
+                .iter()
+                .any(|parameter| parameter["name"] == "hwnd")
+        })
+}
+
+fn recorder_main_hwnd(snapshot: &Value, pid: u32) -> Option<u64> {
+    let window = snapshot["windows"].as_array()?.iter().find(|window| {
+        window["role"] == "main" && window["processId"].as_f64() == Some(f64::from(pid))
+    })?;
+    if window["native"]["valid"] != true {
+        return None;
+    }
+    window["native"]["hwnd"]
+        .as_i64()
+        .filter(|hwnd| *hwnd > 0)
+        .map(|hwnd| hwnd as u64)
+}
+
+fn named_trace_conflict(present: &Value) -> bool {
+    present["available"] == false
+        && present["state"] == "sessionConflict"
+        && present["reason"] == "traceSessionConflict"
 }
 
 fn independent_crosscheck(ctx: &mut Context) -> Step {
@@ -93,27 +212,20 @@ fn independent_crosscheck(ctx: &mut Context) -> Step {
         )));
     }
     let mut app = ctx.launch(&[])?;
-    common::configure_exact(&mut app, &[("app.hideWindowFromCapture", json!(false))])?;
+    let verdict = run_independent_crosscheck(ctx, &mut app, &presentmon);
+    close_present_app(ctx, app, verdict)
+}
+
+fn run_independent_crosscheck(ctx: &mut Context, app: &mut App, presentmon: &Path) -> Step {
     app.call("diagnostics.setInDepth", json!({"enabled": true}))?;
-    let windows = app.call("windows.snapshot", json!({}))?;
-    let title = windows["windows"]
-        .as_array()
-        .and_then(|items| items.iter().find(|window| window["role"] == "main"))
-        .and_then(|window| window["title"].as_str())
-        .filter(|title| !title.is_empty())
-        .ok_or_else(|| Stop::infra("the product's main window has no targetable title"))?;
-    common::select_window(&mut app, title).map_err(|_| {
-        Stop::unavailable(
-            "the product does not offer its own window as a capture target on this machine",
-        )
-    })?;
-    let pid = app.child.id();
-    let selection = common::record_snapshot(&mut app)?;
-    infra_ensure!(
-        selection["presentAttributionPid"].as_f64() == Some(pid as f64),
-        "the selected capture target is not attributed to the product process {pid}: {selection}"
-    );
-    common::start_recording(&mut app)?;
+    let initial = app.call("environment.snapshot", json!({}))?["present"].clone();
+    ctx.evidence.put("presentAfterOptIn", initial.clone());
+    if named_trace_conflict(&initial) {
+        return judge_elevated_present(&initial);
+    }
+    let pid = select_product_present_source(ctx, app)?;
+    common::disable_recording_audio(app)?;
+    common::start_recording(app)?;
     let before_present = app.call("environment.snapshot", json!({}))?["present"].clone();
     let before = ProductPresentState {
         present_count: before_present["presentCount"].as_f64().unwrap_or(0.0) as u64,
@@ -122,7 +234,7 @@ fn independent_crosscheck(ctx: &mut Context) -> Step {
     let csv_path = ctx.scenario_dir.join("presentmon.csv");
     let session = crate::control::new_run_id("exov-present");
     let capture = crate::tools::run(
-        Command::new(&presentmon)
+        Command::new(presentmon)
             .args(["--process_id", &pid.to_string(), "--output_file"])
             .arg(&csv_path)
             .args([
@@ -133,10 +245,11 @@ fn independent_crosscheck(ctx: &mut Context) -> Step {
                 &session,
             ]),
         secs(45.0),
-    )?;
-    let environment = app.call("environment.snapshot", json!({}))?;
-    let pipeline = app.call("pipeline.snapshot", json!({}))?;
-    let result = common::stop_recording(&mut app)?;
+    );
+    let environment = app.call("environment.snapshot", json!({}));
+    let pipeline = app.call("pipeline.snapshot", json!({}));
+    let result = common::stop_recording(app);
+    let (capture, environment, pipeline, result) = (capture?, environment?, pipeline?, result?);
     infra_ensure!(
         capture.success() && csv_path.is_file(),
         "PresentMon could not capture this process: {}",
@@ -196,14 +309,17 @@ fn judge_elevated_present(present: &Value) -> Step {
         present["elevated"] == true,
         "the elevated product reports present.elevated false"
     );
+    if named_trace_conflict(present) {
+        return Err(Stop::unavailable(format!(
+            "the product's named present trace is already in use: {present}"
+        )));
+    }
     product_ensure!(
         present["available"] == true,
         "present diagnostics stayed unavailable under elevation: {present}"
     );
     product_ensure!(
-        present["presentCount"]
-            .as_f64()
-            .is_some_and(|count| count > 0.0),
+        has_present_sample(present),
         "the elevated session decoded no presents while recording"
     );
     product_ensure!(
@@ -409,6 +525,75 @@ mod tests {
     use super::*;
 
     #[test]
+    fn exact_selection_requires_an_advertised_handle_parameter() {
+        let describe = |parameters| {
+            json!({ "commands": [
+            { "name": "record.selectTarget", "parameters": parameters }
+        ] })
+        };
+        assert!(!supports_exact_window_selection(&describe(json!([
+            {"name": "kind"}, {"name": "titleFilter"}
+        ]))));
+        assert!(supports_exact_window_selection(&describe(json!([
+            {"name": "kind"}, {"name": "titleFilter"}, {"name": "hwnd"}
+        ]))));
+    }
+
+    #[test]
+    fn main_window_handle_is_bound_to_the_launched_process() {
+        let windows = json!({ "windows": [
+            { "role": "main", "title": "ExoSnap", "processId": 8, "native": { "valid": true, "hwnd": 41 } },
+            { "role": "preview", "title": "ExoSnap", "processId": 9, "native": { "valid": true, "hwnd": 42 } },
+            { "role": "main", "title": "ExoSnap", "processId": 9, "native": { "valid": true, "hwnd": 43 } }
+        ] });
+        assert_eq!(recorder_main_hwnd(&windows, 9), Some(43));
+        assert_eq!(recorder_main_hwnd(&windows, 10), None);
+    }
+
+    #[test]
+    fn main_window_requires_a_valid_integer_handle() {
+        for hwnd in [
+            json!(0),
+            json!(-1),
+            json!(1.5),
+            json!("41"),
+            json!(u64::MAX),
+        ] {
+            let windows = json!({ "windows": [
+                { "role": "main", "processId": 9, "native": { "valid": true, "hwnd": hwnd } }
+            ] });
+            assert_eq!(recorder_main_hwnd(&windows, 9), None);
+        }
+        let windows = json!({ "windows": [
+            { "role": "main", "processId": 9, "native": { "valid": false, "hwnd": 41 } }
+        ] });
+        assert_eq!(recorder_main_hwnd(&windows, 9), None);
+    }
+
+    #[test]
+    fn a_product_shutdown_failure_overrides_an_unavailable_observation() {
+        let verdict = final_present_verdict(
+            Err(Stop::unavailable("named trace already in use")),
+            Ok(()),
+            Err(Stop::fail("app.quit refused")),
+        );
+        assert!(matches!(verdict, Err(Stop::Fail(detail)) if detail == "app.quit refused"));
+    }
+
+    #[test]
+    fn a_product_observation_failure_remains_the_primary_verdict() {
+        let verdict = final_present_verdict(
+            Err(Stop::fail("product emitted no measured mode")),
+            Ok(()),
+            Err(Stop::fail("app.quit refused")),
+        );
+        assert!(matches!(
+            verdict,
+            Err(Stop::Fail(detail)) if detail == "product emitted no measured mode"
+        ));
+    }
+
+    #[test]
     fn present_release_gates_are_required_and_missing_tool_is_unavailable() {
         for scenario in scenarios() {
             assert_eq!(scenario.tier, Tier::Required);
@@ -417,6 +602,20 @@ mod tests {
         assert!(matches!(
             independent_crosscheck_unavailable_reason(),
             Stop::Unavailable(_)
+        ));
+    }
+
+    #[test]
+    fn elevated_present_reports_named_trace_conflict_as_unavailable() {
+        let conflict = json!({
+            "elevated": true,
+            "available": false,
+            "state": "sessionConflict",
+            "reason": "traceSessionConflict"
+        });
+        assert!(matches!(
+            judge_elevated_present(&conflict),
+            Err(Stop::Unavailable(_))
         ));
     }
 

@@ -64,21 +64,20 @@ enum class NotificationType : uint8_t {
 // needed at this scope. No heavy command pattern — callers dispatch based on
 // the tag and call the appropriate service directly.
 enum class NotificationAction : uint8_t {
-    None,                   // no action button
-    OpenFolder,             // open the output folder in Explorer (Saved type)
-    OpenRecovery,           // route to the existing recovery flow/overlay (RecoveryAvailable type)
-    ChangeFolder,           // change output folder (LowStorage type)
-    ShowFile,               // show / reveal the partial file (UnexpectedStop type)
-    Discard,                // discard recovery session (secondary button on RecoveryAvailable)
-    OpenUpdate,             // navigate to Settings → Software updates card (UpdateAvailable type)
-    Edit,                   // navigate to the Edit/Output page for the saved recording (primary on Saved type)
-    StartDiagnosticsHelper, // user-initiated temporary presentation collection
-    OpenDiagnostics,        // navigate to the Diagnostics page for the frame-drop breakdown (FramesDropped type)
-    UndoPresetSwitch,       // restore the previous live config and selection (PresetSwitched type)
-    OpenHotkeys,            // navigate to Settings → Hotkeys to rebind a shortcut (HotkeyConflict type)
-    SendReport,             // send a scrubbed non-fatal report for an internal failure the user cannot fix.
-                            // Pressing it IS the consent, the same rule the recording-error surface follows;
-                            // `action_payload` carries the detail line the report is built from.
+    None,             // no action button
+    OpenFolder,       // open the output folder in Explorer (Saved type)
+    OpenRecovery,     // route to the existing recovery flow/overlay (RecoveryAvailable type)
+    ChangeFolder,     // change output folder (LowStorage type)
+    ShowFile,         // show / reveal the partial file (UnexpectedStop type)
+    Discard,          // discard recovery session (secondary button on RecoveryAvailable)
+    OpenUpdate,       // navigate to Settings → Software updates card (UpdateAvailable type)
+    Edit,             // navigate to the Edit/Output page for the saved recording (primary on Saved type)
+    OpenDiagnostics,  // navigate to the Diagnostics page for the frame-drop breakdown (FramesDropped type)
+    UndoPresetSwitch, // restore the previous live config and selection (PresetSwitched type)
+    OpenHotkeys,      // navigate to Settings → Hotkeys to rebind a shortcut (HotkeyConflict type)
+    SendReport,       // send a scrubbed non-fatal report for an internal failure the user cannot fix.
+                      // Pressing it IS the consent, the same rule the recording-error surface follows;
+                      // `action_payload` carries the detail line the report is built from.
 };
 
 // ---------------------------------------------------------------------------
@@ -314,23 +313,6 @@ struct NotificationEvent {
                                                   " The display is off or asleep; wake it, or stop the recording.");
     }
     event.action = NotificationAction::OpenDiagnostics;
-    return event;
-}
-
-// ---------------------------------------------------------------------------
-// The consent action is offered once on an explicit off-to-on transition.
-[[nodiscard]] inline bool ShouldOfferDiagnosticsHelper(bool opt_in_now, bool opt_in_before, bool elevated) noexcept {
-    return opt_in_now && !opt_in_before && !elevated;
-}
-
-[[nodiscard]] inline NotificationEvent MakeDiagnosticsHelperOfferEvent() {
-    NotificationEvent event;
-    event.type = NotificationType::ElevationRequired;
-    event.title = QCoreApplication::translate("Notifications", "Start diagnostics helper");
-    event.body = QCoreApplication::translate("Notifications",
-                                             "Collect presentation and kernel latency measurements for this session. "
-                                             "First use registers the signed helper when supported.");
-    event.action = NotificationAction::StartDiagnosticsHelper;
     return event;
 }
 

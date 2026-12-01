@@ -82,6 +82,12 @@ TEST(CommandLineFlags, HarnessAndServiceInvocationsAreAccepted) {
         << error.toStdString();
 }
 
+TEST(CommandLineFlags, PreviousElevationFlagsDoNotArmDiagnostics) {
+    QString error;
+    EXPECT_FALSE(ValidateCommandLine(Cmd({"--reenable-present-diag"}), &error));
+    EXPECT_FALSE(ValidateCommandLine(Cmd({"--relaunch-page", "Settings"}), &error));
+}
+
 // Qt's own options are single-dash and consumed by QGuiApplication. Rejecting
 // them here would break every offscreen test run.
 TEST(CommandLineFlags, CollapsedVisualCaptureIsAccepted) {

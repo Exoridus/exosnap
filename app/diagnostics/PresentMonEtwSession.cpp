@@ -44,11 +44,12 @@ PresentMonEtwSession::PresentMonEtwSession(std::function<std::shared_ptr<IPresen
 bool PresentMonEtwSession::Start() {
     if (open_.load(std::memory_order_acquire))
         return true;
-    if (!backend_factory_) {
-        open_result_.store(static_cast<int>(PresentTraceOpenResult::NotBuilt), std::memory_order_release);
+    return StartWithBackend(backend_factory_ ? backend_factory_() : nullptr);
+}
+
+bool PresentMonEtwSession::StartWithBackend(std::shared_ptr<IPresentTraceBackend> backend) {
+    if (open_.load(std::memory_order_acquire))
         return false;
-    }
-    auto backend = backend_factory_();
     if (!backend) {
         // No trace backend in this build. Identical outcome to a trace that refused to
         // open, and deliberately not a separate code path.
@@ -152,11 +153,6 @@ bool PresentMonEtwSession::TargetAlive() const {
                  target_pid_.load(std::memory_order_relaxed));
     }
     return false;
-}
-
-std::optional<PresentProviderState> PresentMonEtwSession::RuntimeState() const {
-    std::lock_guard lock(sample_mutex_);
-    return backend_ ? backend_->RuntimeState() : std::nullopt;
 }
 
 bool PresentMonEtwSession::IsOpen() const {
@@ -336,8 +332,7 @@ void PresentMonEtwSession::Stop() {
         // end it. A quit that does not quit is a worse failure than a thread that
         // outlives its owner, so the wait has a ceiling.
         bool finished = false;
-        const bool consent_pending = backend && backend->RuntimeState() == PresentProviderState::Starting;
-        if (signal && !consent_pending) {
+        if (signal) {
             std::unique_lock lk(signal->mutex);
             finished = signal->cv.wait_for(lk, std::chrono::seconds(5), [&signal] { return signal->finished; });
         }
@@ -352,9 +347,8 @@ void PresentMonEtwSession::Stop() {
             // and the process is a little less tidy at exit than the code claims.
             // Silent, it looks exactly like the clean path -- and the only evidence
             // that the ceiling was ever reached would be a shutdown that felt slow.
-            if (!consent_pending)
-                qWarning("[presentmon] the consumer did not return within 5s of closing the trace; "
-                         "detaching the consumer thread so shutdown can finish");
+            qWarning("[presentmon] the consumer did not return within 5s of closing the trace; "
+                     "detaching the consumer thread so shutdown can finish");
             worker_.detach();
         }
     }

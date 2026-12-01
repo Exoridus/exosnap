@@ -1,7 +1,7 @@
 //! MSI installation on a disposable Windows machine.
 
 use anyhow::Result;
-use serde_json::json;
+use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -12,7 +12,10 @@ use crate::bundle::{FileRole, sha256_file};
 use crate::capability::Capability;
 use crate::context::Context;
 use crate::control::{self, Client};
-use crate::package::walk_files;
+use crate::package::{
+    DIAGNOSTICS_HELPER, LAUNCHER_NAME, RECORDER_NAME, RUNTIME_DIR, installed_runtime_hashes,
+    portable_runtime_hashes, walk_files,
+};
 use crate::plan::Tier;
 use crate::scenario::{Lane, Scenario, ScenarioClass, Step, Stop};
 use crate::{infra_ensure, product_ensure};
@@ -29,7 +32,7 @@ pub fn scenarios() -> Vec<Scenario> {
         // scenario, which asserts a clean machine, can follow it.
         Scenario {
             id: "install.setup-cycle",
-            revision: 1,
+            revision: 2,
             title: "The offline Setup installs, repairs and uninstalls without its original file",
             class: ScenarioClass::Installer,
             contract: "on a clean disposable Windows machine, ExoSnap Setup installs silently with the default options (no desktop shortcut, one Installed Apps entry, Start Menu entry), repairs from Burn's cache after the original Setup.exe is deleted, and uninstalls while preserving the shared runtime and user data",
@@ -47,7 +50,7 @@ pub fn scenarios() -> Vec<Scenario> {
         },
         Scenario {
             id: "install.setup-interactive",
-            revision: 1,
+            revision: 2,
             title: "The interactive Setup honors its checkboxes and Launch action",
             class: ScenarioClass::Installer,
             contract: "on a clean disposable Windows machine, the interactive ExoSnap Setup shows an unchecked desktop-shortcut option, creates the shortcut only when it is selected, launches the installed application from the success page, and its uninstall page shows an unchecked remove-local-data option that removes only local user data when selected",
@@ -65,10 +68,10 @@ pub fn scenarios() -> Vec<Scenario> {
         },
         Scenario {
             id: "install.msi-cycle",
-            revision: 1,
+            revision: 4,
             title: "The MSI installs, starts, uninstalls and reinstalls cleanly",
             class: ScenarioClass::Installer,
-            contract: "on a clean disposable Windows machine, the MSI installs the portable bytes, first and second starts are healthy, uninstall preserves user settings, and reinstall restores the product",
+            contract: "on a clean disposable Windows machine, the MSI installs the shared portable files and uses the system Visual C++ runtime, starts cleanly, uninstalls the helper, preserves user settings, and reinstalls the same bytes",
             lane: Lane::CiInstall,
             also: &[],
             tier: Tier::Required,
@@ -84,7 +87,7 @@ pub fn scenarios() -> Vec<Scenario> {
         },
         Scenario {
             id: "install.msi-user-data-removal",
-            revision: 1,
+            revision: 2,
             title: "An explicit uninstall removes only the current user's local data",
             class: ScenarioClass::Installer,
             contract: "on a disposable Windows machine, an MSI uninstall with EXOSNAP_REMOVE_USER_DATA=1 removes the current user's %LOCALAPPDATA%\\ExoSnap and leaves recordings outside it byte-identical, then restores an installed product",
@@ -234,10 +237,15 @@ fn setup_cycle(ctx: &mut Context) -> Step {
         json!(install.code().map(|code| code.to_string())),
     );
 
-    let exe = PathBuf::from(r"C:\Program Files\ExoSnap\exosnap.exe");
+    let install_root = Path::new(r"C:\Program Files\ExoSnap");
+    let launcher = install_root.join(LAUNCHER_NAME);
+    let exe = install_root.join(RUNTIME_DIR).join(RECORDER_NAME);
     let shortcut = PathBuf::from(std::env::var("ProgramData")?)
         .join(r"Microsoft\Windows\Start Menu\Programs\ExoSnap.lnk");
-    product_ensure!(exe.is_file(), "Setup did not install exosnap.exe");
+    product_ensure!(
+        launcher.is_file() && exe.is_file(),
+        "Setup did not install the launcher and recorder"
+    );
     product_ensure!(
         reg_value("installed")?.is_some(),
         "Setup did not write the product registry marker"
@@ -320,7 +328,7 @@ fn setup_cycle(ctx: &mut Context) -> Step {
         ctx.scenario_dir.join("setup-repair.log").display()
     );
     product_ensure!(
-        exe.is_file() && reg_value("installed")?.is_some(),
+        launcher.is_file() && exe.is_file() && reg_value("installed")?.is_some(),
         "repair did not leave the product installed"
     );
 
@@ -338,7 +346,8 @@ fn setup_cycle(ctx: &mut Context) -> Step {
         ctx.scenario_dir.join("setup-uninstall.log").display()
     );
     product_ensure!(
-        !exe.exists()
+        !launcher.exists()
+            && !exe.exists()
             && reg_value("installed")?.is_none()
             && !shortcut.exists()
             && !desktop_shortcut()?.exists(),
@@ -376,7 +385,10 @@ fn setup_cycle(ctx: &mut Context) -> Step {
         passive_install.code()
     );
     product_ensure!(
-        exe.is_file() && reg_value("installed")?.is_some() && !desktop_shortcut()?.exists(),
+        launcher.is_file()
+            && exe.is_file()
+            && reg_value("installed")?.is_some()
+            && !desktop_shortcut()?.exists(),
         "a passive install did not leave the expected product state"
     );
     let passive_uninstall = run_setup(
@@ -392,7 +404,7 @@ fn setup_cycle(ctx: &mut Context) -> Step {
         passive_uninstall.code()
     );
     product_ensure!(
-        !exe.exists() && reg_value("installed")?.is_none(),
+        !launcher.exists() && !exe.exists() && reg_value("installed")?.is_none(),
         "a passive uninstall left the product installed"
     );
 
@@ -451,7 +463,7 @@ fn runtime_sufficient(version: &Option<(u64, u64, u64, u64)>) -> bool {
 /// and turns a driver failure into a product failure with the log path.
 #[cfg(windows)]
 fn run_uia(ctx: &mut Context, run: &super::setup_ui::Run<'_>) -> Step {
-    let result = super::setup_ui::drive(run)
+    let result = super::setup_ui::drive(run, ctx)
         .map_err(|error| Stop::fail(format!("the interactive Setup failed: {error:#}")));
     ctx.keep(run.log);
     if let Ok(entries) = fs::read_dir(run.screenshots) {
@@ -483,7 +495,9 @@ fn setup_interactive(ctx: &mut Context) -> Step {
     let install_log = ctx.scenario_dir.join("setup-ui-install.log");
     let uninstall_log = ctx.scenario_dir.join("setup-ui-uninstall.log");
 
-    let exe = PathBuf::from(r"C:\Program Files\ExoSnap\exosnap.exe");
+    let install_root = Path::new(r"C:\Program Files\ExoSnap");
+    let launcher = install_root.join(LAUNCHER_NAME);
+    let exe = install_root.join(RUNTIME_DIR).join(RECORDER_NAME);
     let shortcut = PathBuf::from(std::env::var("ProgramData")?)
         .join(r"Microsoft\Windows\Start Menu\Programs\ExoSnap.lnk");
     let config = PathBuf::from(std::env::var("LOCALAPPDATA")?).join("ExoSnap");
@@ -507,7 +521,10 @@ fn setup_interactive(ctx: &mut Context) -> Step {
             click_launch: true,
         },
     )?;
-    product_ensure!(exe.is_file(), "the interactive install left no exosnap.exe");
+    product_ensure!(
+        launcher.is_file() && exe.is_file(),
+        "the interactive install left no launcher and recorder"
+    );
     product_ensure!(
         reg_value("installed")?.is_some(),
         "the interactive install wrote no product marker"
@@ -559,7 +576,7 @@ fn setup_interactive(ctx: &mut Context) -> Step {
         },
     )?;
     product_ensure!(
-        !exe.exists() && reg_value("installed")?.is_none(),
+        !launcher.exists() && !exe.exists() && reg_value("installed")?.is_none(),
         "the interactive uninstall left the product installed"
     );
     product_ensure!(
@@ -667,6 +684,27 @@ fn desktop_shortcut() -> Result<PathBuf> {
     Ok(PathBuf::from(std::env::var("PUBLIC")?).join(r"Desktop\ExoSnap.lnk"))
 }
 
+fn clean_start_differences_are_expected(settings: &Value) -> bool {
+    let requested = &settings["requested"]["video"]["nvencTuning"];
+    let effective = &settings["effective"]["video"]["nvencTuning"];
+    settings["differences"]
+        .as_array()
+        .is_some_and(|differences| {
+            differences.iter().all(|difference| {
+                // The encoder clears the depth while preserving the saved value for later use.
+                difference["field"] == "video.nvencTuning.lookaheadDepth"
+                    && requested["lookahead"] == false
+                    && effective["lookahead"] == false
+                    && requested["lookaheadDepth"]
+                        .as_u64()
+                        .is_some_and(|depth| depth > 0)
+                    && difference["requested"] == requested["lookaheadDepth"]
+                    && difference["effective"] == 0
+                    && effective["lookaheadDepth"] == 0
+            })
+        })
+}
+
 fn run_start(ctx: &mut Context, exe: &Path, version: &str, commit: &str) -> Step {
     let run_id = control::new_run_id("install");
     let mut child = ctx.spawn(Command::new(exe).args(["--live-verify-control", &run_id]))?;
@@ -723,10 +761,8 @@ fn run_start(ctx: &mut Context, exe: &Path, version: &str, commit: &str) -> Step
         );
     }
     product_ensure!(
-        settings["differences"]
-            .as_array()
-            .is_some_and(Vec::is_empty),
-        "defaults differ from effective settings: {}",
+        clean_start_differences_are_expected(&settings),
+        "defaults have unexpected effective settings: {}",
         settings["differences"]
     );
     ctx.evidence.put("installedIdentity", identity);
@@ -769,8 +805,10 @@ fn msi_cycle(ctx: &mut Context) -> Step {
         "InstallPath does not exist: {}",
         root.display()
     );
-    let expected = tree_hashes(&portable)?;
-    let actual = tree_hashes(&root)?;
+    let expected =
+        portable_runtime_hashes(&portable).map_err(|error| Stop::fail(format!("{error:#}")))?;
+    let actual =
+        installed_runtime_hashes(&root).map_err(|error| Stop::fail(format!("{error:#}")))?;
     product_ensure!(
         actual == expected,
         "installed file hashes differ from the portable package"
@@ -791,22 +829,33 @@ fn msi_cycle(ctx: &mut Context) -> Step {
         !reg_key_exists(r"HKLM\SOFTWARE\Codexo\ExoSnap")?,
         "a fresh install wrote the legacy product key"
     );
-    let exe = root.join("exosnap.exe");
+    let launcher = root.join(LAUNCHER_NAME);
+    let runtime = root.join(RUNTIME_DIR);
+    let exe = runtime.join(RECORDER_NAME);
     run_start(ctx, &exe, &version, &commit)?;
     run_start(ctx, &exe, &version, &commit)?;
     let config_before = tree_hashes(&config)?;
     msi(ctx, "/x", &installer, "uninstall.log")?;
     product_ensure!(
-        !exe.exists() && reg_value("InstallPath")?.is_none() && !shortcut.exists(),
+        !launcher.exists()
+            && !exe.exists()
+            && reg_value("InstallPath")?.is_none()
+            && !shortcut.exists(),
         "uninstall left application files, registry or shortcut"
+    );
+    product_ensure!(
+        !runtime.join(DIAGNOSTICS_HELPER).exists(),
+        "uninstall left the diagnostics helper"
     );
     product_ensure!(
         tree_hashes(&config)? == config_before,
         "uninstall changed user configuration"
     );
     msi(ctx, "/i", &installer, "reinstall.log")?;
+    let actual =
+        installed_runtime_hashes(&root).map_err(|error| Stop::fail(format!("{error:#}")))?;
     product_ensure!(
-        tree_hashes(&root)? == expected,
+        actual == expected,
         "reinstall did not restore the candidate bytes"
     );
     ctx.evidence.put("installedFiles", expected.len());
@@ -867,7 +916,9 @@ fn msi_user_data_removal(ctx: &mut Context) -> Step {
     );
 
     msi(ctx, "/i", &installer, "removal-restore.log")?;
-    let exe = PathBuf::from(r"C:\Program Files\ExoSnap\exosnap.exe");
+    let exe = Path::new(r"C:\Program Files\ExoSnap")
+        .join(RUNTIME_DIR)
+        .join(RECORDER_NAME);
     product_ensure!(
         exe.is_file() && reg_value("installed")?.is_some(),
         "the product was not restored after the removal scenario"
@@ -881,6 +932,57 @@ fn msi_user_data_removal(ctx: &mut Context) -> Step {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clean_start_allows_only_the_disabled_lookahead_depth_to_be_cleared() {
+        let mut settings = json!({
+            "requested": {"video": {"nvencTuning": {"lookahead": false, "lookaheadDepth": 16}}},
+            "effective": {"video": {"nvencTuning": {"lookahead": false, "lookaheadDepth": 0}}},
+            "differences": [{"field": "video.nvencTuning.lookaheadDepth", "requested": 16, "effective": 0}]
+        });
+        assert!(clean_start_differences_are_expected(&settings));
+        settings["effective"]["video"]["nvencTuning"]["lookahead"] = json!(true);
+        assert!(!clean_start_differences_are_expected(&settings));
+        settings["effective"]["video"]["nvencTuning"]["lookahead"] = json!(false);
+        settings["differences"].as_array_mut().unwrap().push(json!({
+            "field": "video.frameRateNum", "requested": 60, "effective": 30
+        }));
+        assert!(!clean_start_differences_are_expected(&settings));
+        settings["differences"] = json!([]);
+        assert!(clean_start_differences_are_expected(&settings));
+    }
+
+    #[test]
+    fn installed_parity_requires_exact_helper_bytes_next_to_the_recorder() {
+        let temp = tempfile::tempdir().unwrap();
+        let portable = temp.path().join("portable");
+        let program_files = temp.path().join("Program Files");
+        let installed = program_files.join("ExoSnap");
+        let misplaced_dir = program_files.join("ExoSnap Diagnostics");
+        let portable_runtime = portable.join(RUNTIME_DIR);
+        let installed_runtime = installed.join(RUNTIME_DIR);
+        for dir in [&portable_runtime, &installed_runtime, &misplaced_dir] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        let helper = installed_runtime.join(DIAGNOSTICS_HELPER);
+        let portable_helper = portable_runtime.join(DIAGNOSTICS_HELPER);
+        for (root, runtime) in [
+            (&portable, &portable_runtime),
+            (&installed, &installed_runtime),
+        ] {
+            fs::write(root.join(LAUNCHER_NAME), b"launcher").unwrap();
+            fs::write(runtime.join(RECORDER_NAME), b"recorder").unwrap();
+        }
+        fs::write(portable_helper, b"helper").unwrap();
+        fs::write(&helper, b"helper").unwrap();
+        let expected = portable_runtime_hashes(&portable).unwrap();
+        assert_eq!(installed_runtime_hashes(&installed).unwrap(), expected);
+        fs::write(&helper, b"different helper").unwrap();
+        assert_ne!(installed_runtime_hashes(&installed).unwrap(), expected);
+        fs::remove_file(&helper).unwrap();
+        fs::write(misplaced_dir.join(DIAGNOSTICS_HELPER), b"helper").unwrap();
+        assert!(installed_runtime_hashes(&installed).is_err());
+    }
 
     #[cfg(windows)]
     fn smoke_msi(
@@ -1003,7 +1105,9 @@ mod tests {
                 reg_value("InstallPath")?.ok_or_else(|| anyhow::anyhow!("InstallPath absent"))?,
             );
             assert!(
-                root.join("exosnap.exe").is_file() && root.join("exosnap-updater.exe").is_file()
+                root.join(LAUNCHER_NAME).is_file()
+                    && (root.join(RUNTIME_DIR).join("exosnap-updater.exe").is_file()
+                        || root.join("exosnap-updater.exe").is_file())
             );
             let arp = exosnap_arp_rows()?;
             assert_eq!(arp.len(), 1, "{name}: stale product registration");

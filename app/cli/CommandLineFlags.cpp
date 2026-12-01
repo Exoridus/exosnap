@@ -64,6 +64,7 @@ constexpr std::array kFlags = {
     KnownFlag{"--ui-language", FlagArity::Value},
     KnownFlag{"--desktop-pattern", FlagArity::None},
     KnownFlag{"--navigation-lifecycle-test", FlagArity::None},
+    KnownFlag{"--diagnostics-prewarm-test", FlagArity::None},
     KnownFlag{"--preview-smoke-test", FlagArity::None},
     KnownFlag{"--preview-lifecycle-test", FlagArity::None},
     KnownFlag{"--preview-visual-test", FlagArity::None},

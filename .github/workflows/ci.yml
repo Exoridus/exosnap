@@ -275,10 +275,7 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Provision ffmpeg and ffprobe
-        run: |
-          choco install ffmpeg -y --no-progress
-          ffmpeg -version
-          ffprobe -version
+        uses: ./.github/actions/setup-test-ffmpeg
 
       - name: Format
         run: cargo fmt --all --check
@@ -307,13 +304,7 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Provision + verify system ffmpeg
-        # Explicit install so the job is not silently green/red on runner-image
-        # drift. The analyzer's drift math is version-robust (PTS come from a
-        # filter graph, not the codec), so a version print is a sufficient pin.
-        run: |
-          choco install ffmpeg -y --no-progress
-          ffmpeg -version
-          ffprobe -version
+        uses: ./.github/actions/setup-test-ffmpeg
 
       # The analyzer against the golden clapper clip (its budget and marker count
       # are explained at the av-sync-golden step in tools/exo-dev/src/step.rs),
@@ -582,17 +573,6 @@ jobs:
         run: >-
           cargo exo-dev verify --profile ci-build-debug --event $env:EVENT
           --tidy-cache-dir $env:TIDY_CACHE --jobs $([Environment]::ProcessorCount)
-
-      # Hosted Windows runners are disposable administrator VMs. This one
-      # live test creates a GUID-named empty logger with no enabled providers;
-      # it cannot stop product traces or require capture/GPU hardware. Keep
-      # all other live tests excluded from the ordinary PR suite.
-      - name: Verify isolated ETW session ownership
-        if: github.event_name == 'pull_request'
-        run: >-
-          ctest --test-dir build/windows-x64-ninja-debug -C Debug
-          -L '^live$' -R '^diagnostics_helper_trace_cleanup[.]diagnostics_helper_trace_cleanup_tests$'
-          --no-tests=error --output-on-failure
 
       # Validated diagnostics remain blocking when replayed. Retain them even
       # when an analysis finding or a later step fails, so a follow-up run can

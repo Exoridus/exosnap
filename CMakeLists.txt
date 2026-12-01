@@ -4,7 +4,7 @@ cmake_minimum_required(VERSION 3.27)
 # only accepts numeric X.Y.Z, so prerelease identity cannot live here. Every
 # other version form is derived from PROJECT_VERSION plus EXOSNAP_RELEASE_VERSION
 # below — do not duplicate either elsewhere.
-project(exosnap VERSION 0.10.1 LANGUAGES C CXX)
+project(exosnap VERSION 0.11.0 LANGUAGES C CXX)
 
 # Full release identity. Official release builds pass the complete release
 # version (e.g. -DEXOSNAP_RELEASE_VERSION=0.9.0-rc4), derived from the validated
@@ -306,10 +306,15 @@ add_subdirectory(libs/gamepad)
 # the shared update-handoff document (one schema, two processes).
 add_subdirectory(libs/control)
 add_subdirectory(libs/update_handoff)
-add_subdirectory(apps/diagnostics_helper)
+if(EXOSNAP_WITH_PRESENTMON)
+    add_subdirectory(apps/diagnostics)
+endif()
 add_subdirectory(app)
 add_subdirectory(apps/updater)
 add_subdirectory(apps/setup)
+if(EXOSNAP_WITH_PRESENTMON)
+    add_dependencies(exosnap exosnap_diagnostics)
+endif()
 add_subdirectory(packaging/msi)
 add_subdirectory(tests)
 

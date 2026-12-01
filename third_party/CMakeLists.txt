@@ -354,7 +354,6 @@ if(EXOSNAP_WITH_PRESENTMON)
             --manifest-path "${PROJECT_SOURCE_DIR}/tools/Cargo.toml" -p exo-dev --
             apply-dependency-patch --source <SOURCE_DIR> --patch "${presentmon_patch}"
             --patch-sha256 "${presentmon_patch_sha256}"
-        # Apply independently: restored dependency trees may carry only the clang fixes.
         COMMAND cargo run --quiet --locked
             --manifest-path "${PROJECT_SOURCE_DIR}/tools/Cargo.toml" -p exo-dev --
             apply-dependency-patch --source <SOURCE_DIR> --patch "${presentmon_session_patch}"
@@ -390,6 +389,14 @@ if(EXOSNAP_WITH_PRESENTMON)
     # PresentData consumes ETW/TDH directly.
     target_link_libraries(presentmon_consumer PUBLIC tdh advapi32)
     add_library(PresentMon::consumer ALIAS presentmon_consumer)
+    add_library(presentmon_consumer_privileged STATIC EXCLUDE_FROM_ALL ${_presentmon_consumer_sources})
+    foreach(_property IN ITEMS INCLUDE_DIRECTORIES COMPILE_OPTIONS COMPILE_DEFINITIONS)
+        get_target_property(_value presentmon_consumer ${_property})
+        set_target_properties(presentmon_consumer_privileged PROPERTIES ${_property} "${_value}")
+    endforeach()
+    target_link_libraries(presentmon_consumer_privileged PUBLIC tdh advapi32)
+    set_target_properties(presentmon_consumer_privileged PROPERTIES
+        MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
     _exosnap_install_license("PresentMon (MIT)"
         "${presentmon_SOURCE_DIR}/LICENSE.txt" "presentmon.txt")
 endif()
@@ -412,7 +419,7 @@ set_target_properties(exosnap_sdl3 PROPERTIES
 add_library(SDL3::SDL3 ALIAS exosnap_sdl3)
 _exosnap_install_license("SDL3 3.4.20 (zlib)"
     "${sdl3_SOURCE_DIR}/LICENSE.txt" "sdl3.txt")
-install(FILES "$<TARGET_FILE:SDL3::SDL3>" DESTINATION ".")
+install(FILES "$<TARGET_FILE:SDL3::SDL3>" DESTINATION runtime)
 _exosnap_install_license("Gamepad artwork (CC0)"
     "${PROJECT_SOURCE_DIR}/third_party/gamepad/xelu.txt" "gamepad-artwork.txt")
 _exosnap_install_license("Controller artwork (MIT)"

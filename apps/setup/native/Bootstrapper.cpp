@@ -270,6 +270,7 @@ class Bootstrapper final : public CBalBaseBootstrapperApplication {
         MSG message{};
         PeekMessageW(&message, nullptr, WM_USER, WM_USER, PM_NOREMOVE);
         workerId_ = GetCurrentThreadId();
+        HWND applyOwner = nullptr;
         if (display_ == BOOTSTRAPPER_DISPLAY_NONE || display_ == BOOTSTRAPPER_DISPLAY_EMBEDDED) {
             PostThreadMessageW(workerId_, DetectMessage, 0, 0);
         } else {
@@ -306,10 +307,20 @@ class Bootstrapper final : public CBalBaseBootstrapperApplication {
                 break;
             }
             case ApplyMessage:
-                status = engine_->Apply(window_);
+                // Burn requires an owner throughout Apply, including automatically planned actions.
+                if (!window_ && !applyOwner) {
+                    applyOwner = CreateWindowExW(0, L"STATIC", L"", WS_POPUP, 0, 0, 0, 0, nullptr, nullptr,
+                                                 GetModuleHandleW(nullptr), nullptr);
+                    if (!applyOwner) {
+                        const auto error = GetLastError();
+                        status = HRESULT_FROM_WIN32(error ? error : ERROR_GEN_FAILURE);
+                        break;
+                    }
+                }
+                status = engine_->Apply(window_ ? window_ : applyOwner);
                 break;
             case LaunchMessage: {
-                const auto executable = installPath_ + L"\\exosnap.exe";
+                const auto executable = installPath_ + L"\\ExoSnap.exe";
                 const auto result = reinterpret_cast<INT_PTR>(ShellExecuteW(reinterpret_cast<HWND>(message.wParam),
                                                                             L"open", executable.c_str(), nullptr,
                                                                             installPath_.c_str(), SW_SHOWNORMAL));
@@ -333,6 +344,9 @@ class Bootstrapper final : public CBalBaseBootstrapperApplication {
                 Finish(status, false);
             }
         }
+        if (applyOwner) {
+            DestroyWindow(applyOwner);
+        }
         CoUninitialize();
     }
 
@@ -341,6 +355,7 @@ class Bootstrapper final : public CBalBaseBootstrapperApplication {
         SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32 | LOAD_LIBRARY_SEARCH_USER_DIRS);
         const auto directory = AddDllDirectory(workingDirectory_.c_str());
         const auto dllPath = workingDirectory_ + L"\\exosnap-setup-ui.dll";
+        // QML's process-wide type registry needs the UI module's metadata through shutdown.
         const auto module = LoadLibraryExW(dllPath.c_str(), nullptr,
                                            LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32 |
                                                LOAD_LIBRARY_SEARCH_USER_DIRS);
@@ -353,9 +368,6 @@ class Bootstrapper final : public CBalBaseBootstrapperApplication {
         } else {
             engine_->Log(BOOTSTRAPPER_LOG_LEVEL_ERROR, L"Cannot load the private Setup UI runtime.");
             PostThreadMessageW(workerId_, QuitMessage, ERROR_DLL_INIT_FAILED, 0);
-        }
-        if (module) {
-            FreeLibrary(module);
         }
         if (directory) {
             RemoveDllDirectory(directory);

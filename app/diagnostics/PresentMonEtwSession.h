@@ -38,6 +38,7 @@ class PresentMonEtwSession {
     PresentMonEtwSession& operator=(const PresentMonEtwSession&) = delete;
 
     [[nodiscard]] bool Start();
+    [[nodiscard]] bool StartWithBackend(std::shared_ptr<IPresentTraceBackend> backend);
     void Stop();
     // Why the last Start() did or did not open the trace. Distinguishes a
     // standard token without trace rights from a name conflict and from a build
@@ -55,7 +56,6 @@ class PresentMonEtwSession {
     // trace nobody is reading yet has nothing to report, and Latest() has no sample to
     // return in it either.
     [[nodiscard]] bool IsOpen() const;
-    [[nodiscard]] std::optional<PresentProviderState> RuntimeState() const;
     [[nodiscard]] PresentSample Latest() const;
     // Scope reporting to a capture target's process (0 = dominant non-composed presenter).
     // Every call marks an attribution boundary (recording start/stop, or an idle

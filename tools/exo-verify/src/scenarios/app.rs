@@ -5,6 +5,7 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 
 use super::common::{self, secs};
+use super::present::{close_present_app, observe_presents};
 use crate::capability::Capability;
 use crate::context::{App, Context};
 use crate::plan::Tier;
@@ -41,10 +42,10 @@ pub fn scenarios() -> Vec<Scenario> {
         },
         Scenario {
             id: "app.navigation-surfaces",
-            revision: 2,
+            revision: 3,
             title: "Every page and popup is reachable and settles",
             class: ScenarioClass::Contract,
-            contract: "each page navigates and settles idempotently, Edit is not a navigation target, and the source picker, notification hub and settings reveal behave as specified",
+            contract: "each page, including Edit, navigates and settles idempotently, invalid destinations are rejected, and the source picker, notification hub and settings reveal behave as specified",
             lane: Lane::CiCore,
             also: &[Lane::Quick],
             tier: Tier::Required,
@@ -67,14 +68,14 @@ pub fn scenarios() -> Vec<Scenario> {
         },
         Scenario {
             id: "diagnostics.present-unelevated",
-            revision: 2,
+            revision: 3,
             title: "Unelevated present diagnostics report the trace's own truth",
             class: ScenarioClass::Contract,
             contract: "with in-depth diagnostics opted in but no elevation, present diagnostics report an unelevated process and either a named refusal (accessDenied or conflict) with no measurement fields or a real sample when this token holds the trace right",
-            lane: Lane::CiCore,
+            lane: Lane::Hardware,
             also: &[Lane::Quick],
             tier: Tier::Required,
-            requires: &[Capability::InteractiveDesktop],
+            requires: &[Capability::Windows, Capability::InteractiveDesktop],
             timeout: secs(90.0),
             run: present_unelevated,
         },
@@ -174,7 +175,7 @@ fn canonical_page(requested: &str) -> &str {
 
 fn navigation_surfaces(ctx: &mut Context) -> Step {
     let mut app = ctx.launch(&[])?;
-    for page in PAGES {
+    for page in PAGES.into_iter().chain(["edit"]) {
         for attempt in 0..2 {
             let result = app
                 .client
@@ -204,16 +205,14 @@ fn navigation_surfaces(ctx: &mut Context) -> Step {
     }
     match app
         .client
-        .request("ui.navigate", json!({ "page": "edit" }), secs(10.0))?
+        .request("ui.navigate", json!({ "page": "invalid-page" }), secs(10.0))?
     {
         Ok(_) => {
-            return Err(Stop::fail(
-                "Edit was accepted as a navigation destination; it is an overlay",
-            ));
+            return Err(Stop::fail("an invalid navigation destination was accepted"));
         }
         Err(r) => product_ensure!(
             r.code == "invalid_params",
-            "navigating to edit was refused with {} instead of invalid_params",
+            "the invalid navigation destination was refused with {} instead of invalid_params",
             r.code
         ),
     }
@@ -404,10 +403,15 @@ fn present_unelevated(ctx: &mut Context) -> Step {
         ));
     }
     let mut app = ctx.launch(&[])?;
-    app.call("diagnostics.setInDepth", json!({ "enabled": true }))?;
-    let env = app.call("environment.snapshot", json!({}))?;
-    let present = &env["present"];
-    ctx.evidence.put("present", present.clone());
+    let verdict = (|| {
+        let present = observe_presents(ctx, &mut app, secs(15.0), false)?;
+        ctx.evidence.put("present", present.clone());
+        judge_unelevated_present(&present)
+    })();
+    close_present_app(ctx, app, verdict)
+}
+
+fn judge_unelevated_present(present: &Value) -> Step {
     product_ensure!(
         present["optIn"] == true,
         "the opt-in did not take: {present}"
@@ -420,8 +424,11 @@ fn present_unelevated(ctx: &mut Context) -> Step {
         // This token held the trace right, so the sample is a measurement and
         // must carry the fields one has. Nothing is refused here.
         product_ensure!(
-            present["mode"].is_string(),
-            "an available present trace carries no measured mode: {present}"
+            present["mode"].is_string()
+                && present["presentCount"]
+                    .as_f64()
+                    .is_some_and(|count| count > 0.0),
+            "an open present trace carries no measured presents: {present}"
         );
     } else {
         // The trace was attempted and refused. The failure is named, and the
@@ -446,6 +453,28 @@ fn present_unelevated(ctx: &mut Context) -> Step {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_open_present_trace_without_samples_does_not_pass() {
+        let mut present = json!({
+            "optIn": true,
+            "elevated": false,
+            "available": true,
+            "mode": null,
+            "presentCount": null,
+        });
+        assert!(matches!(
+            judge_unelevated_present(&present),
+            Err(Stop::Fail(_))
+        ));
+        present["mode"] = json!("composed");
+        assert!(matches!(
+            judge_unelevated_present(&present),
+            Err(Stop::Fail(_))
+        ));
+        present["presentCount"] = json!(4);
+        judge_unelevated_present(&present).unwrap();
+    }
 
     fn window(style: &str, top_inset: i64, children: i64) -> Value {
         json!({"native": {

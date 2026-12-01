@@ -328,12 +328,12 @@
     <message>
         <location line="+9"/>
         <source>Gain</source>
-        <translation>Pegel</translation>
+        <translation>Verstärkung</translation>
     </message>
     <message>
         <location line="+16"/>
         <source>Gain for %1 on %2</source>
-        <translation>Pegel von %1 auf %2</translation>
+        <translation>Verstärkung von %1 auf %2</translation>
     </message>
     <message>
         <location line="+8"/>
@@ -3105,10 +3105,6 @@ Wahrscheinliche Ursache: </translation>
     <message>
         <location line="+31"/>
         <location line="+29"/>
-        <source>Privileged diagnostics</source>
-        <translation>Privilegierte Diagnose</translation>
-    </message>
-    <message>
         <source>In-depth diagnostics</source>
         <translation>Ausführliche Diagnose</translation>
     </message>
@@ -3262,6 +3258,10 @@ Wahrscheinliche Ursache: </translation>
         <source>Open the full log view inside Diagnostics</source>
         <translation>Vollständige Log-Ansicht in Diagnose öffnen</translation>
     </message>
+    <message>
+        <source>Errors in log</source>
+        <translation>Fehler im Log</translation>
+    </message>
 </context>
 <context>
     <name>DiagnosticsResourcesCard</name>
@@ -3288,8 +3288,8 @@ Wahrscheinliche Ursache: </translation>
     <message>
         <location line="+31"/>
         <location line="+0"/>
-        <source>n/a</source>
-        <translation>n/a</translation>
+        <source>Not measured</source>
+        <translation>Nicht gemessen</translation>
     </message>
     <message>
         <location line="+36"/>
@@ -3300,11 +3300,6 @@ Wahrscheinliche Ursache: </translation>
         <location line="+5"/>
         <source>Elapsed processing time is cumulative per owner. Shared capture and processing work is counted once, not once per route.</source>
         <translation>Die kumulierte Verarbeitungszeit wird pro Besitzer erfasst. Gemeinsam genutzte Aufnahme- und Verarbeitungsarbeit wird einmal gezählt, nicht einmal pro Route.</translation>
-    </message>
-    <message>
-        <location line="+108"/>
-        <source>Unavailable measurements</source>
-        <translation>Nicht verfügbare Messwerte</translation>
     </message>
 </context>
 <context>
@@ -3559,6 +3554,10 @@ Das Original kann danach nicht wiederhergestellt werden.</translation>
         <source>MP4 audio encoding is unavailable. Choose MKV.</source>
         <translation>Die MP4-Audiokodierung ist nicht verfügbar. MKV auswählen.</translation>
     </message>
+    <message>
+        <source>Relink the unavailable source before exporting.</source>
+        <translation>Verknüpfe die nicht verfügbare Quelle vor dem Export erneut.</translation>
+    </message>
 </context>
 <context>
     <name>EditExportPanel</name>
@@ -3622,7 +3621,7 @@ Das Original kann danach nicht wiederhergestellt werden.</translation>
     <message>
         <location line="+1"/>
         <source>Occupied content</source>
-        <translation>Belegter Inhalt</translation>
+        <translation>Bereich mit Inhalt</translation>
     </message>
     <message>
         <location line="+1"/>
@@ -3632,7 +3631,7 @@ Das Original kann danach nicht wiederhergestellt werden.</translation>
     <message>
         <location line="+1"/>
         <source>I/O time range</source>
-        <translation>I/O-Zeitbereich</translation>
+        <translation>In-/Out-Bereich</translation>
     </message>
     <message>
         <location line="+1"/>
@@ -5664,7 +5663,7 @@ Ermittelte SHA-256: %2</translation>
     <message>
         <location line="+1"/>
         <source>Smooth</source>
-        <translation>Glatt</translation>
+        <translation>Weich</translation>
     </message>
     <message>
         <location line="+1"/>
@@ -5696,7 +5695,7 @@ Ermittelte SHA-256: %2</translation>
         <location line="-8"/>
         <location line="+11"/>
         <source>Audio gain law</source>
-        <translation>Audio-Überblendgesetz</translation>
+        <translation>Audiokennlinie</translation>
     </message>
     <message>
         <location line="-225"/>
@@ -6873,8 +6872,8 @@ Ermittelte SHA-256: %2</translation>
     <message>
         <location line="+2"/>
         <location filename="../notifications/NotificationEvent.h" line="+28"/>
-        <source>Start diagnostics helper</source>
-        <translation>Diagnosehelfer starten</translation>
+        <source>Restart as administrator</source>
+        <translation>Als Administrator neu starten</translation>
     </message>
     <message>
         <location line="+2"/>
@@ -6906,8 +6905,8 @@ Ermittelte SHA-256: %2</translation>
     </message>
     <message>
         <location filename="../notifications/NotificationEvent.h" line="+1"/>
-        <source>Collect presentation and kernel latency measurements for this session. First use registers the signed helper when supported.</source>
-        <translation>Präsentations- und Kernellatenzmessungen für diese Sitzung starten. Auf unterstützten Systemen wird das signierte Hilfsprogramm beim ersten Start registriert.</translation>
+        <source>In-depth diagnostics need an elevated process. Restart ExoSnap as administrator to start the traces.</source>
+        <translation>Für die Detaildiagnose benötigt ExoSnap Administratorrechte. Starten Sie ExoSnap als Administrator neu, um die Traces zu starten.</translation>
     </message>
 </context>
 <context>
@@ -7939,7 +7938,7 @@ Ermittelte SHA-256: %2</translation>
     <message>
         <location line="+15"/>
         <source>Window title text</source>
-        <translation>Fenstertiteltext</translation>
+        <translation>Fenstertitel</translation>
     </message>
     <message>
         <location line="+9"/>
@@ -9396,6 +9395,18 @@ Die Farben für Aufnahme, Vorsicht und Bereitschaft bleiben fest, damit ein Stat
         <translation>Support &amp; Diagnose</translation>
     </message>
     <message>
+        <source>Administrator rights for in-depth diagnostics</source>
+        <translation>Adminrechte für ausführliche Diagnose</translation>
+    </message>
+    <message>
+        <source>Without administrator rights</source>
+        <translation>Ohne Adminrechte</translation>
+    </message>
+    <message>
+        <source>Ask when enabled</source>
+        <translation>Beim Einschalten fragen</translation>
+    </message>
+    <message>
         <location line="+3"/>
         <location line="+8"/>
         <source>Log level</source>
@@ -10089,7 +10100,7 @@ Die Farben für Aufnahme, Vorsicht und Bereitschaft bleiben fest, damit ein Stat
     <message>
         <location line="+11"/>
         <source>Save as new…</source>
-        <translation>Als neu speichern…</translation>
+        <translation>Kopie speichern…</translation>
     </message>
     <message>
         <location line="+7"/>
@@ -10316,7 +10327,7 @@ Kleiner Text auf dem Bildschirm verliert früher an Qualität als Videoinhalte. 
         <location line="+23"/>
         <location line="+29"/>
         <source>Encoding on</source>
-        <translation>Encoding auf</translation>
+        <translation>Grafikkarte</translation>
     </message>
     <message>
         <location line="-24"/>
@@ -12299,14 +12310,6 @@ Kleiner Text auf dem Bildschirm verliert früher an Qualität als Videoinhalte. 
     </message>
     <message>
         <location line="+3"/>
-        <source>Install the helper MSI as administrator</source>
-        <translation>Installieren Sie das passende Helfer-MSI als Administrator.</translation>
-    </message>
-    <message>
-        <source>Administrator consent declined</source>
-        <translation>Administratorfreigabe abgelehnt</translation>
-    </message>
-    <message>
         <source>Unavailable - trace error</source>
         <translation>Nicht verfügbar: Trace-Fehler</translation>
     </message>
@@ -12319,9 +12322,28 @@ Kleiner Text auf dem Bildschirm verliert früher an Qualität als Videoinhalte. 
         <translation>DPC / ISR</translation>
     </message>
     <message>
-        <location line="-4"/>
-        <source>Not running - elevated kernel trace required</source>
-        <translation>Nicht aktiv: Kernel-Trace mit Administratorrechten erforderlich</translation>
+        <source>Privileged diagnostics off</source>
+        <translation>Diagnose mit Administratorrechten ist aus</translation>
+    </message>
+    <message>
+        <source>Waiting for kernel trace data</source>
+        <translation>Warten auf Kernel-Trace-Daten</translation>
+    </message>
+    <message>
+        <source>Requires a verified ExoSnap package in a protected folder</source>
+        <translation>Geprüftes ExoSnap in geschütztem Ordner erforderlich</translation>
+    </message>
+    <message>
+        <source>Administrator approval declined</source>
+        <translation>Administratorfreigabe abgelehnt</translation>
+    </message>
+    <message>
+        <source>Diagnostics companion stopped or incompatible</source>
+        <translation>Zusatzkomponente beendet oder inkompatibel</translation>
+    </message>
+    <message>
+        <source>Stopping</source>
+        <translation>Wird beendet</translation>
     </message>
     <message>
         <location line="+4"/>
@@ -12379,7 +12401,7 @@ Kleiner Text auf dem Bildschirm verliert früher an Qualität als Videoinhalte. 
     <message>
         <location line="+2"/>
         <source>Occupied Content</source>
-        <translation>Belegter Bereich</translation>
+        <translation>Bereich mit Inhalt</translation>
     </message>
     <message>
         <location line="+2"/>
@@ -12389,7 +12411,7 @@ Kleiner Text auf dem Bildschirm verliert früher an Qualität als Videoinhalte. 
     <message>
         <location line="+1"/>
         <source>I/O time range</source>
-        <translation>I/O-Zeitbereich</translation>
+        <translation>In-/Out-Bereich</translation>
     </message>
     <message>
         <location line="+2"/>
@@ -12968,6 +12990,26 @@ Kleiner Text auf dem Bildschirm verliert früher an Qualität als Videoinhalte. 
         <source>The editor was closed.</source>
         <translation>Der Editor wurde geschlossen.</translation>
     </message>
+    <message>
+        <source>The editor recovery folder is unavailable.</source>
+        <translation>Der Wiederherstellungsordner des Editors ist nicht verfügbar.</translation>
+    </message>
+    <message>
+        <source>The project changed before discard was confirmed. Review it and try again.</source>
+        <translation>Das Projekt wurde geändert, bevor du das Verwerfen bestätigt hast. Prüfe es und versuche es erneut.</translation>
+    </message>
+    <message>
+        <source>Choose a filename ending in .exoproj.</source>
+        <translation>Wähle einen Dateinamen mit der Endung .exoproj.</translation>
+    </message>
+    <message>
+        <source>The project was saved, but its recovery snapshot could not be removed. Save again to retry.</source>
+        <translation>Das Projekt wurde gespeichert, aber die Wiederherstellungsdatei konnte nicht entfernt werden. Speichere erneut, um es noch einmal zu versuchen.</translation>
+    </message>
+    <message>
+        <source>The workspace changed while opening the project. Open it again to continue.</source>
+        <translation>Der Arbeitsbereich wurde beim Öffnen des Projekts geändert. Öffne das Projekt erneut, um fortzufahren.</translation>
+    </message>
 </context>
 <context>
     <name>exosnap::quick::GamepadOverlay</name>
@@ -13448,6 +13490,10 @@ Kleiner Text auf dem Bildschirm verliert früher an Qualität als Videoinhalte. 
         <location line="+2"/>
         <source>Enforced recording reserve (bytes)</source>
         <translation>Für die Aufnahme vorgeschriebene Reserve (Bytes)</translation>
+    </message>
+    <message>
+        <source>Reserve for recording</source>
+        <translation>Reserve für die Aufnahme</translation>
     </message>
     <message>
         <location line="+16"/>
@@ -14583,6 +14629,135 @@ Kleiner Text auf dem Bildschirm verliert früher an Qualität als Videoinhalte. 
         <location line="+2"/>
         <source>Close</source>
         <translation>Schließen</translation>
+    </message>
+</context>
+<context>
+    <name>EditProjectStore</name>
+    <message>
+        <source>The project exceeds the supported file limits.</source>
+        <translation>Das Projekt überschreitet die unterstützten Dateigrenzen.</translation>
+    </message>
+    <message>
+        <source>A project media path is invalid.</source>
+        <translation>Ein Medienpfad im Projekt ist ungültig.</translation>
+    </message>
+    <message>
+        <source>Another editor is writing this project.</source>
+        <translation>Ein anderer Editor schreibt gerade in dieses Projekt.</translation>
+    </message>
+    <message>
+        <source>Choose a new project filename to preserve the existing file.</source>
+        <translation>Wähle einen neuen Projektnamen, um die vorhandene Datei zu behalten.</translation>
+    </message>
+    <message>
+        <source>This project changed outside the editor. Use Save As to keep your edits.</source>
+        <translation>Dieses Projekt wurde außerhalb des Editors geändert. Verwende „Speichern unter“, um deine Änderungen zu behalten.</translation>
+    </message>
+    <message>
+        <source>The project is unreadable or damaged.</source>
+        <translation>Das Projekt ist nicht lesbar oder beschädigt.</translation>
+    </message>
+    <message>
+        <source>This project uses an unsupported file version.</source>
+        <translation>Dieses Projekt verwendet eine nicht unterstützte Dateiversion.</translation>
+    </message>
+    <message>
+        <source>The project contains invalid editor data.</source>
+        <translation>Das Projekt enthält ungültige Editordaten.</translation>
+    </message>
+</context>
+<context>
+    <name>EditProjectActions</name>
+    <message>
+        <source>Save</source>
+        <translation>Speichern</translation>
+    </message>
+    <message>
+        <source>Discard</source>
+        <translation>Verwerfen</translation>
+    </message>
+    <message>
+        <source>Cancel</source>
+        <translation>Abbrechen</translation>
+    </message>
+    <message>
+        <source>Open</source>
+        <translation>Öffnen</translation>
+    </message>
+    <message>
+        <source>OK</source>
+        <translation>OK</translation>
+    </message>
+    <message>
+        <source>Project (unsaved changes)</source>
+        <translation>Projekt (ungespeicherte Änderungen)</translation>
+    </message>
+    <message>
+        <source>Untitled project</source>
+        <translation>Unbenanntes Projekt</translation>
+    </message>
+    <message>
+        <source>New project</source>
+        <translation>Neues Projekt</translation>
+    </message>
+    <message>
+        <source>Open project…</source>
+        <translation>Projekt öffnen…</translation>
+    </message>
+    <message>
+        <source>Save project</source>
+        <translation>Projekt speichern</translation>
+    </message>
+    <message>
+        <source>Save project as…</source>
+        <translation>Projekt speichern unter…</translation>
+    </message>
+    <message>
+        <source>Recover project…</source>
+        <translation>Projekt wiederherstellen…</translation>
+    </message>
+    <message>
+        <source>Open project</source>
+        <translation>Projekt öffnen</translation>
+    </message>
+    <message>
+        <source>ExoSnap projects (*.exoproj)</source>
+        <translation>ExoSnap-Projekte (*.exoproj)</translation>
+    </message>
+    <message>
+        <source>Save project as</source>
+        <translation>Projekt speichern unter</translation>
+    </message>
+    <message>
+        <source>Save changes before continuing?</source>
+        <translation>Änderungen vor dem Fortfahren speichern?</translation>
+    </message>
+    <message>
+        <source>Recover an editor project</source>
+        <translation>Editorprojekt wiederherstellen</translation>
+    </message>
+    <message>
+        <source>Editor project</source>
+        <translation>Editorprojekt</translation>
+    </message>
+    <message>
+        <source>Project</source>
+        <translation>Projekt</translation>
+    </message>
+</context>
+<context>
+    <name>PortableConfig</name>
+    <message>
+        <source>Cannot use the portable data folder: %1</source>
+        <translation>Der portable Datenordner kann nicht verwendet werden: %1</translation>
+    </message>
+    <message>
+        <source>Cannot read portable.toml.</source>
+        <translation>portable.toml konnte nicht gelesen werden.</translation>
+    </message>
+    <message>
+        <source>portable.toml must contain a valid data_path.</source>
+        <translation>portable.toml muss einen gültigen data_path enthalten.</translation>
     </message>
 </context>
 </TS>

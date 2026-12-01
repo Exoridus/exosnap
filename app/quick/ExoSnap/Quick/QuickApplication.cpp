@@ -13,12 +13,12 @@
 #include "NotificationHubPolicy.h"
 #include "QuickWindowChrome.h"
 
-#include "diagnostics/PrivilegedPresentBackend.h"
 #include "services/DisplayIdentityEnumerator.h"
 #include "services/DisplayIdentityResolver.h"
 #include "services/RecordingCoordinator.h"
 #include "services/TargetDisplayFacts.h"
 #include "services/UpdateService.h"
+#include "settings/ConfigPaths.h"
 
 #include "EditTrackLayoutModel.h"
 #include "diagnostics/AppLog.h"
@@ -544,6 +544,7 @@ class QuickConsoleDisplayStateFilter final : public QAbstractNativeEventFilter {
 } // namespace
 
 QuickApplication::~QuickApplication() {
+    privileged_diagnostics_.Stop();
     shutting_down_visual_sources_ = true;
     settings_adapter_.setWebcamSourceStatus(std::nullopt);
     edit_export_adapter_.cancelAndWait();
@@ -562,7 +563,7 @@ QuickApplication::~QuickApplication() {
     // FIRST, before anything else can be freed. QCoreApplication holds a raw
     // pointer to this filter, and the destruction order here is the wrong way
     // round: QGuiApplication in main() outlives QuickApplication, so a Win32
-    // message dispatched during Qt's own teardown would reach a freed filter.
+    // message dispatched during Qt teardown would reach a freed filter.
     if (hotkey_event_filter_)
         QCoreApplication::instance()->removeNativeEventFilter(hotkey_event_filter_.get());
     if (updater_handoff_filter_)
@@ -622,30 +623,40 @@ void QuickApplication::applyShowNotifications() {
     notifications_adapter_.applyShowNotifications(settings_.show_notifications);
 }
 
-void QuickApplication::applyDpcLatencyGate() {
-    // The kernel DPC/ISR session is its own privilege boundary: opening it means
-    // a system trace, which needs elevation and is NOT implied by the present
-    // opt-in (or by a token that happens to hold the present trace right). It is
-    // applied here so the gate is one place, and a refused or absent DPC reading
-    // leaves every other diagnostic source untouched.
-    const bool elevated = elevation_provider_.IsElevated();
-    const bool gate_open = in_depth_diagnostics_ && elevated;
-    // Start() is itself idempotent (it returns true for an already-open session), and
-    // this runs on the startup path plus on an actual opt-in change, never per refresh.
-    // Stop() likewise releases the session and, with it, the reading.
-    bool started = false;
-    if (gate_open) {
-        started = dpc_provider_.Start();
+void QuickApplication::setPrivilegedDiagnostics(bool enabled) {
+    if (enabled) {
+        if (!settings_.ask_admin_for_diagnostics || !in_depth_diagnostics_ || !present_provider_)
+            return;
+        privileged_diagnostics_.Start(present_provider_->openResult() ==
+                                          diagnostics::PresentTraceOpenResult::AccessDenied,
+                                      elevation_provider_.IsElevated());
     } else {
-        dpc_provider_.Stop();
+        privileged_diagnostics_.Stop();
     }
-    // Logged in both directions, and it is the only way to tell the three states apart
-    // from the outside: gate closed (nothing opened), gate open but the session refused
-    // (ETW said no), gate open and measuring.
-    diagnostics::AppLog::info(QStringLiteral("dpc"), QStringLiteral("kernel trace optIn=%1 elevated=%2 started=%3")
-                                                         .arg(in_depth_diagnostics_ ? 1 : 0)
-                                                         .arg(elevated ? 1 : 0)
-                                                         .arg(started ? 1 : 0));
+    privileged_diagnostics_timer_.start();
+    refreshPrivilegedDiagnostics();
+}
+
+void QuickApplication::refreshPrivilegedDiagnostics() {
+    using diagnostics::PrivilegedDiagnosticsState;
+    const auto state = privileged_diagnostics_.Status();
+    diagnostics_adapter_.setPrivilegedDiagnosticsState(state, privileged_diagnostics_.KernelTraceOpen());
+    if (state == PrivilegedDiagnosticsState::Running && present_provider_ && !using_privileged_present_) {
+        if (auto backend = privileged_diagnostics_.MakePresentBackend()) {
+            using_privileged_present_ = present_provider_->AttachPrivilegedBackend(std::move(backend));
+            if (using_privileged_present_)
+                updatePresentAttribution(present_target_pid_, /*force=*/true);
+        }
+    } else if (state != PrivilegedDiagnosticsState::Running && using_privileged_present_) {
+        using_privileged_present_ = false;
+        present_provider_->SetOptIn(false);
+        present_provider_->SetOptIn(in_depth_diagnostics_);
+        diagnostics_adapter_.setPresentSample(std::nullopt);
+        diagnostics_adapter_.setPresentProviderState(present_provider_->state());
+    }
+    if (state != PrivilegedDiagnosticsState::Starting && state != PrivilegedDiagnosticsState::Running &&
+        state != PrivilegedDiagnosticsState::Stopping)
+        privileged_diagnostics_timer_.stop();
 }
 
 void QuickApplication::applyCrashReportPolicy() {
@@ -680,7 +691,8 @@ void QuickApplication::initializeCrashSession() {
     // BeginSession overwrites the sidecar with this session's marker. Honest
     // crash detection is "the previous session never marked a clean exit", which
     // works even in the OFF/stub build with no Crashpad behind it.
-    crash_dir_ = crash_capture::ResolveCrashDir();
+    const auto persistence_root = QDir::toNativeSeparators(settings::ResolvePersistenceOverride());
+    crash_dir_ = crash_capture::ResolveCrashDir(persistence_root.toStdString());
     if (crash_dir_.empty()) {
         diagnostics::AppLog::warning(QStringLiteral("crash"),
                                      QStringLiteral("Crash dir unavailable — session tracking disabled"));
@@ -1226,15 +1238,13 @@ void QuickApplication::initializeRecordWorkflow() {
             return CaptureTargetSnapshot{std::move(*seeded)};
         return CaptureTargetSnapshot{recording_coordinator_->EnumerateTargets()};
     });
-    // Target stills for the source picker. The service runs only while the
-    // picker reports visible cards, and the identities it is handed are resolved
-    // here rather than in QML because the capture target is engine state.
+    // The picker captures only visible cards. Resolve their identities here so
+    // the worker can validate each native window before using its item.
     QObject::connect(
         &record_view_model_adapter_, &RecordViewModelAdapter::visibleTargetIdentitiesChanged,
         &record_view_model_adapter_, [this](const QStringList& identities) {
             if (identities.isEmpty()) {
                 target_still_service_.setVisibleTargets({});
-                target_still_service_.stop();
                 return;
             }
             if (HarnessCaptureTargets()) {
@@ -1282,8 +1292,6 @@ void QuickApplication::initializeRecordWorkflow() {
             target_still_service_.setVisibleTargets(std::move(requests));
             if (has_requests)
                 target_still_service_.start();
-            else
-                target_still_service_.stop();
         });
     QObject::connect(&target_still_service_, &CaptureTargetStillService::stillReady, &record_view_model_adapter_,
                      [this](const QString& identity, const QImage& image) {
@@ -2080,11 +2088,11 @@ void QuickApplication::refreshCaptureTargets(const CaptureTargetSnapshot& snapsh
             selectRegion(restored);
         }
     }
-    diagnostics::AppLog::info(QStringLiteral("CaptureTargetDiscovery"),
-                              QStringLiteral("Quick target model refreshed — targets:%1 selected:%2 reason:%3")
-                                  .arg(record_view_model_.targets.size())
-                                  .arg(resolved_index)
-                                  .arg(QLatin1StringView(DiscoveryReasonName(reason))));
+    diagnostics::AppLog::debug(QStringLiteral("CaptureTargetDiscovery"),
+                               QStringLiteral("Quick target model refreshed — targets:%1 selected:%2 reason:%3")
+                                   .arg(record_view_model_.targets.size())
+                                   .arg(resolved_index)
+                                   .arg(QLatin1StringView(DiscoveryReasonName(reason))));
     updateMeterServices();
     synchronizeRecordState();
 }
@@ -2614,26 +2622,17 @@ void QuickApplication::initializeDiagnosticsArea() {
             .arg(QString::fromLatin1(diagnostics::PresentProviderStateKey(present_provider_->state())))
             .arg(present_provider_->IsAvailable() ? 1 : 0));
 
-    // DPC/ISR latency. The producer existed in this tree since the ETW slice
-    // landed but was compiled by no target at all and driven by nobody, so
-    // RecommendationEngine::checkDpcLatency evaluated an absent reading forever while
-    // the spec promised the check. The adapter samples this on every evaluation; the
-    // gate below decides whether there is anything to sample.
-    diagnostics_adapter_.setDpcLatencyProvider(&dpc_provider_);
-    applyDpcLatencyGate();
+    diagnostics_adapter_.setDpcLatencyProvider(&privileged_diagnostics_);
+    privileged_diagnostics_timer_.setInterval(250);
+    QObject::connect(&privileged_diagnostics_timer_, &QTimer::timeout, &diagnostics_adapter_,
+                     [this]() { refreshPrivilegedDiagnostics(); });
+    QObject::connect(&diagnostics_adapter_, &DiagnosticsAdapter::privilegedDiagnosticsToggled, &diagnostics_adapter_,
+                     [this](bool enabled) { setPrivilegedDiagnostics(enabled); });
 
     // The switch asks, this decides. The answer is session state and never
     // reaches the settings store.
     QObject::connect(&diagnostics_adapter_, &DiagnosticsAdapter::inDepthToggled, &diagnostics_adapter_,
                      [this](bool enabled) { setInDepthDiagnostics(enabled); });
-
-    QObject::connect(&diagnostics_adapter_, &DiagnosticsAdapter::privilegedToggled, &diagnostics_adapter_,
-                     [this](bool enabled) {
-                         if (enabled)
-                             startDiagnosticsHelper();
-                         else
-                             stopDiagnosticsHelper();
-                     });
 
     // "Show in log" opens the internal log view with the diagnostic id already
     // revealed. The reveal temporarily widens the severity filter and names
@@ -3269,7 +3268,10 @@ void QuickApplication::wireSettingsCommands() {
         });
     QObject::connect(&settings_adapter_, &SettingsAdapter::appSettingsEdited, &settings_adapter_, [this]() {
         const QString previous_update_channel = settings_.update_channel;
+        const bool previously_asked_admin = settings_.ask_admin_for_diagnostics;
         settings_ = settings_adapter_.appSettings();
+        if (previously_asked_admin && !settings_.ask_admin_for_diagnostics)
+            setPrivilegedDiagnostics(false);
         record_preview_adapter_.setPreviewFrameRate(settings_.preview_frame_rate);
         persistAppSettings(SettingsWriteIntent::UserEdit);
         if (settings_.update_channel != previous_update_channel)
@@ -4413,7 +4415,7 @@ void QuickApplication::applyDiagnosticsVisualScenarios() {
         if (log_scenario == "empty") {
             // deliberately left empty
         } else if (log_scenario == "long-message") {
-            entries.push_back(entry(0, diagnostics::LogSeverity::Warning, "Output",
+            entries.push_back(entry(0, diagnostics::LogSeverity::Warning, "CaptureTargetDiscovery",
                                     "Output folder validation returned a long recoverable warning with enough detail "
                                     // A placeholder root rather than a real one: the fixture exists to make the
                                     // surface wrap a long unbroken run, and it must not bake anybody's disk
@@ -4484,6 +4486,7 @@ void QuickApplication::applyDiagnosticsVisualScenarios() {
         // photograph neither feature. Each sample is pushed through the same
         // applyLiveDiagnostics() the engine uses; the explicit refresh after it
         // stands in for the 500 ms the live rail would otherwise wait.
+        diagnostics_adapter_.setTrendPlotsVisible(true);
         const int steps = visual::DiagnosticsLiveSampleCount(kind);
         for (int step = 0; step < steps; ++step) {
             diagnostics_adapter_.applyLiveDiagnostics(visual::MakeDiagnosticsLiveSample(kind, step, steps));
@@ -4986,6 +4989,10 @@ void QuickApplication::applyEditVisualScenario() {
         layout.insert(QStringLiteral("popup"), QStringLiteral("crossfade"));
     else if (scenario == QStringLiteral("edit-volume-popup"))
         layout.insert(QStringLiteral("popup"), QStringLiteral("volume"));
+    else if (scenario == QStringLiteral("edit-project-menu"))
+        layout.insert(QStringLiteral("popup"), QStringLiteral("project"));
+    else if (scenario == QStringLiteral("edit-project-discard"))
+        layout.insert(QStringLiteral("popup"), QStringLiteral("project-discard"));
     if (scenario == QStringLiteral("edit-video-automation"))
         layout.insert(QStringLiteral("inspectorField"), QStringLiteral("animation"));
     if (scenario == QStringLiteral("edit-clip-fades")) {
@@ -5548,28 +5555,15 @@ void QuickApplication::setInDepthDiagnostics(bool enabled) {
         diagnostics_adapter_.setInDepthEnabled(in_depth_diagnostics_);
         return;
     }
-    const bool was_enabled = in_depth_diagnostics_;
     in_depth_diagnostics_ = enabled;
     diagnostics_adapter_.setInDepthEnabled(in_depth_diagnostics_);
 
-    // Both traces follow the one flag. Turning it off stops them and the readings
-    // go back to unavailable in the same step -- a peak measured a moment ago is
-    // not a measurement of this machine now. The present provider opens on the
-    // request and reports what the OS actually answered; the kernel DPC trace has
-    // its own privilege boundary (see applyDpcLatencyGate()).
+    if (!enabled)
+        setPrivilegedDiagnostics(false);
     if (present_provider_)
-        present_provider_->SetOptIn(in_depth_diagnostics_);
+        present_provider_->SetOptIn(enabled);
     diagnostics_adapter_.setPresentProviderState(present_provider_ ? present_provider_->state()
                                                                    : diagnostics::PresentProviderState::NotBuilt);
-    applyDpcLatencyGate();
-
-    if (!enabled)
-        stopDiagnosticsHelper();
-    if (notifications::ShouldOfferDiagnosticsHelper(in_depth_diagnostics_, was_enabled,
-                                                    elevation_provider_.IsElevated())) {
-        notifications::NotificationEvent event = notifications::MakeDiagnosticsHelperOfferEvent();
-        notifications_adapter_.manager().Enqueue(std::move(event));
-    }
 }
 
 void QuickApplication::applyTraySuppression(bool suppressed) {
@@ -6354,9 +6348,6 @@ void QuickApplication::dispatchNotificationAction(notifications::NotificationAct
         // was not looking at when they pressed the button.
         sendNonFatalReport(QStringLiteral("notification"), payload);
         break;
-    case NotificationAction::StartDiagnosticsHelper:
-        startDiagnosticsHelper();
-        break;
     case NotificationAction::None:
     case NotificationAction::Discard:
     case NotificationAction::UndoPresetSwitch:
@@ -6367,38 +6358,6 @@ void QuickApplication::dispatchNotificationAction(notifications::NotificationAct
         // subsystem is still missing.
         break;
     }
-}
-
-void QuickApplication::startDiagnosticsHelper() {
-    if (!in_depth_diagnostics_ || privileged_backend_ || !present_provider_)
-        return;
-    const bool need_presents = present_provider_->openResult() != diagnostics::PresentTraceOpenResult::Opened;
-    privileged_backend_ = diagnostics::MakePrivilegedDiagnosticsBackend(need_presents);
-    auto session =
-        std::make_unique<diagnostics::PresentMonProvider>(true, [backend = privileged_backend_] { return backend; });
-    diagnostics_adapter_.setDpcLatencyProvider(privileged_backend_.get());
-    if (need_presents) {
-        present_provider_ = std::move(session);
-        updatePresentAttribution(present_target_pid_, true);
-    } else {
-        // A standard token with presentation rights retains its local samples
-        // across UAC refusal, helper failure and DPC-only collection.
-        dpc_only_session_ = std::move(session);
-    }
-}
-
-void QuickApplication::stopDiagnosticsHelper() {
-    if (!privileged_backend_)
-        return;
-    diagnostics_adapter_.setDpcLatencyProvider(&dpc_provider_);
-    if (dpc_only_session_) {
-        dpc_only_session_.reset();
-    } else {
-        present_provider_->SetOptIn(false);
-        present_provider_ = std::make_unique<diagnostics::PresentMonProvider>(in_depth_diagnostics_);
-        updatePresentAttribution(present_target_pid_, true);
-    }
-    privileged_backend_.reset();
 }
 
 void QuickApplication::publishRecordingResultNotification(const UiRecordingResult& result) {
@@ -6497,8 +6456,10 @@ void QuickApplication::initializeShell() {
                      [this]() { recording_coordinator_->StopRecording(); });
     // The close is approved only after every guard cleared, so this is the last
     // moment anything can still be written to disk.
-    QObject::connect(&shell_adapter_, &ShellAdapter::closeApproved, &shell_adapter_,
-                     [this]() { flushPendingPersists(); });
+    QObject::connect(&shell_adapter_, &ShellAdapter::closeApproved, &shell_adapter_, [this]() {
+        edit_session_adapter_.discardProjectRecoveryOnQuit();
+        flushPendingPersists();
+    });
     // The other half of the tray-Quit story. Together the two lines say what was
     // asked for and what answered it, which is the difference between "the product
     // refused, correctly" and "the product hung" — indistinguishable to a user, and
@@ -7517,10 +7478,14 @@ bool QuickApplication::capturedDisplayMissing() const {
 }
 
 bool QuickApplication::selectCaptureTargetForAutomation(exosnap::engine::CaptureTarget::Kind kind,
-                                                        const QString& title_filter) {
+                                                        const QString& title_filter, quintptr hwnd) {
+    if (hwnd != 0 && !IsWindow(reinterpret_cast<HWND>(hwnd)))
+        return false;
+
+    const auto filter = title_filter.toStdString();
     for (std::size_t index = 0; index < record_view_model_.targets.size(); ++index) {
         const exosnap::engine::CaptureTarget& target = record_view_model_.targets[index];
-        if (!CaptureTargetMatchesFilter(target, kind, title_filter.toStdString()))
+        if (!CaptureTargetMatchesFilter(target, kind, filter, hwnd))
             continue;
         const CaptureMode mode =
             kind == exosnap::engine::CaptureTarget::Kind::Window ? CaptureMode::Window : CaptureMode::Monitor;
@@ -7606,7 +7571,7 @@ bool QuickApplication::openEditorForAutomation() {
     if (!canOpenEditorForCurrentRecording())
         return false;
     openEditorForCurrentRecording();
-    return edit_session_adapter_.open();
+    return edit_session_adapter_.open() || edit_session_adapter_.importPending();
 }
 
 bool QuickApplication::canOpenEditor() const {

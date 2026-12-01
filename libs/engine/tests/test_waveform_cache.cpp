@@ -313,6 +313,48 @@ TEST(WaveformStreaming, PayloadIsByteEquivalentAcrossOddTailsAndChunkSizes) {
     std::error_code ignored;
     std::filesystem::remove_all(root, ignored);
 }
+
+TEST(WaveformStreaming, ReadsAcrossTheStagingBufferBoundaryAndRejectsRetirement) {
+    const auto root = exosnap_test::UniqueTempPath("wave_stream_progress");
+    MediaCacheStoreConfig config;
+    config.root = root;
+    config.budget_bytes = 8u << 20;
+    config.kind = {'W', 'A', 'V', 'E'};
+    config.extension = ".wave";
+    MediaCacheStore store(config);
+    std::string error;
+    constexpr std::uint64_t buffer_buckets = 2048;
+    constexpr auto flushed_frames = buffer_buckets * kWaveformBaseBucketSamples;
+    constexpr auto frames = 2 * flushed_frames + kWaveformBaseBucketSamples;
+    auto writer = WaveformStreamWriter::Open(store, WaveformCacheKey(SourceKey(1)), frames, error);
+    ASSERT_NE(writer, nullptr) << error;
+    std::vector<float> samples(flushed_frames * kWaveformChannels, 0.25f);
+    ASSERT_TRUE(writer->Append(samples.data(), flushed_frames));
+    std::fill_n(samples.begin(), kWaveformBaseBucketSamples * kWaveformChannels, -0.5f);
+    ASSERT_TRUE(writer->Append(samples.data(), kWaveformBaseBucketSamples));
+
+    const auto first = QuantizeWaveformValue(0.25);
+    const auto second = QuantizeWaveformValue(-0.5);
+    const WaveformPeak flushed{first, first, first};
+    const WaveformPeak pending{second, second, QuantizeWaveformValue(0.5)};
+    std::vector<WaveformPeak> peaks;
+    ASSERT_EQ(writer->ReadBlock(0, buffer_buckets - 1, 3, peaks), 2u);
+    EXPECT_EQ(peaks, (std::vector<WaveformPeak>{flushed, flushed, pending, pending}));
+    ASSERT_EQ(writer->ReadBlock(0, buffer_buckets, 1, peaks), 1u);
+    EXPECT_EQ(peaks, (std::vector<WaveformPeak>{pending, pending}));
+
+    store.Retire();
+    EXPECT_EQ(writer->ReadBlock(0, buffer_buckets, 1, peaks), 0u);
+    const auto analysis_bytes = writer->MemoryBytes();
+    EXPECT_FALSE(writer->Append(samples.data(), flushed_frames));
+    EXPECT_EQ(writer->MemoryBytes(), analysis_bytes);
+    writer.reset();
+    store.WaitForRetired();
+    store.Clear();
+    std::error_code ignored;
+    std::filesystem::remove_all(root, ignored);
+}
+
 TEST(WaveformAnalysis, ContinuousCursorKeepsSamplesAcrossChunkBoundaries) {
     wchar_t path[32768]{};
     if (!GetEnvironmentVariableW(L"EXOSNAP_WAVEFORM_DECODER_FIXTURE", path, 32768))

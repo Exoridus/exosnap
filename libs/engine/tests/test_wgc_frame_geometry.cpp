@@ -1,5 +1,7 @@
 #include "exosnap/engine/wgc_frame_geometry.h"
 
+#include <chrono>
+
 #include <gtest/gtest.h>
 
 using exosnap::engine::CaptureContentSize;
@@ -57,6 +59,31 @@ TEST(WgcFrameGeometry, VisibleResizeEndsTheRecording) {
     EXPECT_EQ(tracker.Classify({1600, 900}, false), WgcFrameGeometry::SourceResized);
 }
 
+TEST(WgcFrameGeometry, UnchangedVisibleWindowRefreshesWithoutAcceptingMismatchedFrames) {
+    const CaptureContentSize initialVisible{kSession.width - 1, kSession.height};
+    const CaptureContentSize disagreement{kSession.width, kSession.height + 7};
+    WgcFrameGeometryTracker tracker(kSession, initialVisible);
+    ASSERT_EQ(tracker.Classify(kSession, false), WgcFrameGeometry::Encode);
+    // No frame had to arrive while the HWND was iconic.
+    EXPECT_EQ(tracker.Classify(disagreement, false, initialVisible), WgcFrameGeometry::RefreshCapture);
+    EXPECT_EQ(tracker.Classify(disagreement, false, initialVisible), WgcFrameGeometry::HoldLastFrame);
+    EXPECT_EQ(tracker.Classify(kSession, false), WgcFrameGeometry::Encode);
+    EXPECT_EQ(tracker.Classify(disagreement, false, initialVisible), WgcFrameGeometry::RefreshCapture);
+    EXPECT_EQ(tracker.Classify(disagreement, false, kSession), WgcFrameGeometry::SourceResized);
+}
+
+TEST(WgcFrameGeometry, PersistentIncompatibleFramesEndRecovery) {
+    constexpr std::chrono::steady_clock::time_point start{};
+    const CaptureContentSize disagreement{kSession.width, kSession.height + 7};
+    WgcFrameGeometryTracker tracker(kSession, kSession);
+    ASSERT_EQ(tracker.Classify(kSession, false), WgcFrameGeometry::Encode);
+    EXPECT_EQ(tracker.Classify(disagreement, false, kSession, start), WgcFrameGeometry::RefreshCapture);
+    EXPECT_EQ(tracker.Classify(disagreement, false, kSession, start + std::chrono::seconds(4)),
+              WgcFrameGeometry::HoldLastFrame);
+    EXPECT_EQ(tracker.Classify(disagreement, false, kSession, start + std::chrono::seconds(5)),
+              WgcFrameGeometry::IncompatibleContent);
+}
+
 // Restoring a minimized window to a different size is a real resize, not a
 // stale frame: holding would silently record a frozen image of a live window.
 TEST(WgcFrameGeometry, RestoreToADifferentSizeEndsTheRecording) {
@@ -64,6 +91,13 @@ TEST(WgcFrameGeometry, RestoreToADifferentSizeEndsTheRecording) {
     ASSERT_EQ(tracker.Classify(kSession, false), WgcFrameGeometry::Encode);
     ASSERT_EQ(tracker.Classify(kIconic, true), WgcFrameGeometry::HoldLastFrame);
     EXPECT_EQ(tracker.Classify({1600, 900}, false), WgcFrameGeometry::SourceResized);
+}
+
+TEST(WgcFrameGeometry, ConfirmedResizeWinsEvenWhenItMatchesTheIconicFrameSize) {
+    WgcFrameGeometryTracker tracker(kSession, kSession);
+    ASSERT_EQ(tracker.Classify(kSession, false), WgcFrameGeometry::Encode);
+    ASSERT_EQ(tracker.Classify(kIconic, true), WgcFrameGeometry::HoldLastFrame);
+    EXPECT_EQ(tracker.Classify(kIconic, false, kIconic), WgcFrameGeometry::SourceResized);
 }
 
 // Holding needs a frame to hold. Without one the session could only run on

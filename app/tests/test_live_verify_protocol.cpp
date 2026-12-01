@@ -587,8 +587,8 @@ class FakeSource final : public LiveVerifySource {
         calls.append(QStringLiteral("moveToScreen:%1").arg(screen_name));
         return Outcome(error);
     }
-    bool SelectRecordTarget(const QString& kind, const QString& title_filter, QString* error) override {
-        calls.append(QStringLiteral("selectTarget:%1/%2").arg(kind, title_filter));
+    bool SelectRecordTarget(const QString& kind, const QString& title_filter, quintptr hwnd, QString* error) override {
+        calls.append(QStringLiteral("selectTarget:%1/%2/%3").arg(kind, title_filter).arg(hwnd));
         return Outcome(error);
     }
     bool SelectRecordRegion(const QString& display_device, int x, int y, int width, int height,
@@ -1841,6 +1841,32 @@ TEST(LiveVerifyDispatcher, ParameterValidationRunsBeforeTheIntent) {
             QStringLiteral("edit.seek"), QJsonObject{{QStringLiteral("positionMs"), QStringLiteral("halfway")}}))),
         QString::fromLatin1(error_code::kInvalidParams));
     EXPECT_TRUE(source.calls.isEmpty());
+}
+
+TEST(LiveVerifyDispatcher, WindowSelectionCarriesTheExactHandleToTheSource) {
+    FakeSource source;
+    LiveVerifyDispatcher dispatcher(&source, QString::fromLatin1(kRunId));
+    ASSERT_TRUE(Ok(Hello(dispatcher, QString::fromLatin1(kRunId), 2)));
+
+    const auto select = [&](QJsonObject params) {
+        return dispatcher.Dispatch(RequestV2(QStringLiteral("record.selectTarget"), params));
+    };
+    const auto invalid = QString::fromLatin1(error_code::kInvalidParams);
+    const auto kind = QStringLiteral("kind");
+    const auto window = QStringLiteral("window");
+    const auto hwnd = QStringLiteral("hwnd");
+    const auto title = QStringLiteral("titleFilter");
+    EXPECT_EQ(ErrorCode(select({{kind, QStringLiteral("monitor")}, {hwnd, 1234}})), invalid);
+    for (const QJsonValue handle : {QJsonValue(0), QJsonValue(-1), QJsonValue(1.5), QJsonValue(),
+                                    QJsonValue(QStringLiteral("1234")), QJsonValue(0x1p63)}) {
+        EXPECT_EQ(ErrorCode(select({{kind, window}, {hwnd, handle}})), invalid);
+    }
+    EXPECT_EQ(ErrorCode(select({{kind, window}, {hwnd, 1234}, {title, QStringLiteral("ExoSnap")}})), invalid);
+    ASSERT_TRUE(source.calls.isEmpty());
+    ASSERT_TRUE(Ok(select({{kind, window}, {hwnd, qint64{0xff001234}}})));
+    ASSERT_TRUE(Ok(select({{kind, window}, {title, QStringLiteral("ExoSnap")}})));
+    EXPECT_EQ(source.calls, (QStringList{QStringLiteral("selectTarget:window//4278194740"),
+                                         QStringLiteral("selectTarget:window/ExoSnap/0")}));
 }
 
 TEST(LiveVerifyDispatcher, RegionCommandsCarryTheRectAndDisplayToTheSource) {

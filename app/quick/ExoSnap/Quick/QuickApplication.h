@@ -40,7 +40,7 @@
 #include "diagnostics/AudioSourceDegradation.h"
 #include "diagnostics/ElevationProvider.h"
 #include "diagnostics/PresentMonProvider.h"
-#include "diagnostics/PrivilegedPresentBackend.h"
+#include "diagnostics/PrivilegedDiagnosticsClient.h"
 #include "diagnostics/WindowCaptureStall.h"
 #include "models/RecordingPreset.h"
 #include "models/RecordingPresetRegistry.h"
@@ -130,16 +130,10 @@ class QuickApplication {
     // GUI-thread-only -- which every caller is, because the control channel
     // marshals its dispatch onto the GUI thread before touching this.
     [[nodiscard]] diagnostics::PresentMonProvider* presentProvider() noexcept;
-    // The in-depth diagnostics opt-in, which lives for this process only:
-    // the traces behind it need an elevated process, and an elevated process lasts
-    // one session, so there is nothing for a persisted answer to be true about at
-    // the next start.
+    // The session-only in-depth diagnostics opt-in.
     [[nodiscard]] bool inDepthDiagnosticsEnabled() const noexcept {
         return in_depth_diagnostics_;
     }
-    // Applies the opt-in for this session: starts or stops both traces, pushes the
-    // answer back to the Diagnostics switch, and -- when the process is not elevated
-    // and this is a fresh turn-on -- offers the restart that would let them run.
     void setInDepthDiagnostics(bool enabled);
     // Read-only view of the shared record state. The adapter above exposes what
     // QML binds to; the Live Verify result snapshot needs the typed result
@@ -161,7 +155,7 @@ class QuickApplication {
     // RecordPage::selectCaptureTargetForAutomation on the Widgets side, which is
     // what lets the frontend A/B benchmark put both frontends in the same state.
     [[nodiscard]] bool selectCaptureTargetForAutomation(exosnap::engine::CaptureTarget::Kind kind,
-                                                        const QString& title_filter);
+                                                        const QString& title_filter, quintptr hwnd = 0);
     // Automation only (Live Verify). Applies an exact physical-pixel region on
     // a monitor through the source picker's own mode switch and selectRegion()
     // path. `display_device` empty keeps the current monitor target; the rect is
@@ -179,7 +173,7 @@ class QuickApplication {
     // openEditorForCurrentRecording() the production completion path calls.
     // Explicit rather than relying on the open-editor-when-finished preference:
     // an automated gate must not silently pass or fail on a persisted user
-    // setting. Returns false when there is no completed recording to open.
+    // setting. Returns true if the completed recording opened or its import started.
     [[nodiscard]] bool openEditorForAutomation();
     // The gate openEditorForAutomation() applies, published so the control
     // channel's availableActions and its precondition read the same predicate
@@ -374,10 +368,8 @@ class QuickApplication {
     // Pushes `hide_window_from_capture` onto the shell window. Fail-open: a
     // refused platform call leaves the window visible and logs it.
     void applyWindowCaptureExclusion();
-    // Opens or closes the kernel DPC/ISR trace against the same gate the present
-    // provider evaluates (opt-in AND elevation). Graceful: an unelevated process or a
-    // refused session simply keeps measuring nothing, and nothing is then reported.
-    void applyDpcLatencyGate();
+    void setPrivilegedDiagnostics(bool enabled);
+    void refreshPrivilegedDiagnostics();
     void initializeRecordWorkflow();
     // Hardware capability query, off the GUI thread. Until it lands the
     // coordinator stays in LoadingCapabilities and the surfaces render against
@@ -525,8 +517,6 @@ class QuickApplication {
     // handoff, and the updater reports the honest appWontClose instead.
     void closeForUpdaterHandoff();
     void dispatchNotificationAction(notifications::NotificationAction action, const QString& payload);
-    void startDiagnosticsHelper();
-    void stopDiagnosticsHelper();
     // The one consent-and-send path. Every surface that offers a Send-report
     // control routes through it.
     void sendNonFatalReport(const QString& phase, const QString& detail);
@@ -741,24 +731,15 @@ class QuickApplication {
     QTimer audio_routing_meter_timer_;
     std::optional<engine::ConfigRevision> audio_routing_active_revision_;
     DeviceAdapter device_adapter_;
-    // DPC/ISR latency. Declared BEFORE the adapter that borrows it: the
-    // adapter samples it on every evaluation, so this member has to outlive it —
-    // members are destroyed in reverse declaration order. Owns a real kernel trace
-    // only while the same gate the present provider uses (opt-in AND elevation) is
-    // open, and nothing at all otherwise.
-    diagnostics::DpcLatencyProvider dpc_provider_;
+    // The adapter borrows the client, so the client must outlive it.
+    diagnostics::PrivilegedDiagnosticsClient privileged_diagnostics_;
+    QTimer privileged_diagnostics_timer_;
+    bool using_privileged_present_ = false;
     // Harness-only stand-in for the kernel trace, installed by a --visual-test
-    // scenario that photographs the in-depth tiles. Declared here for the same
-    // reason as dpc_provider_: the adapter borrows whichever one is installed.
+    // scenario that photographs the in-depth tiles.
     std::unique_ptr<diagnostics::IDpcLatencyProvider> visual_dpc_provider_;
     DiagnosticsAdapter diagnostics_adapter_;
-    // present diagnostics. Declared BEFORE the provider that borrows it:
-    // PresentMonProvider holds a reference to the elevation provider for its whole
-    // lifetime, so this member must outlive it.
     diagnostics::Win32ElevationProvider elevation_provider_;
-    // Null until initializeDiagnosticsArea() runs. Owns a real ETW session while the
-    // gate (opt-in AND elevation) is open and nothing at all otherwise -- an
-    // unelevated launch never opens a session and never prompts for one.
     std::unique_ptr<diagnostics::PresentMonProvider> present_provider_;
     // Session-scoped, never persisted, off at every start.
     bool in_depth_diagnostics_ = false;
@@ -869,8 +850,6 @@ class QuickApplication {
     // the surfaces this developer's real GPU a second or two into the capture.
     std::optional<capability::CapabilitySet> canonical_machine_;
     bool reapplying_visual_scenarios_ = false;
-    std::shared_ptr<diagnostics::IPrivilegedDiagnosticsBackend> privileged_backend_;
-    std::unique_ptr<diagnostics::PresentMonProvider> dpc_only_session_;
 #if defined(Q_OS_WIN)
     std::unique_ptr<Win32HotkeyRegistrar> hotkey_registrar_;
     std::unique_ptr<QAbstractNativeEventFilter> hotkey_event_filter_;
