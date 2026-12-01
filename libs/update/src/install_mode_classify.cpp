@@ -3,6 +3,8 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <update/install_mode_detector.h>
+#include <update/msi_registration.h>
 #include <update/update_types.h>
 
 #include <algorithm>
