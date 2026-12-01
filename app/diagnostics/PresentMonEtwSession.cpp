@@ -178,17 +178,6 @@ PresentSample PresentMonEtwSession::Latest() const {
     if (!IsOpen()) {
         return PresentSample{};
     }
-    // The presenter this session is attributed to has exited. Its totals describe a
-    // source that no longer exists, and the filter guarantees no further present will
-    // ever replace them -- so without this the last frame a closed game rendered would
-    // sit on the Diagnostics page as the current present mode for the rest of the run.
-    // Both checks run BEFORE sample_mutex_ is taken: each acquires it itself, and the
-    // mutex is not recursive.
-    if (!TargetAlive()) {
-        std::lock_guard lk(sample_mutex_);
-        latest_ = PresentSample{};
-        return latest_;
-    }
     // Snapshot the backend under the lock, then drain on the snapshot. The held snapshot
     // keeps it alive even if Stop() releases it mid-drain (a drain after Close() is safe
     // and just returns empty).
@@ -196,6 +185,18 @@ PresentSample PresentMonEtwSession::Latest() const {
     {
         std::lock_guard lk(sample_mutex_);
         backend = backend_;
+    }
+    if (!TargetAlive()) {
+        // The system-wide trace keeps running after the selected process exits.
+        // Discard both output queues on every poll without reviving that target's
+        // measurements or carrying its pending losses into the next attribution.
+        if (backend) {
+            (void)backend->DrainLostPresentCount();
+            (void)backend->Drain();
+        }
+        std::lock_guard lk(sample_mutex_);
+        latest_ = PresentSample{};
+        return latest_;
     }
     if (backend) {
         // The frequency is constant for the trace; read it before the drain loop so the
