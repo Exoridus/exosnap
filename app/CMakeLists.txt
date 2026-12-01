@@ -1377,6 +1377,7 @@ exosnap_add_gtest(
     TEST_PREFIX capture.
     SOURCES
         tests/test_capture_hub_commands.cpp
+        tests/test_capture_hub_device_recovery.cpp
         services/CaptureHubGate.cpp
         services/CaptureHubRegistry.cpp
         services/CaptureSourceHub.cpp

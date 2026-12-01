@@ -63,4 +63,8 @@ CaptureHubGateAction StepCaptureHubGate(CaptureHubGateState state, CaptureHubOp 
     return action;
 }
 
+bool CaptureHubNeedsDeviceRecovery(CaptureHubGateState state, bool device_available, bool source_lost) noexcept {
+    return state.subscribed && !state.leased && (!device_available || source_lost);
+}
+
 } // namespace exosnap
