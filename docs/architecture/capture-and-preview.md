@@ -18,6 +18,8 @@ An idle preview owns a subscription, not an independent untracked capture lifeti
 
 A plain display preview and a recording must not compete for duplication ownership. After validation and the cancellation checkpoint, the preparation worker requests the engine lease and waits for the preview producer to release it. This blocking handshake stays off the GUI thread. Returning to an idle/completed/error state releases the lease and permits preview capture again. A held preview image can survive this handoff without keeping the duplication producer alive.
 
+WGC device recovery retains its bounded retry policy after a replacement device fails to open, even though the dead subscription has already been released. A missing device keeps an admitted preview eligible for recovery. An engine lease suspends those attempts, and an unsubscribe revokes them. A new producer opens only after device creation succeeds.
+
 The visible page controls idle capture lifetime. Requested navigation and displayed navigation can temporarily differ while a page is loading; stopping preview merely because a destination was requested would blank a page the user is still viewing.
 
 Keeping duplication open can affect desktop presentation paths on some systems. Refcounting and visibility-based shutdown are therefore resource and desktop-behavior boundaries, not just memory optimizations.
