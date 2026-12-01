@@ -9,6 +9,8 @@
 #include <QLockFile>
 #include <QSaveFile>
 
+#include <filesystem>
+
 namespace exosnap::edit {
 namespace {
 using edit::project::MaxBytes;
@@ -88,6 +90,12 @@ bool EditProjectStore::RemoveCheckpoint(const QString& path, const QByteArray& d
     QLockFile lock(path + QStringLiteral(".lock"));
     lock.setStaleLockTime(0);
     if (!lock.tryLock(0))
+        return false;
+    std::error_code error;
+    const auto status = std::filesystem::symlink_status(QFileInfo(path).filesystemAbsoluteFilePath(), error);
+    if (status.type() == std::filesystem::file_type::not_found)
+        return true;
+    if (error || !std::filesystem::is_regular_file(status))
         return false;
     const auto bytes = ReadDocument(path);
     return bytes.size() >= DigestBytes && bytes.last(DigestBytes) == digest &&
