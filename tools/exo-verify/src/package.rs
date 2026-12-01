@@ -1213,7 +1213,7 @@ fn setup_payload_xml(root: &Path, files: &[PathBuf]) -> String {
     xml
 }
 
-fn ownership_probe_path(build_dir: &Path) -> Result<PathBuf> {
+pub(crate) fn ownership_probe_path(build_dir: &Path) -> Result<PathBuf> {
     let directory = build_dir.join("packaging/msi");
     [
         directory.join(MSI_OWNER_PROBE),

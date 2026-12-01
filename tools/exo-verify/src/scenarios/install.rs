@@ -237,6 +237,8 @@ pub fn scenarios() -> Vec<Scenario> {
 /// One Add/Remove Programs row, from either registry view.
 struct ArpRow {
     scope: InstallScope,
+    registry_key: String,
+    display_version: String,
     display_name: String,
     publisher: String,
     system_component: bool,
@@ -293,6 +295,8 @@ fn arp_rows() -> Result<Vec<ArpRow>> {
             let value = |key: &str| parse_reg_value(&props.stdout, key).unwrap_or_default();
             rows.push(ArpRow {
                 scope,
+                registry_key: subkey,
+                display_version: value("DisplayVersion"),
                 display_name: value("DisplayName"),
                 publisher: value("Publisher"),
                 system_component: value("SystemComponent").trim() == "0x1",
@@ -653,9 +657,13 @@ fn refuse_opposite_scope(ctx: &mut Context, scope: InstallScope, root: &Path) ->
             && tree_hashes(root)? == before,
         "opposite-scope refusal changed the installation or ownership"
     );
+    let rows = exosnap_arp_rows()?;
     product_ensure!(
-        exosnap_arp_rows()?.iter().all(|row| row.scope == scope),
-        "opposite-scope refusal left an Installed Apps registration"
+        rows.iter().all(|row| row.scope == scope),
+        "opposite-scope refusal left an Installed Apps registration: {:?}",
+        rows.iter()
+            .map(|row| (&row.registry_key, &row.display_version))
+            .collect::<Vec<_>>()
     );
     ctx.evidence.put("oppositeScopeRefused", true);
     Ok(())
@@ -1584,6 +1592,497 @@ mod tests {
             }))?,
         )?;
         println!("PASS invalid-owner, uninstall, clean-machine");
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    fn installed_contexts(code: &str) -> Result<Vec<(u32, String)>> {
+        #[link(name = "msi")]
+        unsafe extern "system" {
+            fn MsiGetProductInfoExW(
+                code: *const u16,
+                sid: *const u16,
+                context: u32,
+                property: *const u16,
+                value: *mut u16,
+                length: *mut u32,
+            ) -> u32;
+        }
+        let wide = |text: &str| text.encode_utf16().chain([0]).collect::<Vec<_>>();
+        let code = wide(code);
+        let property = wide("VersionString");
+        let mut installed = Vec::new();
+        // USERMANAGED, USERUNMANAGED, MACHINE. A null SID selects the current user.
+        for context in [1, 2, 4] {
+            let mut value = [0u16; 64];
+            let mut length = value.len() as u32;
+            let status = unsafe {
+                MsiGetProductInfoExW(
+                    code.as_ptr(),
+                    std::ptr::null(),
+                    context,
+                    property.as_ptr(),
+                    value.as_mut_ptr(),
+                    &mut length,
+                )
+            };
+            if status == 1605 {
+                continue;
+            }
+            anyhow::ensure!(status == 0, "query product context {context}: {status}");
+            installed.push((context, String::from_utf16(&value[..length as usize])?));
+        }
+        Ok(installed)
+    }
+
+    /// The production package with a failure injected immediately after the
+    /// previous product has been removed.
+    #[cfg(windows)]
+    fn rollback_fixture_source(root: &Path, out: &Path) -> Result<PathBuf> {
+        let production = fs::read_to_string(root.join("packaging/msi/Package.wxs"))?;
+        anyhow::ensure!(production.matches("</Package>").count() == 1);
+        anyhow::ensure!(production.contains("Schedule=\"afterInstallInitialize\""));
+        let source = out.join("Rollback.wxs");
+        fs::write(
+            &source,
+            production.replace(
+                "</Package>",
+                r#"<CustomAction Id="ForceFixtureRollback" Error="Deliberate rollback fixture failure." />
+                   <InstallExecuteSequence>
+                     <Custom Action="ForceFixtureRollback" After="RemoveExistingProducts" />
+                   </InstallExecuteSequence>
+                 </Package>"#,
+            ),
+        )?;
+        Ok(source)
+    }
+
+    /// Builds the higher-version rollback MSI for one fixed-scope package.
+    /// Its payload comes from the staged tree rather than the shipped MSI; the
+    /// injected failure precedes file installation, so the payload only has to
+    /// exist.
+    #[cfg(windows)]
+    fn build_rollback_fixture(
+        report: &Value,
+        out: &Path,
+        source: &Path,
+        scope: InstallScope,
+        version: &str,
+    ) -> Result<(PathBuf, Value)> {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let fields: Vec<_> = version.split('.').collect();
+        let [major, minor, patch] = fields.as_slice() else {
+            anyhow::bail!("expected a numeric three-field MSI ProductVersion, got {version}");
+        };
+        let major = major.parse::<u8>()?;
+        let minor = minor.parse::<u8>()?;
+        let patch = patch.parse::<u16>()?;
+        let next = patch
+            .checked_add(1)
+            .ok_or_else(|| anyhow::anyhow!("no higher MSI patch version after {version}"))?;
+        let higher = format!("{major}.{minor}.{next}");
+        let staging = PathBuf::from(
+            report["staging"]
+                .as_str()
+                .ok_or_else(|| anyhow::anyhow!("package report has no staging tree"))?,
+        );
+        anyhow::ensure!(staging.is_dir(), "staging tree is missing");
+        let per_user = scope == InstallScope::User;
+        let harvest = out.join(format!("rollback-harvest-{}.wxs", scope.name()));
+        fs::write(
+            &harvest,
+            crate::package::harvest_fragment(&staging, per_user)?,
+        )?;
+        let fixture = out.join(format!("rollback-{}.msi", scope.name()));
+        let wix = PathBuf::from(std::env::var("USERPROFILE")?).join(".dotnet/tools/wix.exe");
+        let icon = root.join("app/assets/brand/exosnap-app.ico");
+        let probe =
+            crate::package::ownership_probe_path(&root.join("build/windows-x64-ninja-release"))?;
+        let floor = crate::package::VC_REDIST_MIN_VERSION.trim_start_matches('v');
+        let built = crate::tools::run(
+            Command::new(wix)
+                .args(["build", "-arch", "x64", "-ext"])
+                .arg("WixToolset.Util.wixext/4.0.5")
+                .arg("-d")
+                .arg(format!("ExoSnapPerUser={}", u8::from(per_user)))
+                .arg("-d")
+                .arg(format!("ProductVersion={higher}"))
+                .arg("-d")
+                .arg(format!("VCRedistMinVersion={floor}"))
+                .arg("-d")
+                .arg(format!("AppIconPath={}", icon.display()))
+                .arg("-d")
+                .arg(format!("DistributionOwnerProbePath={}", probe.display()))
+                .arg(source)
+                .arg(&harvest)
+                .arg("-o")
+                .arg(&fixture),
+            secs(360.0),
+        )?;
+        anyhow::ensure!(built.success(), "rollback fixture build: {built:?}");
+        let receipt = json!({
+            "scope": scope.name(),
+            "productionWxsSha256": sha256_file(&root.join("packaging/msi/Package.wxs"))?.0,
+            "fixtureWxsSha256": sha256_file(source)?.0,
+            "fixtureMsiSha256": sha256_file(&fixture)?.0,
+            "installedVersion": version,
+            "attemptedVersion": higher,
+            "injectedAction": "ForceFixtureRollback after RemoveExistingProducts",
+        });
+        Ok((fixture, receipt))
+    }
+
+    /// Installs, repairs, fails an upgrade, uninstalls and maintains both
+    /// fixed-scope packages on a disposable GitHub-hosted runner. Never run it
+    /// on a workstation: it modifies real Windows Installer state.
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "installs real packages on a disposable GitHub-hosted Windows runner"]
+    fn hosted_installer_lifecycle() -> Result<()> {
+        let runner = std::env::var("EXOSNAP_RUNNER_ENVIRONMENT")?;
+        anyhow::ensure!(runner == "github-hosted");
+        anyhow::ensure!(std::env::var("GITHUB_ACTIONS").as_deref() == Ok("true"));
+        let output = PathBuf::from(std::env::var("EXOSNAP_INSTALLER_SMOKE")?);
+        let report: Value = serde_json::from_slice(&fs::read(output.join("package.json"))?)?;
+        let artifact = |key: &str| -> Result<PathBuf> {
+            let path = PathBuf::from(
+                report[key]
+                    .as_str()
+                    .ok_or_else(|| anyhow::anyhow!("missing artifact: {key}"))?,
+            );
+            anyhow::ensure!(path.is_file() && path.parent() == Some(output.as_path()));
+            Ok(path)
+        };
+        let machine_msi = artifact("installer")?;
+        let user_msi = artifact("userInstaller")?;
+        let user_setup = artifact("setup")?;
+        let machine_setup = artifact("setupAllUsers")?;
+        let out = output.join("lifecycle");
+        fs::create_dir(&out)?;
+        let version = report["baseVersion"]
+            .as_str()
+            .ok_or_else(|| anyhow::anyhow!("package report has no baseVersion"))?;
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let fixture_source = rollback_fixture_source(&repo, &out)?;
+        let mut fixtures = BTreeMap::new();
+        let mut receipts = Vec::new();
+        for scope in [InstallScope::User, InstallScope::Machine] {
+            let (fixture, receipt) =
+                build_rollback_fixture(&report, &out, &fixture_source, scope, version)?;
+            fixtures.insert(scope.name(), fixture);
+            receipts.push(receipt);
+        }
+        fs::write(
+            out.join("fixture.json"),
+            serde_json::to_vec_pretty(&receipts)?,
+        )?;
+
+        let invoke = |program: &Path, args: &[&str], log: &str| -> Result<i32> {
+            let mut command = Command::new(program);
+            for &arg in args {
+                if let Some(folder) = arg.strip_prefix("INSTALLFOLDER=") {
+                    anyhow::ensure!(program == Path::new("msiexec.exe"));
+                    use std::os::windows::process::CommandExt;
+                    // msiexec requires the quotes around the value, after '='.
+                    command.raw_arg(msi_install_folder_argument(Path::new(folder))?);
+                } else {
+                    command.arg(arg);
+                }
+            }
+            command.arg(if program == Path::new("msiexec.exe") {
+                "/l*v!"
+            } else {
+                "/log"
+            });
+            command.arg(out.join(format!("{log}.log")));
+            let result = crate::tools::run(&mut command, secs(360.0))?;
+            result
+                .code()
+                .ok_or_else(|| anyhow::anyhow!("{log}: process did not exit"))
+        };
+        let successful = |program: &Path, args: &[&str], log: &str| -> Result<()> {
+            let code = invoke(program, args, log)?;
+            anyhow::ensure!(matches!(code, 0 | 3010), "{log}: exit {code}");
+            Ok(())
+        };
+        if !runtime_sufficient(&vc_runtime_version()) {
+            let redist = PathBuf::from(std::env::var("EXOSNAP_VC_REDIST")?);
+            assert_eq!(sha256_file(&redist)?.0, crate::package::VC_REDIST_SHA256);
+            let installed = crate::tools::run(
+                Command::new(&redist)
+                    .args(["/install", "/quiet", "/norestart", "/log"])
+                    .arg(out.join("runtime.log")),
+                secs(360.0),
+            )?;
+            assert!(
+                matches!(installed.code(), Some(0 | 3010)),
+                "runtime install: {installed:?}"
+            );
+            assert!(runtime_sufficient(&vc_runtime_version()));
+        }
+        let msi = Path::new("msiexec.exe");
+        let local = PathBuf::from(std::env::var("LOCALAPPDATA")?);
+        let config = local.join("ExoSnap");
+        let mut results = Vec::new();
+        for scope in [InstallScope::User, InstallScope::Machine] {
+            let (package, setup, opposite_package, opposite_setup) = match scope {
+                InstallScope::User => (&user_msi, &user_setup, &machine_msi, &machine_setup),
+                InstallScope::Machine => (&machine_msi, &machine_setup, &user_msi, &user_setup),
+            };
+            let (key, other_key) = (scope.key(), scope.other().key());
+            let default = scope.root()?;
+            let shortcut = scope.start_menu()?;
+            anyhow::ensure!(!reg_key_exists(key)? && !reg_key_exists(other_key)?);
+            anyhow::ensure!(
+                !reg_key_exists(r"HKLM\SOFTWARE\Codexo\ExoSnap")?
+                    && !reg_key_exists(r"HKCU\SOFTWARE\Codexo\ExoSnap")?
+            );
+            anyhow::ensure!(exosnap_arp_rows()?.is_empty());
+            anyhow::ensure!(!default.exists() && !shortcut.exists() && !config.exists());
+            let custom = out.join(format!("{} custom", scope.name())).join("ExoSnap");
+            let folder = format!("INSTALLFOLDER={}", custom.display());
+            let log = |stage: &str| format!("{}-{stage}", scope.name());
+            let package_arg = package.to_str().unwrap();
+            successful(
+                msi,
+                &["/i", package_arg, "/qn", "/norestart", &folder],
+                &log("install"),
+            )?;
+            let actual = scope.value("InstallPath")?.unwrap();
+            assert_eq!(Path::new(&actual), custom);
+            assert_eq!(scope.value("DistributionOwner")?.as_deref(), Some("direct"));
+            assert!(!reg_key_exists(other_key)? && shortcut.is_file());
+            let launcher = custom.join(LAUNCHER_NAME);
+            let exe = custom.join(RUNTIME_DIR).join(RECORDER_NAME);
+            assert!(launcher.is_file() && exe.is_file());
+            let rows = exosnap_arp_rows()?;
+            assert_eq!(rows.len(), 1);
+            let original = &rows[0];
+            assert!(!original.system_component);
+            println!(
+                "{} original ARP: {} version {}",
+                scope.name(),
+                original.registry_key,
+                original.display_version
+            );
+            let start = original.uninstall_string.find('{').unwrap();
+            let code = &original.uninstall_string[start..start + 38];
+            assert!(is_product_code(code));
+            assert!(original.registry_key.ends_with(code));
+            assert_eq!(original.display_version, version);
+            let expected_context = if scope == InstallScope::User { 2 } else { 4 };
+            let expected = vec![(expected_context, version.to_string())];
+            let contexts = installed_contexts(code)?;
+            println!(
+                "{} original Windows Installer contexts: {contexts:?}",
+                scope.name()
+            );
+            assert_eq!(contexts, expected);
+            // Windows Installer can place the Uninstall metadata of a
+            // current-user product under HKLM; its API reports the context.
+            let hive = original.registry_key.split('\\').next().unwrap();
+            if scope == InstallScope::Machine {
+                assert_eq!(hive, "HKLM");
+            } else {
+                assert!(matches!(hive, "HKCU" | "HKLM"));
+            }
+
+            // Setup refuses to adopt a raw MSI, which stays its own maintenance owner.
+            let before_takeover = tree_hashes(&custom)?;
+            let takeover = invoke(
+                setup,
+                &["/install", "/quiet", "/norestart"],
+                &log("takeover"),
+            )?;
+            assert!(!matches!(takeover, 0 | 3010), "Setup adopted a raw MSI");
+            assert_eq!(tree_hashes(&custom)?, before_takeover);
+            assert_eq!(exosnap_arp_rows()?.len(), 1);
+
+            let hash = sha256_file(&exe)?.0;
+            fs::remove_file(&exe)?;
+            successful(
+                msi,
+                &["/fvamus", package_arg, "/qn", "/norestart"],
+                &log("repair"),
+            )?;
+            assert_eq!(sha256_file(&exe)?.0, hash);
+            fs::write(custom.join("unrelated.txt"), b"preserve")?;
+
+            // A same-scope MSI with another ProductCode cannot repair this product.
+            let upgrade = fixtures[scope.name()].to_str().unwrap();
+            let before_wrong = tree_hashes(&custom)?;
+            let wrong_product = invoke(
+                msi,
+                &[
+                    "/i",
+                    upgrade,
+                    "/qn",
+                    "/norestart",
+                    "ARPSYSTEMCOMPONENT=1",
+                    "EXOSNAP_SETUP_REPAIR=1",
+                    "REINSTALL=ALL",
+                    "REINSTALLMODE=vamus",
+                ],
+                &log("wrong-product-repair"),
+            )?;
+            assert!(
+                matches!(wrong_product, 1603 | 1605),
+                "repair must reject a different ProductCode: {wrong_product}"
+            );
+            assert_eq!(tree_hashes(&custom)?, before_wrong);
+            assert_eq!(exosnap_arp_rows()?.len(), 1);
+
+            let status = invoke(msi, &["/i", upgrade, "/qn", "/norestart"], &log("rollback"))?;
+            assert_eq!(status, 1603);
+            let rollback_log = out.join(format!("{}-rollback.log", scope.name()));
+            let trace = crate::tools::read_diagnostic_log(&rollback_log, "msiexec")?;
+            let success = "RemoveExistingProducts. Return value 1.";
+            let removed = trace.find(success).unwrap();
+            assert!(trace[removed..].contains("Deliberate rollback fixture failure."));
+            let upper_code = code.to_ascii_uppercase();
+            let related = trace[..removed].lines().any(|line| {
+                line.to_ascii_uppercase().contains(&upper_code)
+                    && line.contains("WIX_UPGRADE_DETECTED")
+            });
+            assert!(related, "missing original product in upgrade detection");
+            let before = &trace[..removed];
+            assert!(before.contains("Executing op: ProductUnregister("));
+            assert!(before.lines().any(|line| {
+                line.contains("Executing op: FileRemove(")
+                    && line.contains(&format!("FileName={RECORDER_NAME},"))
+            }));
+            let failed = "ForceFixtureRollback. Return value 3.";
+            let (_, after) = trace[removed..].split_once(failed).unwrap();
+            let destination = format!("DestName={},", exe.display()).to_ascii_lowercase();
+            assert!(after.lines().any(|line| {
+                line.contains("Executing op: FileCopy(")
+                    && line.to_ascii_lowercase().contains(&destination)
+            }));
+            let restored = exosnap_arp_rows()?;
+            assert_eq!(restored.len(), 1);
+            assert_eq!(restored[0].uninstall_string, original.uninstall_string);
+            assert!(!restored[0].system_component);
+            println!(
+                "{} restored ARP: {} version {}",
+                scope.name(),
+                restored[0].registry_key,
+                restored[0].display_version
+            );
+            assert_eq!(restored[0].registry_key, original.registry_key);
+            assert_eq!(restored[0].display_version, version);
+            let contexts = installed_contexts(code)?;
+            println!(
+                "{} restored Windows Installer contexts: {contexts:?}",
+                scope.name()
+            );
+            assert_eq!(contexts, expected);
+            let actual = scope.value("InstallPath")?.unwrap();
+            assert_eq!(Path::new(&actual), custom);
+            assert_eq!(scope.value("DistributionOwner")?.as_deref(), Some("direct"));
+            assert!(!reg_key_exists(other_key)? && shortcut.is_file());
+            assert!(launcher.is_file());
+            assert_eq!(sha256_file(&exe)?.0, hash);
+            assert_eq!(fs::read(custom.join("unrelated.txt"))?, b"preserve");
+
+            // Raw MSI maintenance never decides to erase a profile.
+            fs::create_dir_all(&config)?;
+            fs::write(config.join("settings.ini"), b"hosted lifecycle probe")?;
+            let before_data_removal = tree_hashes(&custom)?;
+            let data_removal = invoke(
+                msi,
+                &[
+                    "/x",
+                    package_arg,
+                    "/qn",
+                    "/norestart",
+                    "EXOSNAP_REMOVE_USER_DATA=1",
+                ],
+                &log("data-removal-refusal"),
+            )?;
+            assert_eq!(data_removal, 1603);
+            assert_eq!(tree_hashes(&custom)?, before_data_removal);
+            assert!(config.join("settings.ini").is_file());
+            successful(
+                msi,
+                &["/x", package_arg, "/qn", "/norestart"],
+                &log("uninstall"),
+            )?;
+            assert_eq!(fs::read(custom.join("unrelated.txt"))?, b"preserve");
+            assert!(!launcher.exists() && !exe.exists() && !shortcut.exists());
+            assert!(!reg_key_exists(key)?);
+            assert!(exosnap_arp_rows()?.is_empty());
+            assert!(config.join("settings.ini").is_file());
+
+            let quiet_install = ["/install", "/quiet", "/norestart"];
+            successful(setup, &quiet_install, &log("setup"))?;
+            let launcher = default.join(LAUNCHER_NAME);
+            let exe = default.join(RUNTIME_DIR).join(RECORDER_NAME);
+            let hash = sha256_file(&exe)?.0;
+            let actual = scope.value("InstallPath")?.unwrap();
+            assert_eq!(Path::new(&actual), default);
+            assert!(launcher.is_file() && shortcut.is_file() && !reg_key_exists(other_key)?);
+            let rows = exosnap_arp_rows()?;
+            assert!(rows.iter().any(|row| row.system_component));
+            let visible: Vec<_> = rows.iter().filter(|row| !row.system_component).collect();
+            assert_eq!(visible.len(), 1);
+            let cached = quoted_exe(&visible[0].uninstall_string).unwrap();
+            // The bundle scope, not the application scope, selects the cache root.
+            assert!(
+                cached.is_file()
+                    && cached.ancestors().any(|ancestor| ancestor
+                        .file_name()
+                        .is_some_and(|name| name.eq_ignore_ascii_case("Package Cache")))
+            );
+            let before_conflict = tree_hashes(&default)?;
+            let refused_msi = invoke(
+                msi,
+                &[
+                    "/i",
+                    opposite_package.to_str().unwrap(),
+                    "/qn",
+                    "/norestart",
+                ],
+                &log("opposite-msi"),
+            )?;
+            assert_eq!(refused_msi, 1603);
+            let refused = invoke(opposite_setup, &quiet_install, &log("opposite-setup"))?;
+            assert!(
+                !matches!(refused, 0 | 3010),
+                "opposite Setup was not refused"
+            );
+            assert_eq!(tree_hashes(&default)?, before_conflict);
+            assert!(!reg_key_exists(other_key)?);
+            fs::remove_file(&exe)?;
+            successful(
+                &cached,
+                &["/repair", "/quiet", "/norestart"],
+                &log("cached-repair"),
+            )?;
+            assert_eq!(sha256_file(&exe)?.0, hash);
+            successful(
+                &cached,
+                &["/uninstall", "/quiet", "/norestart"],
+                &log("cached-remove"),
+            )?;
+            assert!(!launcher.exists() && !exe.exists() && !shortcut.exists());
+            assert!(!reg_key_exists(key)?);
+            assert!(exosnap_arp_rows()?.is_empty());
+            // An elevated Setup preserves local data; only the original
+            // unelevated Setup can remove it.
+            assert!(config.join("settings.ini").is_file());
+            fs::remove_dir_all(&config)?;
+            results.push(
+                json!({"scope": scope.name(), "msiCustomPath": custom, "setupPath": default,
+                "cachedSetup": cached, "repairedSha256": hash, "oppositeMsiExit": refused_msi,
+                "oppositeSetupExit": refused, "setupTakeoverExit": takeover,
+                "wrongProductRepairExit": wrong_product, "dataRemovalRefusalExit": data_removal,
+                "rolledBackProductCode": code, "failedUpgradeExit": status}),
+            );
+        }
+        fs::write(
+            out.join("result.json"),
+            serde_json::to_vec_pretty(&results)?,
+        )?;
         Ok(())
     }
 
