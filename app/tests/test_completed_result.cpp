@@ -444,6 +444,30 @@ TEST_F(CompletedResultTest, SetResult_Failure_DoesNotCreateCompletedRecording) {
     EXPECT_FALSE(vm.current_completed_recording.succeeded);
 }
 
+TEST_F(CompletedResultTest, SetResult_PublicationFailureKeepsFinalizedSegmentsOutOfCompletedHistory) {
+    RecordViewModel vm;
+    auto result = MakeSuccessResult(createDummyFile(QStringLiteral("published.mkv")).toStdWString());
+    result.succeeded = false;
+    result.error_phase = L"Publish";
+    CompletedRecordingSegment published;
+    published.file_path = QString::fromStdWString(result.output_path);
+    published.succeeded = true;
+    CompletedRecordingSegment unpublished;
+    unpublished.file_path = createDummyFile(QStringLiteral("unpublished.mkv.partial"));
+    unpublished.succeeded = true;
+    result.segments = {published, unpublished};
+
+    vm.SetResult(result);
+    vm.SetState(UiRecordingState::Failed);
+
+    EXPECT_TRUE(vm.HasResult());
+    EXPECT_FALSE(vm.last_succeeded);
+    EXPECT_FALSE(vm.HasCompletedRecording());
+    EXPECT_FALSE(vm.current_completed_recording.succeeded);
+    EXPECT_TRUE(vm.current_completed_recording.segments.empty());
+    EXPECT_TRUE(vm.recent_recordings.isEmpty());
+}
+
 // ---------------------------------------------------------------------------
 // Runtime-effective metadata is retained
 // ---------------------------------------------------------------------------

@@ -4,6 +4,7 @@
 #include "models/CaptureTargetPresentation.h"
 #include "services/AtomicFileOps.h"
 #include "services/MediaMetadataPublication.h"
+#include "services/RecordingSegmentPublication.h"
 #include "services/TargetDisplayFacts.h"
 
 #include "../../libs/engine/src/loopback_meter_service.h"
@@ -2540,15 +2541,33 @@ void RecordingCoordinator::RecordingThreadProc(const exosnap::engine::RecorderCo
         if (ui_result.segments.empty()) {
             publish(config.output_path, output_path);
         } else {
-            for (auto& segment : ui_result.segments) {
-                const auto final_segment = DeriveSegmentPathLogged(output_path, static_cast<uint32_t>(segment.index),
-                                                                   "completed recording publication");
-                if (!final_segment.has_value() ||
-                    !publish(std::filesystem::path(segment.file_path.toStdWString()), *final_segment)) {
-                    break;
+            const auto publication = PublishRecordingSegments(
+                ui_result.segments, output_path, recovery_manifest_store_.get(), CurrentManifestId(),
+                [&](uint32_t index) {
+                    return DeriveSegmentPathLogged(output_path, index, "completed recording publication");
+                },
+                publish);
+            if (publication.failure != RecordingSegmentPublicationFailure::None) {
+                ui_result.succeeded = false;
+                if (publication.failure == RecordingSegmentPublicationFailure::RecoveryTracking) {
+                    ui_result.error_phase = L"Publish";
+                    ui_result.error_detail =
+                        QCoreApplication::translate(
+                            "RecordingCoordinator",
+                            "Could not save recovery tracking for recording segment \"%1\". Publication stopped; "
+                            "the completed source files remain at their .partial paths.")
+                            .arg(publication.failed_source_path)
+                            .toStdWString();
+                } else if (publication.failure == RecordingSegmentPublicationFailure::DestinationUnavailable) {
+                    ui_result.error_phase = L"Publish";
+                    ui_result.error_detail =
+                        QCoreApplication::translate(
+                            "RecordingCoordinator",
+                            "Could not select an output path for recording segment \"%1\". Unpublished segments "
+                            "remain available for recovery.")
+                            .arg(publication.failed_source_path)
+                            .toStdWString();
                 }
-                segment.file_path = QString::fromStdWString(final_segment->wstring());
-                segment.edit_master_path = segment.file_path;
             }
         }
     }
@@ -2558,7 +2577,9 @@ void RecordingCoordinator::RecordingThreadProc(const exosnap::engine::RecorderCo
     // for recovery.
     const QString mkv_manifest_id = TakeCurrentManifestId();
     if (recovery_manifest_store_ != nullptr && !mkv_manifest_id.isEmpty()) {
-        if (ui_result.succeeded && !recovery_manifest_store_->Remove(mkv_manifest_id)) {
+        // The segment publisher retires its own entries individually. Only the
+        // legacy result without segment descriptors still owns this removal here.
+        if (ui_result.succeeded && ui_result.segments.empty() && !recovery_manifest_store_->Remove(mkv_manifest_id)) {
             diagnostics::AppLog::warning(
                 QStringLiteral("recovery.manifest"),
                 QStringLiteral("could not remove the manifest entry for a completed MKV recording; it will be "
