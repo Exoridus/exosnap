@@ -10,6 +10,8 @@
 
 #include <array>
 #include <cwchar>
+#include <iterator>
+#include <update/update_types.h>
 
 namespace exosnap::update {
 

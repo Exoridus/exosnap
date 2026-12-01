@@ -1,8 +1,10 @@
 #include <gtest/gtest.h>
 
 #include <array>
+#include <string>
 #include <update/distribution_context.h>
 #include <update/msi_registration.h>
+#include <update/update_types.h>
 
 #include "../src/install_mode_classify.h"
 
