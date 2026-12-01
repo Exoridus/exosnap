@@ -779,6 +779,19 @@ class Workspace {
             if (contains(ids, selected.id) && partial.contains(selected.group))
                 selected.group = 0;
     }
+    bool checkLinkedSuffix(Time start, const std::vector<Id>& excluded = {}) {
+        std::map<Id, bool> shifted_groups;
+        for (const auto& clip : clips_) {
+            if (!clip.group || contains(excluded, clip.id))
+                continue;
+            const auto [position, added] = shifted_groups.emplace(clip.group, clip.start >= start);
+            if (!added && position->second != (clip.start >= start)) {
+                fail(EditErrorCode::LinkedScopeRequired, {clip.id});
+                return false;
+            }
+        }
+        return true;
+    }
     bool checkLocks(const EditSnapshot& before) {
         std::vector<Id> affected;
         for (const auto locked : before.locked_track_ids) {
@@ -1500,6 +1513,8 @@ class Workspace {
         for (const auto id : ids)
             suffix = std::max(suffix, clip(id)->end());
         if (command.ripple) {
+            if (command.delta_us != 0 && !checkLinkedSuffix(suffix, ids))
+                return;
             for (const auto& item : clips_)
                 if (!contains(ids, item.id) && item.start < suffix && item.end() > suffix) {
                     fail(EditErrorCode::RippleConflict, {item.id});
@@ -2155,6 +2170,8 @@ class Workspace {
         if (!command.expand_linked)
             detachPartialGroups(ids);
         const Time shift = command.edge == TrimEdge::Left ? -delta : delta;
+        if (command.mode == TrimMode::Ripple && !checkLinkedSuffix(suffix, ids))
+            return;
         if (command.mode == TrimMode::Ripple)
             for (auto& spacer : spacers_) {
                 if (spacer.start_us < suffix && spacer.end() > suffix) {
@@ -2323,16 +2340,10 @@ class Workspace {
                 fail(EditErrorCode::InvalidTime);
                 return;
             }
-            std::map<Id, bool> shifted_groups;
+            if (!checkLinkedSuffix(at))
+                return;
             for (const auto& clip : clips_) {
                 const bool shifted = clip.start >= at;
-                if (clip.group) {
-                    const auto [position, added] = shifted_groups.emplace(clip.group, shifted);
-                    if (!added && position->second != shifted) {
-                        fail(EditErrorCode::LinkedScopeRequired, {clip.id});
-                        return;
-                    }
-                }
                 if (shifted) {
                     const auto* track = mutableTrack(clip.track);
                     Time shifted_start = 0, shifted_end = 0;
