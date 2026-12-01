@@ -57,20 +57,20 @@ DistributionContext ClassifyDistributionContext(const std::optional<InstallStamp
     return ClassifyDistributionContext(stamps, running_exe_dir, adjacent_scoop_metadata);
 }
 
-const InstallStamp* MatchInstallStamp(std::span<const InstallStamp> stamps, const std::wstring& directory) {
+std::optional<InstallStamp> MatchInstallStamp(std::span<const InstallStamp> stamps, const std::wstring& directory) {
     const auto normalized_directory = NormalizeDirForCompare(directory);
     if (normalized_directory.empty())
-        return nullptr;
+        return std::nullopt;
     for (const auto& stamp : stamps) {
         if (!stamp.install_dir.empty() && NormalizeDirForCompare(stamp.install_dir) == normalized_directory)
-            return &stamp;
+            return stamp;
     }
-    return nullptr;
+    return std::nullopt;
 }
 
 DistributionContext ClassifyDistributionContext(std::span<const InstallStamp> stamps,
                                                 const std::wstring& running_exe_dir, bool adjacent_scoop_metadata) {
-    if (const auto* stamp = MatchInstallStamp(stamps, running_exe_dir))
+    if (const auto stamp = MatchInstallStamp(stamps, running_exe_dir))
         return {InstallMode::Installed, InstalledOwner(stamp->distribution_owner)};
     const auto owner = adjacent_scoop_metadata || HasScoopLayout(running_exe_dir) ? DistributionOwner::Scoop
                                                                                   : DistributionOwner::Direct;
@@ -97,7 +97,7 @@ DistributionContext ClassifyDistributionContext(std::span<const InstallStamp> st
 std::optional<RegisteredInstallation> BindRegisteredInstallation(std::span<const InstallStamp> stamps,
                                                                  const MsiRegistrationSnapshot& registrations,
                                                                  const std::wstring& directory) {
-    const auto* stamp = MatchInstallStamp(stamps, directory);
+    const auto stamp = MatchInstallStamp(stamps, directory);
     const auto match = MatchMsiRegistration(registrations, directory);
     if (!stamp || match.kind != MsiRegistrationMatchKind::Present || match.product->user_managed ||
         match.product->scope != stamp->scope)

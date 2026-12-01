@@ -102,9 +102,25 @@ TEST(InstallRecordSelection, PathLookupReturnsMatchingRegistrationWithoutChangin
         InstallStamp{L"D:\\Custom\\ExoSnap\\", L"winget"},
     };
 
-    const auto* stamp = MatchInstallStamp(stamps, L"d:/custom/exosnap");
-    ASSERT_NE(stamp, nullptr);
+    const auto stamp = MatchInstallStamp(stamps, L"d:/custom/exosnap");
+    ASSERT_TRUE(stamp);
     EXPECT_EQ(stamp->install_dir, L"D:\\Custom\\ExoSnap\\");
     EXPECT_EQ(stamp->distribution_owner, L"winget");
-    EXPECT_EQ(MatchInstallStamp(stamps, L"E:\\Portable\\ExoSnap"), nullptr);
+    EXPECT_FALSE(MatchInstallStamp(stamps, L"E:\\Portable\\ExoSnap"));
+}
+
+TEST(InstallRecordSelection, PathLookupOwnsTheCompleteMatchingRecord) {
+    std::array stamps{
+        InstallStamp{L"C:\\Program Files\\ExoSnap", L"direct", MsiInstallScope::Machine, false},
+        InstallStamp{L"D:\\Custom\\ExoSnap\\", L"winget", MsiInstallScope::User, true},
+    };
+
+    const auto stamp = MatchInstallStamp(stamps, L"d:/custom/exosnap");
+    ASSERT_TRUE(stamp);
+    stamps[1] = {L"E:\\Replacement\\ExoSnap", L"direct", MsiInstallScope::Machine, false};
+
+    EXPECT_EQ(stamp->install_dir, L"D:\\Custom\\ExoSnap\\");
+    EXPECT_EQ(stamp->distribution_owner, L"winget");
+    EXPECT_EQ(stamp->scope, MsiInstallScope::User);
+    EXPECT_TRUE(stamp->setup_managed);
 }

@@ -1296,7 +1296,9 @@ bool UpdaterWorker::runInstallMsi() {
     const auto installed = ReadRegisteredInstallation(args_.install_dir.toStdWString());
     if (!installed || installed->scope != registered_installation_->scope ||
         installed->setup_managed != registered_installation_->setup_managed ||
-        !ResolveUpdatePolicy(DetectDistributionContext(args_.install_dir.toStdWString())).CanSelfUpdate()) {
+        !exosnap::update::ResolveUpdatePolicy(
+             exosnap::update::DetectDistributionContext(args_.install_dir.toStdWString()))
+             .CanSelfUpdate()) {
         emit failed(FailureCase::VerifyInstallFailedMsi,
                     QCoreApplication::translate(
                         "UpdaterWorker", "The registered installation no longer matches the selected directory."));
@@ -1329,7 +1331,9 @@ bool UpdaterWorker::runVerify() {
             registered->scope != registered_installation_->scope ||
             registered->product_code != registered_installation_->product_code ||
             registered->setup_managed != registered_installation_->setup_managed ||
-            !ResolveUpdatePolicy(DetectDistributionContext(args_.install_dir.toStdWString())).CanSelfUpdate()) {
+            !exosnap::update::ResolveUpdatePolicy(
+                 exosnap::update::DetectDistributionContext(args_.install_dir.toStdWString()))
+                 .CanSelfUpdate()) {
             emit failed(FailureCase::VerifyInstallFailedMsi,
                         QStringLiteral("The installer did not record an install location.")); // B3-MSI
             return false;

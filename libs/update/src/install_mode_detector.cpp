@@ -259,7 +259,7 @@ std::optional<RegisteredInstallation> ReadRegisteredInstallation(const std::wstr
 std::optional<std::wstring> ReadInstallPath(const std::wstring& matching_directory) {
     if (!matching_directory.empty()) {
         const auto stamps = ReadInstallationStamps();
-        if (const auto* stamp = MatchInstallStamp(stamps, PackageRootForExecutableDirectory(matching_directory)))
+        if (const auto stamp = MatchInstallStamp(stamps, PackageRootForExecutableDirectory(matching_directory)))
             return stamp->install_dir;
         return std::nullopt;
     }

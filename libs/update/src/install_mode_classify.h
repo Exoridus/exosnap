@@ -56,8 +56,9 @@ struct InstallStamp {
 
 // Records remain ordered by the caller's registry authority. An unrelated
 // record must not hide a later path match or lend it distribution ownership.
-[[nodiscard]] const InstallStamp* MatchInstallStamp(std::span<const InstallStamp> stamps,
-                                                    const std::wstring& directory);
+// The matched record is an owned snapshot of all its installation facts.
+[[nodiscard]] std::optional<InstallStamp> MatchInstallStamp(std::span<const InstallStamp> stamps,
+                                                            const std::wstring& directory);
 
 [[nodiscard]] DistributionContext ClassifyDistributionContext(std::span<const InstallStamp> stamps,
                                                               const std::wstring& running_exe_dir,
