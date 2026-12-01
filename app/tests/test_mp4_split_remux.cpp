@@ -16,12 +16,19 @@
 
 #include <gtest/gtest.h>
 
+#include <QByteArray>
 #include <QCoreApplication>
+#include <QCryptographicHash>
 #include <QDir>
 #include <QEvent>
 #include <QFile>
 #include <QFileInfo>
+#include <QIODevice>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
 #include <QString>
+#include <QStringLiteral>
 #include <QTemporaryDir>
 
 #include <algorithm>
@@ -32,8 +39,10 @@
 #include <functional>
 #include <future>
 #include <iterator>
+#include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <thread>
 #include <utility>
@@ -59,14 +68,21 @@ class RecordingCoordinatorTestPeer {
   public:
     static engine::SegmentCallback BeginSplit(RecordingCoordinator& coordinator, const std::filesystem::path& target,
                                               QString manifest_id, std::function<void()> before_manifest_io = {},
-                                              bool manual_pending = true) {
+                                              bool manual_pending = true, bool is_mp4 = true,
+                                              std::optional<RecoveryManifestEntry> initial_entry = std::nullopt) {
         {
             std::lock_guard lock(coordinator.output_path_mutex_);
             coordinator.current_output_path_ = target;
         }
-        coordinator.session_is_mp4_ = true;
+        coordinator.session_is_mp4_ = is_mp4;
         coordinator.split_pending_.store(manual_pending);
         coordinator.SetCurrentManifestId(std::move(manifest_id));
+        if (!is_mp4) {
+            std::lock_guard lock(coordinator.segments_mutex_);
+            coordinator.segment_recovery_entries_.clear();
+            if (initial_entry)
+                coordinator.segment_recovery_entries_.emplace(initial_entry->artefact_path, *initial_entry);
+        }
         return coordinator.MakeSegmentCallback(std::move(before_manifest_io));
     }
 
@@ -98,6 +114,11 @@ class RecordingCoordinatorTestPeer {
 
     static QString ActiveManifestId(const RecordingCoordinator& coordinator) {
         return coordinator.CurrentManifestId();
+    }
+
+    static std::map<QString, RecoveryManifestEntry> RecoveryEntries(const RecordingCoordinator& coordinator) {
+        std::lock_guard lock(coordinator.segments_mutex_);
+        return coordinator.segment_recovery_entries_;
     }
 
     static void SetPublishedStorageReserve(RecordingCoordinator& coordinator, uint64_t bytes) {
@@ -225,6 +246,224 @@ TEST_F(Mp4SplitRemuxTest, AutomaticBoundaryQueuesDeliveryAndProtectsTheNextSegme
     // No source file exists. A queued remux must surface its failure.
     EXPECT_FALSE(coordinator.DrainSegmentRemuxJobsForTest(false));
     EXPECT_EQ(coordinator.RemuxReserveBytesForTest(), 12u);
+}
+
+TEST_F(Mp4SplitRemuxTest, MkvAndWebmRolloverProtectsTheExactNextPartialWithoutRemux) {
+    for (const auto& extension : {QStringLiteral("mkv"), QStringLiteral("webm")}) {
+        SCOPED_TRACE(extension.toStdString());
+        QTemporaryDir directory;
+        ASSERT_TRUE(directory.isValid());
+        RecoveryManifestStore store(directory.filePath(QStringLiteral("recovery.json")));
+        RecordingCoordinator coordinator;
+        coordinator.SetRecoveryManifestStore(&store);
+        const std::filesystem::path output(directory.filePath(QStringLiteral("recording.") + extension).toStdWString());
+        const auto first_path = engine::DeriveValuablePartialPath(output);
+        const auto next_path = engine::DeriveSegmentPath(first_path, 1);
+        ASSERT_TRUE(next_path.success);
+        for (const auto& path : {first_path, next_path.path}) {
+            QFile source(QString::fromStdWString(path.wstring()));
+            ASSERT_TRUE(source.open(QIODevice::WriteOnly));
+            ASSERT_EQ(source.write("partial-media"), 13);
+        }
+        const QString first_id = QStringLiteral("first");
+        const auto initial_entry =
+            MakeManifestEntry(first_id, QString::fromStdWString(first_path.wstring()), QStringLiteral("mkv"));
+        ASSERT_TRUE(store.Add(initial_entry));
+        const auto completed =
+            RecordingCoordinatorTestPeer::BeginSplit(coordinator, output, first_id, {}, false, false, initial_entry);
+        engine::CompletedSegment segment;
+        segment.path = first_path;
+        segment.succeeded = true;
+        segment.next_path = next_path.path;
+        completed(segment);
+
+        const auto next_id = RecordingCoordinatorTestPeer::ActiveManifestId(coordinator);
+        ASSERT_FALSE(next_id.isEmpty());
+        EXPECT_NE(next_id, first_id);
+        EXPECT_EQ(coordinator.SegmentRemuxJobCountForTest(), 0u);
+        auto entries = RecoveryManifestStore(store.StorePath()).Entries();
+        ASSERT_EQ(entries.size(), 2);
+        EXPECT_TRUE(std::any_of(entries.begin(), entries.end(),
+                                [&](const auto& entry) { return entry.id == first_id && entry.finalized; }));
+        EXPECT_TRUE(std::any_of(entries.begin(), entries.end(), [&](const auto& entry) {
+            return entry.id == next_id && !entry.finalized && entry.intended_container == QStringLiteral("mkv") &&
+                   std::filesystem::path(entry.artefact_path.toStdWString()) == next_path.path;
+        }));
+        const auto owned_entries = RecordingCoordinatorTestPeer::RecoveryEntries(coordinator);
+        ASSERT_EQ(owned_entries.size(), 2u);
+        EXPECT_EQ(owned_entries.at(initial_entry.artefact_path).id, first_id);
+        EXPECT_EQ(owned_entries.at(initial_entry.artefact_path).started_at, initial_entry.started_at);
+        EXPECT_TRUE(owned_entries.at(initial_entry.artefact_path).finalized);
+        EXPECT_EQ(owned_entries.at(QString::fromStdWString(next_path.path.wstring())).id, next_id);
+
+        segment = {};
+        segment.index = 1;
+        segment.path = next_path.path;
+        segment.session_end = true;
+        segment.succeeded = false;
+        completed(segment);
+        entries = RecoveryManifestStore(store.StorePath()).Entries();
+        ASSERT_EQ(entries.size(), 2);
+        EXPECT_TRUE(std::any_of(entries.begin(), entries.end(),
+                                [&](const auto& entry) { return entry.id == next_id && !entry.finalized; }));
+        EXPECT_EQ(coordinator.SegmentRemuxJobCountForTest(), 0u);
+    }
+}
+
+TEST_F(Mp4SplitRemuxTest, FailedMkvRolloverTrackingWarnsWithoutAdoptingAnUncommittedId) {
+    QTemporaryDir directory;
+    ASSERT_TRUE(directory.isValid());
+    RecoveryManifestStore store(directory.filePath(QStringLiteral("recovery.json")));
+    const std::filesystem::path output(directory.filePath(QStringLiteral("recording.mkv")).toStdWString());
+    const auto first_path = engine::DeriveValuablePartialPath(output);
+    const auto next_path = engine::DeriveSegmentPath(first_path, 1);
+    ASSERT_TRUE(next_path.success);
+    const QString first_id = QStringLiteral("first");
+    const auto initial_entry =
+        MakeManifestEntry(first_id, QString::fromStdWString(first_path.wstring()), QStringLiteral("mkv"));
+    ASSERT_TRUE(store.Add(initial_entry));
+    RecoveryManifestStoreTestPeer::BeforeCommit(store, [&](const QString& id) {
+        if (id == first_id)
+            return;
+        const auto digest = QCryptographicHash::hash(id.toUtf8(), QCryptographicHash::Sha256).toHex();
+        const auto path = QDir(store.StorePath() + QStringLiteral(".entries"))
+                              .filePath(QString::fromLatin1(digest) + QStringLiteral(".json"));
+        ASSERT_TRUE(QDir().mkpath(path));
+    });
+    RecordingCoordinator coordinator;
+    coordinator.SetRecoveryManifestStore(&store);
+    int warnings = 0;
+    coordinator.SetRecoveryProtectionLostCallback([&](const QString&) { ++warnings; });
+    const auto completed =
+        RecordingCoordinatorTestPeer::BeginSplit(coordinator, output, first_id, {}, false, false, initial_entry);
+    engine::CompletedSegment segment;
+    segment.path = first_path;
+    segment.succeeded = true;
+    segment.next_path = next_path.path;
+    completed(segment);
+    RecordingCoordinatorTestPeer::DeliverSplitFeedback(coordinator);
+    EXPECT_EQ(warnings, 1);
+    EXPECT_TRUE(RecordingCoordinatorTestPeer::ActiveManifestId(coordinator).isEmpty());
+    const auto entries = RecoveryManifestStore(store.StorePath()).Entries();
+    ASSERT_EQ(entries.size(), 1);
+    EXPECT_EQ(entries.front().id, first_id);
+    EXPECT_TRUE(entries.front().finalized);
+    EXPECT_EQ(coordinator.SegmentRemuxJobCountForTest(), 0u);
+    const auto owned_entries = RecordingCoordinatorTestPeer::RecoveryEntries(coordinator);
+    ASSERT_EQ(owned_entries.size(), 1u);
+    EXPECT_EQ(owned_entries.at(initial_entry.artefact_path).id, first_id);
+    EXPECT_TRUE(owned_entries.at(initial_entry.artefact_path).finalized);
+}
+
+TEST_F(Mp4SplitRemuxTest, RemovedMkvEntryWarnsWhileTheNextEntryIsStillProtected) {
+    for (const bool legacy_tombstone : {false, true}) {
+        SCOPED_TRACE(legacy_tombstone ? "legacy tombstone" : "missing entry");
+        QTemporaryDir directory;
+        ASSERT_TRUE(directory.isValid());
+        RecoveryManifestStore store(directory.filePath(QStringLiteral("recovery.json")));
+        const std::filesystem::path output(directory.filePath(QStringLiteral("recording.mkv")).toStdWString());
+        const auto first_path = engine::DeriveValuablePartialPath(output);
+        const auto next_path = engine::DeriveSegmentPath(first_path, 1);
+        ASSERT_TRUE(next_path.success);
+        for (const auto& path : {first_path, next_path.path}) {
+            QFile source(QString::fromStdWString(path.wstring()));
+            ASSERT_TRUE(source.open(QIODevice::WriteOnly));
+            ASSERT_EQ(source.write("partial-media"), 13);
+        }
+        const auto initial_entry = MakeManifestEntry(
+            QStringLiteral("first"), QString::fromStdWString(first_path.wstring()), QStringLiteral("mkv"));
+        ASSERT_TRUE(store.Add(initial_entry));
+        RecordingCoordinator coordinator;
+        coordinator.SetRecoveryManifestStore(&store);
+        int warnings = 0;
+        QString warning_detail;
+        coordinator.SetRecoveryProtectionLostCallback([&](const QString& detail) {
+            ++warnings;
+            warning_detail = detail;
+        });
+        const auto completed = RecordingCoordinatorTestPeer::BeginSplit(coordinator, output, initial_entry.id, {},
+                                                                        false, false, initial_entry);
+        ASSERT_TRUE(store.Remove(initial_entry.id));
+        if (legacy_tombstone) {
+            const QJsonObject entry{{QStringLiteral("id"), initial_entry.id},
+                                    {QStringLiteral("artefact_path"), initial_entry.artefact_path},
+                                    {QStringLiteral("intended_container"), QStringLiteral("mkv")}};
+            const auto bytes = QJsonDocument(QJsonObject{{QStringLiteral("schema_version"), 1},
+                                                         {QStringLiteral("entries"), QJsonArray{entry}}})
+                                   .toJson();
+            QFile legacy(store.StorePath());
+            ASSERT_TRUE(legacy.open(QIODevice::WriteOnly));
+            ASSERT_EQ(legacy.write(bytes), bytes.size());
+            legacy.close();
+            ASSERT_TRUE(store.Remove(initial_entry.id));
+        }
+        engine::CompletedSegment segment;
+        segment.path = first_path;
+        segment.succeeded = true;
+        segment.next_path = next_path.path;
+        completed(segment);
+        RecordingCoordinatorTestPeer::DeliverSplitFeedback(coordinator);
+
+        EXPECT_EQ(warnings, 1);
+        EXPECT_TRUE(warning_detail.contains(initial_entry.artefact_path));
+        const auto next_id = RecordingCoordinatorTestPeer::ActiveManifestId(coordinator);
+        ASSERT_FALSE(next_id.isEmpty());
+        const auto entries = RecoveryManifestStore(store.StorePath()).Entries();
+        ASSERT_EQ(entries.size(), 1);
+        EXPECT_EQ(entries.front().id, next_id);
+        EXPECT_EQ(entries.front().artefact_path, QString::fromStdWString(next_path.path.wstring()));
+        EXPECT_FALSE(entries.front().finalized);
+        EXPECT_TRUE(QFileInfo::exists(initial_entry.artefact_path));
+        EXPECT_TRUE(QFileInfo::exists(entries.front().artefact_path));
+        EXPECT_EQ(coordinator.SegmentRemuxJobCountForTest(), 0u);
+    }
+}
+
+TEST_F(Mp4SplitRemuxTest, RetiredMkvBoundaryRetainsOldRecoveryWithoutChangingTheNewRecording) {
+    QTemporaryDir directory;
+    ASSERT_TRUE(directory.isValid());
+    RecoveryManifestStore store(directory.filePath(QStringLiteral("recovery.json")));
+    RecordingCoordinator coordinator;
+    coordinator.SetRecoveryManifestStore(&store);
+    const std::filesystem::path old_output(directory.filePath(QStringLiteral("old.mkv")).toStdWString());
+    const std::filesystem::path new_output(directory.filePath(QStringLiteral("new.mkv")).toStdWString());
+    const auto old_partial = engine::DeriveValuablePartialPath(old_output);
+    const auto old_entry =
+        MakeManifestEntry(QStringLiteral("old"), QString::fromStdWString(old_partial.wstring()), QStringLiteral("mkv"));
+    const auto new_entry = MakeManifestEntry(
+        QStringLiteral("new"), QString::fromStdWString(engine::DeriveValuablePartialPath(new_output).wstring()),
+        QStringLiteral("mkv"));
+    ASSERT_TRUE(store.Add(old_entry));
+    ASSERT_TRUE(store.Add(new_entry));
+    const auto completed = RecordingCoordinatorTestPeer::BeginSplit(
+        coordinator, old_output, QStringLiteral("old"),
+        [&] {
+            RecordingCoordinatorTestPeer::RetireSplit(coordinator);
+            (void)RecordingCoordinatorTestPeer::BeginSplit(coordinator, new_output, QStringLiteral("new"), {}, false,
+                                                           false, new_entry);
+        },
+        false, false, old_entry);
+    engine::CompletedSegment segment;
+    segment.path = old_partial;
+    segment.succeeded = true;
+    segment.next_path = engine::DeriveSegmentPath(old_partial, 1).path;
+    completed(segment);
+
+    EXPECT_EQ(RecordingCoordinatorTestPeer::ActiveManifestId(coordinator), QStringLiteral("new"));
+    EXPECT_EQ(coordinator.SegmentRemuxJobCountForTest(), 0u);
+    const auto entries = RecoveryManifestStore(store.StorePath()).Entries();
+    ASSERT_EQ(entries.size(), 3);
+    EXPECT_TRUE(std::any_of(entries.begin(), entries.end(),
+                            [&](const auto& entry) { return entry.id == QStringLiteral("old") && entry.finalized; }));
+    EXPECT_TRUE(std::any_of(entries.begin(), entries.end(),
+                            [&](const auto& entry) { return entry.id == QStringLiteral("new") && !entry.finalized; }));
+    EXPECT_TRUE(std::any_of(entries.begin(), entries.end(), [&](const auto& entry) {
+        return std::filesystem::path(entry.artefact_path.toStdWString()) == segment.next_path;
+    }));
+    const auto owned_entries = RecordingCoordinatorTestPeer::RecoveryEntries(coordinator);
+    ASSERT_EQ(owned_entries.size(), 1u);
+    EXPECT_EQ(owned_entries.at(new_entry.artefact_path).id, new_entry.id);
+    EXPECT_FALSE(owned_entries.at(new_entry.artefact_path).finalized);
 }
 
 TEST_F(Mp4SplitRemuxTest, UsesPublishedPathAfterCollisionAvoidance) {

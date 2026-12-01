@@ -4,6 +4,7 @@
 #include "models/CaptureTargetPresentation.h"
 #include "services/AtomicFileOps.h"
 #include "services/MediaMetadataPublication.h"
+#include "services/RecordingSegmentPublication.h"
 #include "services/TargetDisplayFacts.h"
 
 #include "../../libs/engine/src/loopback_meter_service.h"
@@ -45,6 +46,8 @@
 #include <cstdio>
 #include <ctime>
 #include <iterator>
+#include <map>
+#include <optional>
 #include <sstream>
 #include <string_view>
 #include <thread>
@@ -1592,6 +1595,7 @@ void RecordingCoordinator::PrepareAndRecordThreadProc(const PrepareContext& ctx)
     {
         std::lock_guard<std::mutex> lock(segments_mutex_);
         segments_.clear();
+        segment_recovery_entries_.clear();
         edit_master_paths_.clear();
         published_segment_paths_.clear();
     }
@@ -1646,6 +1650,10 @@ void RecordingCoordinator::PrepareAndRecordThreadProc(const PrepareContext& ctx)
         // settings write), not as a refusal to record.
         if (recovery_manifest_store_->Add(entry)) {
             SetCurrentManifestId(entry.id);
+            if (!is_mp4) {
+                std::lock_guard lock(segments_mutex_);
+                segment_recovery_entries_.insert_or_assign(entry.artefact_path, entry);
+            }
         } else {
             PostRecoveryProtectionLost(
                 QStringLiteral("could not write the recovery manifest entry for this recording"));
@@ -1978,6 +1986,8 @@ void RecordingCoordinator::OnSegmentCompleted(const std::shared_ptr<WorkerCallba
     QString manifest_id;
     bool report_manual_split = false;
     bool remux_split = false;
+    bool track_mkv_segment = false;
+    std::optional<RecoveryManifestEntry> current_recovery_entry;
     size_t segment_count = 0;
     {
         std::lock_guard lock(owner->mutex);
@@ -1985,10 +1995,17 @@ void RecordingCoordinator::OnSegmentCompleted(const std::shared_ptr<WorkerCallba
         if (!coordinator)
             return;
         artifacts = coordinator->recording_artifacts_;
+        track_mkv_segment = !coordinator->session_is_mp4_;
         {
             std::lock_guard segments_lock(coordinator->segments_mutex_);
             coordinator->segments_.push_back(segment);
             segment_count = coordinator->segments_.size();
+            if (track_mkv_segment) {
+                const auto entry =
+                    coordinator->segment_recovery_entries_.find(QString::fromStdWString(segment.path.wstring()));
+                if (entry != coordinator->segment_recovery_entries_.end())
+                    current_recovery_entry = entry->second;
+            }
         }
         if (segment.succeeded)
             markers = coordinator->Markers();
@@ -1997,7 +2014,7 @@ void RecordingCoordinator::OnSegmentCompleted(const std::shared_ptr<WorkerCallba
         report_manual_split = !segment.next_path.empty() && pending_split;
         // The manual request flag is unset for automatic splits. Use the muxer's boundary for delivery.
         remux_split = !segment.session_end && segment.succeeded && coordinator->session_is_mp4_;
-        if (remux_split) {
+        if (remux_split || track_mkv_segment) {
             output_path = coordinator->CurrentOutputPath();
             manifest = coordinator->recovery_manifest_store_;
             manifest_id = coordinator->CurrentManifestId();
@@ -2027,6 +2044,7 @@ void RecordingCoordinator::OnSegmentCompleted(const std::shared_ptr<WorkerCallba
     std::optional<std::filesystem::path> mp4_segment;
     QString next_manifest_id;
     std::vector<QString> recovery_errors;
+    RecordingSegmentRecoveryResult tracked;
     if (remux_split) {
         mp4_segment = DeriveSegmentPathLogged(output_path, segment.index, "intermediate segment remux target",
                                               MediaPublicationPathOccupied);
@@ -2061,6 +2079,26 @@ void RecordingCoordinator::OnSegmentCompleted(const std::shared_ptr<WorkerCallba
             }
         }
     }
+    if (track_mkv_segment) {
+        if (before_manifest_io)
+            before_manifest_io();
+        if (manifest) {
+            tracked = TrackRecordingSegmentRecovery(
+                QString::fromStdWString(segment.path.wstring()), QString::fromStdWString(segment.next_path.wstring()),
+                segment.succeeded, output_path, manifest.get(), std::move(current_recovery_entry));
+            next_manifest_id = tracked.next ? tracked.next->id : QString{};
+            if (!tracked.completed)
+                recovery_errors.push_back(
+                    QCoreApplication::translate("RecordingCoordinator",
+                                                "Could not save recovery tracking for recording segment \"%1\".")
+                        .arg(QString::fromStdWString(segment.path.wstring())));
+            if (!segment.next_path.empty() && next_manifest_id.isEmpty())
+                recovery_errors.push_back(
+                    QCoreApplication::translate("RecordingCoordinator",
+                                                "Could not save recovery tracking for recording segment \"%1\".")
+                        .arg(QString::fromStdWString(segment.next_path.wstring())));
+        }
+    }
     for (const auto& error : recovery_errors) {
         diagnostics::AppLog::error(QStringLiteral("recovery.manifest"),
                                    QStringLiteral("recovery protection unavailable: %1").arg(error));
@@ -2072,6 +2110,18 @@ void RecordingCoordinator::OnSegmentCompleted(const std::shared_ptr<WorkerCallba
         auto* coordinator = owner->coordinator;
         if (!coordinator)
             return;
+        if (track_mkv_segment) {
+            {
+                std::lock_guard segments_lock(coordinator->segments_mutex_);
+                if (tracked.completed)
+                    coordinator->segment_recovery_entries_.insert_or_assign(tracked.completed->artefact_path,
+                                                                            *tracked.completed);
+                if (tracked.next)
+                    coordinator->segment_recovery_entries_.insert_or_assign(tracked.next->artefact_path, *tracked.next);
+            }
+            if (!segment.next_path.empty())
+                coordinator->SetCurrentManifestId(next_manifest_id);
+        }
         if (remux_split) {
             {
                 std::lock_guard remux_lock(coordinator->segment_remux_mutex_);
@@ -2540,15 +2590,38 @@ void RecordingCoordinator::RecordingThreadProc(const exosnap::engine::RecorderCo
         if (ui_result.segments.empty()) {
             publish(config.output_path, output_path);
         } else {
-            for (auto& segment : ui_result.segments) {
-                const auto final_segment = DeriveSegmentPathLogged(output_path, static_cast<uint32_t>(segment.index),
-                                                                   "completed recording publication");
-                if (!final_segment.has_value() ||
-                    !publish(std::filesystem::path(segment.file_path.toStdWString()), *final_segment)) {
-                    break;
+            std::map<QString, RecoveryManifestEntry> tracked_entries;
+            {
+                std::lock_guard lock(segments_mutex_);
+                tracked_entries = segment_recovery_entries_;
+            }
+            const auto publication = PublishRecordingSegments(
+                ui_result.segments, output_path, recovery_manifest_store_.get(), tracked_entries,
+                [&](uint32_t index) {
+                    return DeriveSegmentPathLogged(output_path, index, "completed recording publication");
+                },
+                publish);
+            if (publication.failure != RecordingSegmentPublicationFailure::None) {
+                ui_result.succeeded = false;
+                if (publication.failure == RecordingSegmentPublicationFailure::RecoveryTracking) {
+                    ui_result.error_phase = L"Publish";
+                    ui_result.error_detail =
+                        QCoreApplication::translate(
+                            "RecordingCoordinator",
+                            "Could not save recovery tracking for recording segment \"%1\". Publication stopped; "
+                            "the completed source files remain at their .partial paths.")
+                            .arg(publication.failed_source_path)
+                            .toStdWString();
+                } else if (publication.failure == RecordingSegmentPublicationFailure::DestinationUnavailable) {
+                    ui_result.error_phase = L"Publish";
+                    ui_result.error_detail =
+                        QCoreApplication::translate(
+                            "RecordingCoordinator",
+                            "Could not select an output path for recording segment \"%1\". Unpublished segments "
+                            "remain available for recovery.")
+                            .arg(publication.failed_source_path)
+                            .toStdWString();
                 }
-                segment.file_path = QString::fromStdWString(final_segment->wstring());
-                segment.edit_master_path = segment.file_path;
             }
         }
     }
@@ -2558,7 +2631,9 @@ void RecordingCoordinator::RecordingThreadProc(const exosnap::engine::RecorderCo
     // for recovery.
     const QString mkv_manifest_id = TakeCurrentManifestId();
     if (recovery_manifest_store_ != nullptr && !mkv_manifest_id.isEmpty()) {
-        if (ui_result.succeeded && !recovery_manifest_store_->Remove(mkv_manifest_id)) {
+        // The segment publisher retires its own entries individually. Only the
+        // legacy result without segment descriptors still owns this removal here.
+        if (ui_result.succeeded && ui_result.segments.empty() && !recovery_manifest_store_->Remove(mkv_manifest_id)) {
             diagnostics::AppLog::warning(
                 QStringLiteral("recovery.manifest"),
                 QStringLiteral("could not remove the manifest entry for a completed MKV recording; it will be "
