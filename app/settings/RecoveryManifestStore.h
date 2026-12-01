@@ -50,6 +50,10 @@ class RecoveryManifestStore {
     // No-op (returns true) when id is not found.
     bool UpdateFinalized(const QString& id, bool finalized);
 
+    // Unlike the legacy update, absence or a removal tombstone is a failure.
+    // This only locks the named entry and reports success after its commit.
+    bool UpdateFinalizedIfPresent(const QString& id, bool finalized);
+
     // Remove the entry with the given id and flush.
     // No-op (returns true) when id is not found.
     bool Remove(const QString& id);
@@ -69,6 +73,7 @@ class RecoveryManifestStore {
     [[nodiscard]] QString EntriesDirectory() const;
     [[nodiscard]] QString EntryPath(const QString& id) const;
     bool CommitEntry(const QString& id, const QJsonObject& record) const;
+    bool UpdateFinalizedEntry(const QString& id, bool finalized, bool require_existing);
     QString file_path_;
 };
 

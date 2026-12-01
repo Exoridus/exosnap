@@ -825,6 +825,8 @@ class RecordingCoordinator {
     // Segments accumulated from the engine SegmentCallback (mux worker thread).
     mutable std::mutex segments_mutex_;
     std::vector<exosnap::engine::CompletedSegment> segments_;
+    // Owned metadata hints only; final publication must commit them again before moving media.
+    std::map<QString, RecoveryManifestEntry> segment_recovery_entries_;
     std::shared_ptr<RecordingArtifactRegistry> recording_artifacts_ = std::make_shared<RecordingArtifactRegistry>();
     std::atomic<std::shared_ptr<WorkerCallbackOwner>> recording_callback_owner_;
     std::shared_ptr<WorkerCallbackOwner> idle_snapshot_owner_ = std::make_shared<WorkerCallbackOwner>(*this);

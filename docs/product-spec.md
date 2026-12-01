@@ -381,7 +381,11 @@ An interrupted recording can be offered next launch from its manifest:
 
 Only one continuation is armed at a time. Missing/empty artifacts are removed from offers. Already finalized segments remain useful; an interrupted active tail/segment may not recover. Periodic flushes are not a universal zero-loss or exact two-second loss guarantee on every storage device.
 
-Manifest failure does not abort a good recording. It raises Recovery protection unavailable and marks that session unprotected instead of pretending an entry exists. Local recording recovery is independent of crash-upload consent.
+Manifest failure while starting or capturing does not abort a good recording. It raises Recovery protection unavailable and marks that session unprotected instead of pretending an entry exists. Local recording recovery is independent of crash-upload consent.
+
+At each MKV/WebM split boundary, ExoSnap records whether the closed segment finalized and commits the exact next `.partial` path before the mux writes its first media packet. Earlier segments and the active tail remain separately discoverable after an interruption; recording-time tracking failures follow the warning policy above. MP4 retains its separate background remux path.
+
+Before publishing finalized MKV/WebM segments, ExoSnap persists a recovery entry for every `.partial` source, reusing each segment's identity and metadata from rollover when available. It commits every entry again before any file is moved; an earlier in-memory snapshot does not establish durable protection. If that tracking cannot be saved, publication stops with an error identifying the affected source, and the completed files stay at their partial paths. A destination-selection or publication failure preserves the already published segments and the registered unpublished tail; only successfully published segments lose their entries. Recovery chooses unused output names. This is a sequence of individual publications, not an atomic transaction across the recording's segments.
 
 ### Recording clips
 

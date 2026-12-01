@@ -222,8 +222,16 @@ bool RecoveryManifestStore::Add(const RecoveryManifestEntry& entry) {
 }
 
 bool RecoveryManifestStore::UpdateFinalized(const QString& id, bool finalized) {
+    return UpdateFinalizedEntry(id, finalized, false);
+}
+
+bool RecoveryManifestStore::UpdateFinalizedIfPresent(const QString& id, bool finalized) {
+    return UpdateFinalizedEntry(id, finalized, true);
+}
+
+bool RecoveryManifestStore::UpdateFinalizedEntry(const QString& id, bool finalized, bool require_existing) {
     if (file_path_.isEmpty())
-        return true;
+        return !require_existing;
     const auto path = EntryPath(id);
     const auto entry_lock = locks_->ForFile(path);
     std::lock_guard lock(*entry_lock);
@@ -237,13 +245,18 @@ bool RecoveryManifestStore::UpdateFinalized(const QString& id, bool finalized) {
         const auto found =
             std::find_if(legacy->begin(), legacy->end(), [&](const auto& entry) { return entry.id == id; });
         if (found == legacy->end()) {
-            return true;
+            return !require_existing;
         }
         record = EntryToJson(*found);
         record->insert(QStringLiteral("legacy_override"), true);
     }
     if (record->value(QStringLiteral("removed")).toBool())
-        return true;
+        return !require_existing;
+    if (require_existing) {
+        RecoveryManifestEntry entry;
+        if (!EntryFromJson(*record, entry) || entry.id != id)
+            return false;
+    }
     record->insert(QStringLiteral("finalized"), finalized);
     return CommitEntry(id, *record);
 }
