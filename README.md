@@ -31,7 +31,7 @@ A Windows screen recorder for gameplay, software demos and everyday capture. NVI
 
 ## Your first recording
 
-1. Download **ExoSnap Setup** (`ExoSnap-<version>-Setup.exe`) from [Releases](https://github.com/Exoridus/exosnap/releases) and run it. Setup defaults to your Windows account and offers an all-users installation. It installs the required Microsoft Visual C++ runtime first if needed. Administrators and package managers can use the all-users **MSI** (`ExoSnap-<version>-windows-x64.msi`). For a no-install build use the **portable ZIP** and keep its files together.
+1. Download **ExoSnap Setup** (`ExoSnap-<version>-Setup.exe`) from [Releases](https://github.com/Exoridus/exosnap/releases) and run it to install for your Windows account under `%LOCALAPPDATA%\Programs\ExoSnap`. To install for everyone, choose the separate **All-users Setup** (`ExoSnap-<version>-Setup-AllUsers.exe`), which uses Program Files and requests administrator approval. Both offline packages include the shared Microsoft Visual C++ prerequisite; installing that machine-wide prerequisite can require administrator approval even for a current-user installation. Administrators and package managers use the machine **MSI** (`ExoSnap-<version>-windows-x64.msi`); the separate current-user MSI is `ExoSnap-<version>-windows-x64-user.msi`. For a no-install build use the **portable ZIP** and keep its files together.
 2. Choose a screen, window or region. Select the application/system audio and microphone sources you want.
 3. Review the readiness status. ExoSnap explains blockers before you start and offers a fix where possible.
 4. Press **Record**, or use the default **Alt+Shift+R** start/stop hotkey. Hotkeys are configurable.
@@ -39,7 +39,7 @@ A Windows screen recorder for gameplay, software demos and everyday capture. NVI
 
 The built-in profile starts with **MKV, AV1, Opus and 60 fps CFR**. On first start, the video codec is reconciled to the best available encoder on your GPU: AV1, then HEVC, then H.264. Recordings default to the Windows Videos known folder plus `ExoSnap`, respecting folder redirection. The destination is configurable.
 
-The **Microsoft Visual C++ 2022 x64 Redistributable** is required. Setup installs it when missing; the MSI refuses to install without it and says what to install; the portable ZIP expects it on the machine. If startup reports a missing runtime DLL, install it from [Microsoft](https://aka.ms/vs/17/release/vc_redist.x64.exe). Current Setup, MSI and portable builds are unsigned, so Windows SmartScreen may warn on first launch. See the [portable guide](README-PORTABLE.md) for setup and storage details.
+The **Microsoft Visual C++ 2022 x64 Redistributable** is required for MSI installations. Setup installs it when missing or too old; a raw MSI refuses to install or repair without it and says what to install. The portable ZIP includes its app-local runtime. If startup reports a missing runtime DLL, install the shared prerequisite from [Microsoft](https://aka.ms/vs/17/release/vc_redist.x64.exe). Existing installations retain their scope, custom directory and maintenance owner: use the matching Setup for a Setup installation, and the matching MSI or package manager for an MSI installation. Switching scope requires uninstalling first; Setup does not silently take over a raw MSI. Current Setup, MSI and portable builds are unsigned, so Windows SmartScreen may warn on first launch. See the [portable guide](README-PORTABLE.md) for setup and storage details.
 
 ## Formats and hardware
 
@@ -85,7 +85,7 @@ Optional microphone processing includes a high-pass filter, noise gate, automati
 
 MP4 delivery uses stream-copy remuxing from the recording, avoiding a second video encode. Low-disk checks account for the temporary space needed while both files exist. Splitting can be triggered by time or size, with per-segment background MP4 remux as each segment completes.
 
-The development editor supports a multi-track timeline, unlinking, waveforms, crossfades and exact rendered cuts for supported SDR sources. Export selects copy, render or hybrid processing from the authored result. Original-stream copy retains codec and keyframe constraints. Native hardware/UX and media-profile qualification for v0.11 remains required. Marker export is a JSON sidecar, not embedded chapters. Recording Clips are enabled for qualification as MKV stream copies of the running recording. Replay buffering is unavailable.
+The development editor supports a multi-track timeline, unlinking, waveforms, crossfades and exact rendered cuts for supported SDR sources. Export selects copy, render or hybrid processing from the authored result. Original-stream copy retains codec and keyframe constraints. Native hardware/UX and media-profile qualification for v0.11 remains required. Marker export is a JSON sidecar, not embedded chapters. Creating Recording Clips from a running recording and replay buffering are unavailable.
 
 ## Local by default
 

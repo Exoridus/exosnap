@@ -328,12 +328,12 @@
     <message>
         <location line="+9"/>
         <source>Gain</source>
-        <translation>Pegel</translation>
+        <translation>Verstärkung</translation>
     </message>
     <message>
         <location line="+16"/>
         <source>Gain for %1 on %2</source>
-        <translation>Pegel von %1 auf %2</translation>
+        <translation>Verstärkung von %1 auf %2</translation>
     </message>
     <message>
         <location line="+8"/>
@@ -3258,6 +3258,10 @@ Wahrscheinliche Ursache: </translation>
         <source>Open the full log view inside Diagnostics</source>
         <translation>Vollständige Log-Ansicht in Diagnose öffnen</translation>
     </message>
+    <message>
+        <source>Errors in log</source>
+        <translation>Fehler im Log</translation>
+    </message>
 </context>
 <context>
     <name>DiagnosticsResourcesCard</name>
@@ -3284,8 +3288,8 @@ Wahrscheinliche Ursache: </translation>
     <message>
         <location line="+31"/>
         <location line="+0"/>
-        <source>n/a</source>
-        <translation>n/a</translation>
+        <source>Not measured</source>
+        <translation>Nicht gemessen</translation>
     </message>
     <message>
         <location line="+36"/>
@@ -3296,11 +3300,6 @@ Wahrscheinliche Ursache: </translation>
         <location line="+5"/>
         <source>Elapsed processing time is cumulative per owner. Shared capture and processing work is counted once, not once per route.</source>
         <translation>Die kumulierte Verarbeitungszeit wird pro Besitzer erfasst. Gemeinsam genutzte Aufnahme- und Verarbeitungsarbeit wird einmal gezählt, nicht einmal pro Route.</translation>
-    </message>
-    <message>
-        <location line="+108"/>
-        <source>Unavailable measurements</source>
-        <translation>Nicht verfügbare Messwerte</translation>
     </message>
 </context>
 <context>
@@ -3555,6 +3554,10 @@ Das Original kann danach nicht wiederhergestellt werden.</translation>
         <source>MP4 audio encoding is unavailable. Choose MKV.</source>
         <translation>Die MP4-Audiokodierung ist nicht verfügbar. MKV auswählen.</translation>
     </message>
+    <message>
+        <source>Relink the unavailable source before exporting.</source>
+        <translation>Verknüpfe die nicht verfügbare Quelle vor dem Export erneut.</translation>
+    </message>
 </context>
 <context>
     <name>EditExportPanel</name>
@@ -3618,7 +3621,7 @@ Das Original kann danach nicht wiederhergestellt werden.</translation>
     <message>
         <location line="+1"/>
         <source>Occupied content</source>
-        <translation>Belegter Inhalt</translation>
+        <translation>Bereich mit Inhalt</translation>
     </message>
     <message>
         <location line="+1"/>
@@ -3628,7 +3631,7 @@ Das Original kann danach nicht wiederhergestellt werden.</translation>
     <message>
         <location line="+1"/>
         <source>I/O time range</source>
-        <translation>I/O-Zeitbereich</translation>
+        <translation>In-/Out-Bereich</translation>
     </message>
     <message>
         <location line="+1"/>
@@ -5660,7 +5663,7 @@ Ermittelte SHA-256: %2</translation>
     <message>
         <location line="+1"/>
         <source>Smooth</source>
-        <translation>Glatt</translation>
+        <translation>Weich</translation>
     </message>
     <message>
         <location line="+1"/>
@@ -5692,7 +5695,7 @@ Ermittelte SHA-256: %2</translation>
         <location line="-8"/>
         <location line="+11"/>
         <source>Audio gain law</source>
-        <translation>Audio-Überblendgesetz</translation>
+        <translation>Audiokennlinie</translation>
     </message>
     <message>
         <location line="-225"/>
@@ -7935,7 +7938,7 @@ Ermittelte SHA-256: %2</translation>
     <message>
         <location line="+15"/>
         <source>Window title text</source>
-        <translation>Fenstertiteltext</translation>
+        <translation>Fenstertitel</translation>
     </message>
     <message>
         <location line="+9"/>
@@ -9392,6 +9395,18 @@ Die Farben für Aufnahme, Vorsicht und Bereitschaft bleiben fest, damit ein Stat
         <translation>Support &amp; Diagnose</translation>
     </message>
     <message>
+        <source>Administrator rights for in-depth diagnostics</source>
+        <translation>Adminrechte für ausführliche Diagnose</translation>
+    </message>
+    <message>
+        <source>Without administrator rights</source>
+        <translation>Ohne Adminrechte</translation>
+    </message>
+    <message>
+        <source>Ask when enabled</source>
+        <translation>Beim Einschalten fragen</translation>
+    </message>
+    <message>
         <location line="+3"/>
         <location line="+8"/>
         <source>Log level</source>
@@ -10085,7 +10100,7 @@ Die Farben für Aufnahme, Vorsicht und Bereitschaft bleiben fest, damit ein Stat
     <message>
         <location line="+11"/>
         <source>Save as new…</source>
-        <translation>Als neu speichern…</translation>
+        <translation>Kopie speichern…</translation>
     </message>
     <message>
         <location line="+7"/>
@@ -10312,7 +10327,7 @@ Kleiner Text auf dem Bildschirm verliert früher an Qualität als Videoinhalte. 
         <location line="+23"/>
         <location line="+29"/>
         <source>Encoding on</source>
-        <translation>Encoding auf</translation>
+        <translation>Grafikkarte</translation>
     </message>
     <message>
         <location line="-24"/>
@@ -10548,12 +10563,8 @@ Kleiner Text auf dem Bildschirm verliert früher an Qualität als Videoinhalte. 
 <context>
     <name>SetupDecision</name>
     <message>
-        <source>Install for all users</source>
-        <translation>Für alle Benutzer installieren</translation>
-    </message>
-    <message>
-        <source>Open Setup without administrator elevation to remove your local data.</source>
-        <translation>Öffne Setup ohne Administratorrechte, um deine lokalen Daten zu entfernen.</translation>
+        <source>Run Setup without administrator elevation to remove your local ExoSnap data.</source>
+        <translation>Starte Setup ohne Administratorrechte, um deine lokalen ExoSnap-Daten zu entfernen.</translation>
     </message>
     <message>
         <location filename="../../apps/setup/quick/SetupDecision.qml" line="+68"/>
@@ -10718,6 +10729,22 @@ Kleiner Text auf dem Bildschirm verliert früher an Qualität als Videoinhalte. 
 </context>
 <context>
     <name>UpdaterController</name>
+    <message>
+        <source>Windows did not provide an installer process to observe. Restart Windows before using ExoSnap.</source>
+        <translation>Windows hat keinen überwachbaren Installationsprozess bereitgestellt. Starten Sie Windows neu, bevor Sie ExoSnap verwenden.</translation>
+    </message>
+    <message>
+        <source>Windows Installer is still running. Waiting for it to finish safely.</source>
+        <translation>Windows Installer wird noch ausgeführt. Warten auf den sicheren Abschluss.</translation>
+    </message>
+    <message>
+        <source>Repair download canceled</source>
+        <translation>Reparaturdownload abgebrochen</translation>
+    </message>
+    <message>
+        <source>Windows Installer may still be running.</source>
+        <translation>Windows Installer wird möglicherweise noch ausgeführt.</translation>
+    </message>
     <message>
         <location filename="../../apps/updater/UpdaterController.cpp" line="+529"/>
         <location line="+63"/>
@@ -10915,14 +10942,6 @@ Kleiner Text auf dem Bildschirm verliert früher an Qualität als Videoinhalte. 
         <location line="+19"/>
         <source>Update canceled</source>
         <translation>Update abgebrochen</translation>
-    </message>
-    <message>
-        <source>Repair download canceled</source>
-        <translation>Download für Reparatur abgebrochen</translation>
-    </message>
-    <message>
-        <source>Windows Installer may still be running.</source>
-        <translation>Windows Installer wird möglicherweise noch ausgeführt.</translation>
     </message>
     <message>
         <location line="+1"/>
@@ -11257,12 +11276,12 @@ Kleiner Text auf dem Bildschirm verliert früher an Qualität als Videoinhalte. 
 <context>
     <name>UpdaterViewAdapter</name>
     <message>
-        <source>Cancel download</source>
-        <translation>Download abbrechen</translation>
+        <source>Downloading repair package</source>
+        <translation>Reparaturpaket wird heruntergeladen</translation>
     </message>
     <message>
-        <source>Installation state unknown</source>
-        <translation>Installationszustand unbekannt</translation>
+        <source>The installation is still unconfirmed. Repair ExoSnap before you use it.</source>
+        <translation>Die Installation ist weiterhin nicht bestätigt. Reparieren Sie ExoSnap, bevor Sie es verwenden.</translation>
     </message>
     <message>
         <location filename="../../apps/updater/UpdaterViewAdapter.cpp" line="+579"/>
@@ -11589,20 +11608,40 @@ Kleiner Text auf dem Bildschirm verliert früher an Qualität als Videoinhalte. 
 <context>
     <name>UpdaterWorker</name>
     <message>
-        <source>Windows Installer did not report an outcome.</source>
-        <translation>Windows Installer hat kein Ergebnis gemeldet.</translation>
+        <source>The signed update manifest has no Setup for this installation scope.</source>
+        <translation>Das signierte Update-Manifest enthält kein Setup für diesen Installationsbereich.</translation>
+    </message>
+    <message>
+        <source>The signed update manifest has no MSI for repair.</source>
+        <translation>Das signierte Update-Manifest enthält kein MSI-Paket für die Reparatur.</translation>
+    </message>
+    <message>
+        <source>The registered installation no longer matches the selected directory.</source>
+        <translation>Die registrierte Installation stimmt nicht mehr mit dem ausgewählten Verzeichnis überein.</translation>
+    </message>
+    <message>
+        <source>The selected installation is no longer registered.</source>
+        <translation>Die ausgewählte Installation ist nicht mehr registriert.</translation>
     </message>
     <message>
         <source>The installation changed. Open ExoSnap and check for updates again.</source>
         <translation>Die Installation hat sich geändert. Öffne ExoSnap und suche erneut nach Updates.</translation>
     </message>
     <message>
-        <source>The installation changed scope or location.</source>
-        <translation>Der Installationsbereich oder der Installationsort hat sich geändert.</translation>
+        <source>The Windows system directory is unavailable.</source>
+        <translation>Das Windows-Systemverzeichnis ist nicht verfügbar.</translation>
+    </message>
+    <message>
+        <source>Install the Microsoft Visual C++ x64 Runtime %1 or newer, then retry the update.</source>
+        <translation>Installiere die Microsoft Visual C++ x64 Runtime %1 oder neuer und versuche das Update erneut.</translation>
     </message>
     <message>
         <source>The verified repair MSI does not match the registered product and install location.</source>
-        <translation>Das geprüfte Reparatur-MSI stimmt nicht mit dem registrierten Produkt und Installationsort überein.</translation>
+        <translation>Das verifizierte Reparaturpaket stimmt nicht mit dem registrierten Produkt und seinem Installationsverzeichnis überein.</translation>
+    </message>
+    <message>
+        <source>Windows Installer did not report an outcome.</source>
+        <translation>Windows Installer hat kein Ergebnis gemeldet.</translation>
     </message>
     <message>
         <location filename="../../apps/updater/UpdaterWorker.cpp" line="+355"/>
@@ -12347,9 +12386,28 @@ Kleiner Text auf dem Bildschirm verliert früher an Qualität als Videoinhalte. 
         <translation>DPC / ISR</translation>
     </message>
     <message>
-        <location line="-4"/>
-        <source>Not running - elevated kernel trace required</source>
-        <translation>Nicht aktiv: Kernel-Trace mit Administratorrechten erforderlich</translation>
+        <source>Privileged diagnostics off</source>
+        <translation>Diagnose mit Administratorrechten ist aus</translation>
+    </message>
+    <message>
+        <source>Waiting for kernel trace data</source>
+        <translation>Warten auf Kernel-Trace-Daten</translation>
+    </message>
+    <message>
+        <source>Requires a verified ExoSnap package in a protected folder</source>
+        <translation>Geprüftes ExoSnap in geschütztem Ordner erforderlich</translation>
+    </message>
+    <message>
+        <source>Administrator approval declined</source>
+        <translation>Administratorfreigabe abgelehnt</translation>
+    </message>
+    <message>
+        <source>Diagnostics companion stopped or incompatible</source>
+        <translation>Zusatzkomponente beendet oder inkompatibel</translation>
+    </message>
+    <message>
+        <source>Stopping</source>
+        <translation>Wird beendet</translation>
     </message>
     <message>
         <location line="+4"/>
@@ -12407,7 +12465,7 @@ Kleiner Text auf dem Bildschirm verliert früher an Qualität als Videoinhalte. 
     <message>
         <location line="+2"/>
         <source>Occupied Content</source>
-        <translation>Belegter Bereich</translation>
+        <translation>Bereich mit Inhalt</translation>
     </message>
     <message>
         <location line="+2"/>
@@ -12417,7 +12475,7 @@ Kleiner Text auf dem Bildschirm verliert früher an Qualität als Videoinhalte. 
     <message>
         <location line="+1"/>
         <source>I/O time range</source>
-        <translation>I/O-Zeitbereich</translation>
+        <translation>In-/Out-Bereich</translation>
     </message>
     <message>
         <location line="+2"/>
@@ -12996,6 +13054,26 @@ Kleiner Text auf dem Bildschirm verliert früher an Qualität als Videoinhalte. 
         <source>The editor was closed.</source>
         <translation>Der Editor wurde geschlossen.</translation>
     </message>
+    <message>
+        <source>The editor recovery folder is unavailable.</source>
+        <translation>Der Wiederherstellungsordner des Editors ist nicht verfügbar.</translation>
+    </message>
+    <message>
+        <source>The project changed before discard was confirmed. Review it and try again.</source>
+        <translation>Das Projekt wurde geändert, bevor du das Verwerfen bestätigt hast. Prüfe es und versuche es erneut.</translation>
+    </message>
+    <message>
+        <source>Choose a filename ending in .exoproj.</source>
+        <translation>Wähle einen Dateinamen mit der Endung .exoproj.</translation>
+    </message>
+    <message>
+        <source>The project was saved, but its recovery snapshot could not be removed. Save again to retry.</source>
+        <translation>Das Projekt wurde gespeichert, aber die Wiederherstellungsdatei konnte nicht entfernt werden. Speichere erneut, um es noch einmal zu versuchen.</translation>
+    </message>
+    <message>
+        <source>The workspace changed while opening the project. Open it again to continue.</source>
+        <translation>Der Arbeitsbereich wurde beim Öffnen des Projekts geändert. Öffne das Projekt erneut, um fortzufahren.</translation>
+    </message>
 </context>
 <context>
     <name>exosnap::quick::GamepadOverlay</name>
@@ -13476,6 +13554,10 @@ Kleiner Text auf dem Bildschirm verliert früher an Qualität als Videoinhalte. 
         <location line="+2"/>
         <source>Enforced recording reserve (bytes)</source>
         <translation>Für die Aufnahme vorgeschriebene Reserve (Bytes)</translation>
+    </message>
+    <message>
+        <source>Reserve for recording</source>
+        <translation>Reserve für die Aufnahme</translation>
     </message>
     <message>
         <location line="+16"/>
@@ -14398,28 +14480,24 @@ Kleiner Text auf dem Bildschirm verliert früher an Qualität als Videoinhalte. 
 <context>
     <name>exosnap::setup::SetupController</name>
     <message>
-        <source>Setup needs administrator approval to install the Microsoft Visual C++ Runtime first.</source>
-        <translation>Setup benötigt die Zustimmung eines Administrators, um zuerst die Microsoft Visual C++ Runtime zu installieren.</translation>
+        <source>For your Windows account.</source>
+        <translation>Für dein Windows-Konto.</translation>
     </message>
     <message>
-        <source>Installation for all users requires administrator approval.</source>
-        <translation>Die Installation für alle Benutzer erfordert die Zustimmung eines Administrators.</translation>
+        <source>For all users, run the separate Setup-AllUsers.exe download.</source>
+        <translation>Für alle Benutzer starte den separaten Download Setup-AllUsers.exe.</translation>
     </message>
     <message>
-        <source>ExoSnap will be installed for your Windows account.</source>
-        <translation>ExoSnap wird für dein Windows-Konto installiert.</translation>
+        <source>The included Microsoft Visual C++ Runtime requires administrator approval before ExoSnap can be installed.</source>
+        <translation>Die mitgelieferte Microsoft Visual C++ Runtime benötigt die Zustimmung eines Administrators, bevor ExoSnap installiert werden kann.</translation>
     </message>
     <message>
-        <source>Administrator approval was canceled. Setup made no changes to ExoSnap.</source>
-        <translation>Die Administratorabfrage wurde abgebrochen. Setup hat ExoSnap nicht verändert.</translation>
+        <source>Administrator approval was declined. Setup stopped.</source>
+        <translation>Die Administratorfreigabe wurde abgelehnt. Setup wurde beendet.</translation>
     </message>
     <message>
-        <source>ExoSnap is registered for your account and for all users. Uninstall one copy before using Setup.</source>
-        <translation>ExoSnap ist für dein Konto und für alle Benutzer registriert. Deinstalliere eine Kopie, bevor du Setup startest.</translation>
-    </message>
-    <message>
-        <source>ExoSnap was removed, but Setup could not delete all of your local ExoSnap data.</source>
-        <translation>ExoSnap wurde entfernt, aber Setup konnte nicht alle lokalen ExoSnap-Daten löschen.</translation>
+        <source>ExoSnap was removed, but some local data could not be deleted. Your recordings and exported files were kept.</source>
+        <translation>ExoSnap wurde entfernt, aber einige lokale Daten konnten nicht gelöscht werden. Deine Aufnahmen und exportierten Dateien wurden behalten.</translation>
     </message>
     <message>
         <location filename="../../apps/setup/SetupController.cpp" line="+174"/>
@@ -14523,13 +14601,13 @@ Kleiner Text auf dem Bildschirm verliert früher an Qualität als Videoinhalte. 
     </message>
     <message>
         <location line="+4"/>
-        <source>For everyone on this computer. Everything Setup needs is included.</source>
-        <translation type="vanished">Für alle Benutzer dieses Computers. Alles für die Installation ist enthalten.</translation>
+        <source>For everyone on this computer.</source>
+        <translation>Für alle Benutzer dieses Computers.</translation>
     </message>
     <message>
         <location line="+2"/>
-        <source>Removes ExoSnap and its shortcuts. Recordings and exports outside the local data directory are kept.</source>
-        <translation>Entfernt ExoSnap und seine Verknüpfungen. Aufnahmen und Exporte außerhalb des lokalen Datenordners bleiben erhalten.</translation>
+        <source>Removes the app, its Start menu entry and its shortcut. Recordings and exported files are never touched.</source>
+        <translation>Entfernt die App, ihren Startmenüeintrag und ihre Verknüpfung. Aufnahmen und exportierte Dateien bleiben immer erhalten.</translation>
     </message>
     <message>
         <location line="+4"/>
@@ -14553,8 +14631,8 @@ Kleiner Text auf dem Bildschirm verliert früher an Qualität als Videoinhalte. 
     </message>
     <message>
         <location line="+6"/>
-        <source>Your local ExoSnap data was deleted.</source>
-        <translation>Deine lokalen ExoSnap-Daten wurden gelöscht.</translation>
+        <source>Your ExoSnap data was deleted. Recordings were kept.</source>
+        <translation>Deine ExoSnap-Daten wurden gelöscht. Aufnahmen wurden beibehalten.</translation>
     </message>
     <message>
         <location line="+1"/>
@@ -14635,6 +14713,135 @@ Kleiner Text auf dem Bildschirm verliert früher an Qualität als Videoinhalte. 
         <location line="+2"/>
         <source>Close</source>
         <translation>Schließen</translation>
+    </message>
+</context>
+<context>
+    <name>EditProjectStore</name>
+    <message>
+        <source>The project exceeds the supported file limits.</source>
+        <translation>Das Projekt überschreitet die unterstützten Dateigrenzen.</translation>
+    </message>
+    <message>
+        <source>A project media path is invalid.</source>
+        <translation>Ein Medienpfad im Projekt ist ungültig.</translation>
+    </message>
+    <message>
+        <source>Another editor is writing this project.</source>
+        <translation>Ein anderer Editor schreibt gerade in dieses Projekt.</translation>
+    </message>
+    <message>
+        <source>Choose a new project filename to preserve the existing file.</source>
+        <translation>Wähle einen neuen Projektnamen, um die vorhandene Datei zu behalten.</translation>
+    </message>
+    <message>
+        <source>This project changed outside the editor. Use Save As to keep your edits.</source>
+        <translation>Dieses Projekt wurde außerhalb des Editors geändert. Verwende „Speichern unter“, um deine Änderungen zu behalten.</translation>
+    </message>
+    <message>
+        <source>The project is unreadable or damaged.</source>
+        <translation>Das Projekt ist nicht lesbar oder beschädigt.</translation>
+    </message>
+    <message>
+        <source>This project uses an unsupported file version.</source>
+        <translation>Dieses Projekt verwendet eine nicht unterstützte Dateiversion.</translation>
+    </message>
+    <message>
+        <source>The project contains invalid editor data.</source>
+        <translation>Das Projekt enthält ungültige Editordaten.</translation>
+    </message>
+</context>
+<context>
+    <name>EditProjectActions</name>
+    <message>
+        <source>Save</source>
+        <translation>Speichern</translation>
+    </message>
+    <message>
+        <source>Discard</source>
+        <translation>Verwerfen</translation>
+    </message>
+    <message>
+        <source>Cancel</source>
+        <translation>Abbrechen</translation>
+    </message>
+    <message>
+        <source>Open</source>
+        <translation>Öffnen</translation>
+    </message>
+    <message>
+        <source>OK</source>
+        <translation>OK</translation>
+    </message>
+    <message>
+        <source>Project (unsaved changes)</source>
+        <translation>Projekt (ungespeicherte Änderungen)</translation>
+    </message>
+    <message>
+        <source>Untitled project</source>
+        <translation>Unbenanntes Projekt</translation>
+    </message>
+    <message>
+        <source>New project</source>
+        <translation>Neues Projekt</translation>
+    </message>
+    <message>
+        <source>Open project…</source>
+        <translation>Projekt öffnen…</translation>
+    </message>
+    <message>
+        <source>Save project</source>
+        <translation>Projekt speichern</translation>
+    </message>
+    <message>
+        <source>Save project as…</source>
+        <translation>Projekt speichern unter…</translation>
+    </message>
+    <message>
+        <source>Recover project…</source>
+        <translation>Projekt wiederherstellen…</translation>
+    </message>
+    <message>
+        <source>Open project</source>
+        <translation>Projekt öffnen</translation>
+    </message>
+    <message>
+        <source>ExoSnap projects (*.exoproj)</source>
+        <translation>ExoSnap-Projekte (*.exoproj)</translation>
+    </message>
+    <message>
+        <source>Save project as</source>
+        <translation>Projekt speichern unter</translation>
+    </message>
+    <message>
+        <source>Save changes before continuing?</source>
+        <translation>Änderungen vor dem Fortfahren speichern?</translation>
+    </message>
+    <message>
+        <source>Recover an editor project</source>
+        <translation>Editorprojekt wiederherstellen</translation>
+    </message>
+    <message>
+        <source>Editor project</source>
+        <translation>Editorprojekt</translation>
+    </message>
+    <message>
+        <source>Project</source>
+        <translation>Projekt</translation>
+    </message>
+</context>
+<context>
+    <name>PortableConfig</name>
+    <message>
+        <source>Cannot use the portable data folder: %1</source>
+        <translation>Der portable Datenordner kann nicht verwendet werden: %1</translation>
+    </message>
+    <message>
+        <source>Cannot read portable.toml.</source>
+        <translation>portable.toml konnte nicht gelesen werden.</translation>
+    </message>
+    <message>
+        <source>portable.toml must contain a valid data_path.</source>
+        <translation>portable.toml muss einen gültigen data_path enthalten.</translation>
     </message>
 </context>
 </TS>

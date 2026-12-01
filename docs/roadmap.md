@@ -19,10 +19,10 @@ Maintain repeatable privacy review and symbol delivery for official crash report
 | Localization qualification | German ships through Qt translations with English fallback. Broaden native screen-reader and real-device qualification, and maintain translation coverage as product copy changes. |
 | Cold navigation responsiveness | Explore lightweight page shells and asynchronous section construction without layout jumps, blank pages or a second notion of selected state. |
 | Capture-format rollover | Consider ending one segment and rebuilding capture/color/encoder state when HDR or source dimensions change. Existing mux-only split does not rebuild those resources. Current behavior remains an explicit stop. |
-| Replay and editing qualification | Replay buffering remains future work. The development editor already implements multi-track video/audio, unlinking, waveforms, crossfades and copy/render/hybrid export. v0.11 still needs native hardware/UX and media-profile acceptance. |
+| Replay and editing qualification | Replay buffering remains future work. The development editor implements editable projects with recovery, multi-track video/audio, unlinking, waveforms, crossfades and copy/render/hybrid export. v0.11 still needs native hardware/UX and media-profile acceptance. |
 | Cursor layer choice | The cursor is composited below the webcam and other recording overlays. Consider a per-profile option to draw it above them instead. |
 
-The published product line is v0.10.x; development prepares v0.11 without promising a release date. PQ-desktop linear composition, decoder compatibility and the product AudioIntent harness are hardening work. Recording Clips are enabled in the development build; their release requires demonstrated inclusive job memory, long split-spanning media and concurrent recording acceptance. Separate webcam recording tracks and a general multi-output graph remain future designs.
+The published product line is v0.10.x; development prepares v0.11 without promising a release date. PQ-desktop linear composition, decoder compatibility and the product AudioIntent harness are hardening work. Enabling Recording Clip creation requires demonstrated inclusive job memory, long split-spanning media and concurrent recording acceptance. Separate webcam recording tracks and a general multi-output graph remain future designs.
 
 ## Deferred to v0.11 and later
 
@@ -35,18 +35,6 @@ Distribution ownership and package-manager delegation are implemented. Evaluate 
 ### Region workflow (v0.11+)
 
 Evaluate draw-on-start, explicit reuse of the previous region and optional saved areas against the current reusable-region workflow. Define hotkey, countdown, cancel/restore and source-preview behavior before changing the default. Preserve physical-coordinate, display-identity, DPI and capture-exclusion correctness. v0.10 keeps the existing region selection and recording-start semantics.
-
-### Installation scope and optional privileged diagnostics helper (v0.12)
-
-Status: Accepted, not implemented. Target v0.12; v0.11 retains its per-machine installation and elevated diagnostic relaunch.
-
-Default new direct installations to the current user under `%LOCALAPPDATA%\Programs\ExoSnap`, with an optional all-users installation under `C:\Program Files\ExoSnap`. Use matching user or machine registration and Start Menu entries, and retain normal Installed Apps management. Preserve the existing installation scope, path and distribution ownership through updates, repairs and removal. Do not silently migrate a machine installation or create a duplicate user installation. Keep application data separate from program files.
-
-User-scope updates should run without elevation when no system prerequisite needs changing. Define the VC++ runtime deployment policy before implementation. If retaining a shared runtime, detect a sufficient version, explain any required elevation, and install the prerequisite before application changes. A denied UAC request must produce a clear cancellation result and preserve an existing working installation. Never report installation success without usable dependencies. Validate both scopes through native install, upgrade, repair and uninstall scenarios, including missing prerequisites and UAC refusal.
-
-Replace the elevated application relaunch for PresentMon and other privileged diagnostics with a narrowly scoped helper. Keep the running ExoSnap application unelevated and allow the user to enable or disable privileged collection without restarting it. Request UAC consent when starting the helper, run it only while enabled, and stop collection and the helper when disabled or when ExoSnap exits. Do not introduce a permanently privileged background service. Core recording and ordinary diagnostics must remain useful when the helper is off, unavailable or denied elevation.
-
-Define authenticated, bounded IPC, permitted operations, process ownership, crash cleanup and update compatibility before implementation. Review executable and DLL loading from user-writable installations, and do not expose arbitrary elevated execution or file writes. Qualify repeated enable/disable, UAC refusal, helper failure and application exit without leaving privileged processes or tracing sessions behind.
 
 ### Overlay presentation policy (post-v0.10)
 

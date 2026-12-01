@@ -41,12 +41,12 @@ pub fn scenarios() -> Vec<Scenario> {
         // exercises the minimized geometry WGC reports.
         Scenario {
             id: "capture.minimized-window-quiet",
-            revision: 2,
+            revision: 3,
             title: "A minimized quiet window keeps recording without a stall notice",
             class: ScenarioClass::Contract,
-            contract: "a minimized window with a measured halt in captured frames stays free of a new stall notice while recording continues, resumes capturing when restored, and finalizes",
+            contract: "a minimized window with a measured halt in captured frames stays free of a new stall notice while recording continues, supplies new frames to the recording when restored, and finalizes",
             lane: Lane::Gpu,
-            also: &[],
+            also: &[Lane::Preflight],
             tier: Tier::Required,
             requires: &[
                 Capability::InteractiveDesktop,
@@ -234,15 +234,18 @@ fn judge_quiet(notice: Option<&str>, pipeline: &Value) -> Step {
 
 fn judge_resumed(quiet: &Value, restored: &Value) -> Step {
     judge_running(restored)?;
-    let before = quiet["capture"]["framesCaptured"]
-        .as_f64()
-        .ok_or_else(|| Stop::infra("the quiet pipeline sample has no capture.framesCaptured"))?;
-    let after = restored["capture"]["framesCaptured"]
-        .as_f64()
-        .ok_or_else(|| Stop::infra("the restored pipeline sample has no capture.framesCaptured"))?;
+    let accepted = |snapshot: &Value| {
+        snapshot["retainedFrames"]["screenGenerationChanges"]
+            .as_f64()
+            .ok_or_else(|| {
+                Stop::infra("the pipeline sample has no retainedFrames.screenGenerationChanges")
+            })
+    };
+    let before = accepted(quiet)?;
+    let after = accepted(restored)?;
     product_ensure!(
         after > before,
-        "capture did not resume after the window was restored ({before} to {after} frames)"
+        "the recording accepted no fresh screen frames after restore ({before} to {after})"
     );
     Ok(())
 }
@@ -755,24 +758,21 @@ mod tests {
 
     #[test]
     fn a_restored_window_must_resume_a_running_capture() {
-        let quiet = json!({"lifecycle": "recording", "capture": {"framesCaptured": 90}});
-        judge_resumed(
-            &quiet,
-            &json!({"lifecycle": "recording", "capture": {"framesCaptured": 150}}),
-        )
-        .unwrap();
+        let sample = |lifecycle: &str, captured: u32, accepted: u32| {
+            json!({
+                "lifecycle": lifecycle,
+                "capture": {"framesCaptured": captured},
+                "retainedFrames": {"screenGenerationChanges": accepted},
+            })
+        };
+        let quiet = sample("recording", 90, 60);
+        judge_resumed(&quiet, &sample("recording", 150, 90)).unwrap();
         assert!(matches!(
-            judge_resumed(
-                &quiet,
-                &json!({"lifecycle": "recording", "capture": {"framesCaptured": 90}})
-            ),
+            judge_resumed(&quiet, &sample("recording", 150, 60)),
             Err(Stop::Fail(_))
         ));
         assert!(matches!(
-            judge_resumed(
-                &quiet,
-                &json!({"lifecycle": "failed", "capture": {"framesCaptured": 150}})
-            ),
+            judge_resumed(&quiet, &sample("failed", 150, 90)),
             Err(Stop::Fail(_))
         ));
     }

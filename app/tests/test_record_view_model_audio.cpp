@@ -1170,6 +1170,15 @@ TEST(CaptureTargetFilter, WindowFilteringIsUnchangedBySharingThePredicate) {
         CaptureTargetMatchesFilter(reference, exosnap::engine::CaptureTarget::Kind::Window, "OVERLAY REFERENCE"));
 }
 
+TEST(CaptureTargetFilter, ExactWindowHandleDisambiguatesIdenticalTitles) {
+    constexpr auto kind = exosnap::engine::CaptureTarget::Kind::Window;
+    const auto unrelated = MakeTarget(kind, "ExoSnap", 10);
+    const auto recorder = MakeTarget(kind, "ExoSnap", 11);
+    EXPECT_FALSE(CaptureTargetMatchesFilter(unrelated, kind, "", 11));
+    EXPECT_TRUE(CaptureTargetMatchesFilter(recorder, kind, "", 11));
+    EXPECT_FALSE(CaptureTargetMatchesFilter(recorder, kind, "", 12));
+}
+
 TEST(CaptureTargetFilter, TheKindIsCheckedBeforeTheText) {
     // A window whose title happens to contain a display name must not answer a
     // request for a monitor.

@@ -522,6 +522,7 @@ fn package_roles(bundle: &Bundle) -> Vec<FileRole> {
         FileRole::Installer,
         FileRole::UserInstaller,
         FileRole::Setup,
+        FileRole::SetupAllUsers,
         FileRole::Portable,
     ]
     .into_iter()
@@ -955,6 +956,43 @@ mod tests {
     use super::*;
     use crate::plan::{PLAN_SCHEMA, PlannedScenario, Tier};
     use serde_json::json;
+
+    #[test]
+    fn scoped_publication_checks_every_artifact_and_sidecar() {
+        let dir = tempfile::tempdir().unwrap();
+        let bundle = bundle::tests::fixture_with_scope(dir.path(), "0.12.0", true);
+        let assets = dir.path().join("assets");
+        fs::create_dir(&assets).unwrap();
+        assert_eq!(package_roles(&bundle).len(), 5);
+        for role in package_roles(&bundle) {
+            let original = bundle.require(role).unwrap();
+            let name = original.file_name().unwrap().to_str().unwrap();
+            fs::copy(&original, assets.join(name)).unwrap();
+            fs::write(
+                assets.join(sidecar_name(name, role)),
+                format!("{}  {name}\n", bundle.inventory.file(role).unwrap().sha256),
+            )
+            .unwrap();
+        }
+        verify_packages(&bundle, &assets).unwrap();
+        verify_sidecars(&bundle, &assets).unwrap();
+        for role in [
+            FileRole::UserInstaller,
+            FileRole::Setup,
+            FileRole::SetupAllUsers,
+        ] {
+            let original = bundle.require(role).unwrap();
+            let name = original.file_name().unwrap().to_str().unwrap();
+            fs::write(assets.join(name), b"tampered").unwrap();
+            assert!(verify_packages(&bundle, &assets).is_err());
+            fs::copy(&original, assets.join(name)).unwrap();
+            let sidecar = assets.join(sidecar_name(name, role));
+            let expected = fs::read(&sidecar).unwrap();
+            fs::write(&sidecar, b"unbound").unwrap();
+            assert!(verify_sidecars(&bundle, &assets).is_err());
+            fs::write(&sidecar, expected).unwrap();
+        }
+    }
 
     #[test]
     fn admin_tag_binds_source_final_version_and_frozen_run() {

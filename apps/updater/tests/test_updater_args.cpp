@@ -167,32 +167,6 @@ TEST(ArgsForManualStartTest, CarriesNoOperation) {
     EXPECT_FALSE(args.verify_reinstall);
 }
 
-// ── manual context ──────────────────────────────────────────────────────────
-
-TEST(ResolveManualContextTest, InstalledCopyTrustsTheRegistryPath) {
-    const ManualContext context =
-        ResolveManualContext(InstallMode::Installed, QStringLiteral("C:/Program Files/ExoSnap"),
-                             QStringLiteral("C:/Users/u/AppData/Local/x/updater"));
-    EXPECT_EQ(context.install_mode, InstallMode::Installed);
-    EXPECT_EQ(context.install_dir, QStringLiteral("C:/Program Files/ExoSnap"));
-}
-
-TEST(ResolveManualContextTest, InstalledCopyWithoutARegistryPathFallsBackToItsOwnDirectory) {
-    const ManualContext context =
-        ResolveManualContext(InstallMode::Installed, QString(), QStringLiteral("C:/Program Files/ExoSnap/"));
-    EXPECT_EQ(context.install_dir, QStringLiteral("C:/Program Files/ExoSnap"))
-        << "the path is cleaned, so a trailing separator does not become part of it";
-}
-
-TEST(ResolveManualContextTest, PortableUsesItsOwnDirectory) {
-    // A MANUAL start runs from the installation. The staged handoff copy does
-    // not, which is exactly why the mode is a field and not a derivation.
-    const ManualContext context =
-        ResolveManualContext(InstallMode::Portable, QStringLiteral("C:/ignored"), QStringLiteral("D:/Tools/ExoSnap"));
-    EXPECT_EQ(context.install_mode, InstallMode::Portable);
-    EXPECT_EQ(context.install_dir, QStringLiteral("D:/Tools/ExoSnap"));
-}
-
 TEST(ReadInstalledVersionTest, AnAbsentInstallDirectoryYieldsNothing) {
     EXPECT_TRUE(ReadInstalledVersion(QString()).isEmpty());
     EXPECT_TRUE(ReadInstalledVersion(QStringLiteral("D:/definitely/not/here")).isEmpty());

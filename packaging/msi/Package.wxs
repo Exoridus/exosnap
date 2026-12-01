@@ -58,15 +58,7 @@
                   Schedule="afterInstallInitialize"
                   AllowSameVersionUpgrades="yes" />
 
-    <Property Id="EXOSNAP_OTHER_SCOPE_INSTALLED">
-      <RegistrySearch Id="OtherScopeMarker" Root="$(var.OtherHive)" Key="Software\ExoSnap"
-                      Name="installed" Type="raw" Bitness="always64" />
-    </Property>
-    <Property Id="EXOSNAP_OTHER_SCOPE_LEGACY">
-      <RegistrySearch Id="OtherScopeLegacyMarker" Root="$(var.OtherHive)" Key="Software\Codexo\ExoSnap"
-                      Name="installed" Type="raw" Bitness="always64" />
-    </Property>
-    <Launch Condition='Installed OR (EXOSNAP_OTHER_SCOPE_INSTALLED &lt;&gt; "#1" AND EXOSNAP_OTHER_SCOPE_LEGACY &lt;&gt; "#1")'
+    <Launch Condition="Installed OR NOT ExoSnapOtherScopeInstalled"
             Message="ExoSnap is installed in a different scope. Use its original installer to upgrade, or uninstall it before changing scope." />
     <?if $(var.ExoSnapPerUser) = 1 ?>
       <Launch Condition="NOT ALLUSERS" Message="Use the all-users installer to install ExoSnap for all users." />
@@ -74,18 +66,10 @@
       <Launch Condition="ALLUSERS = 1" Message="Use ExoSnap Setup to install ExoSnap for your Windows account." />
     <?endif ?>
 
-    <Property Id="EXOSNAP_EXISTING_INSTALL_PATH">
-      <RegistrySearch Id="ExistingInstallPath" Root="$(var.ProductHive)" Key="Software\ExoSnap"
-                      Name="InstallPath" Type="raw" Bitness="always64" />
-    </Property>
-    <Property Id="EXOSNAP_LEGACY_INSTALL_PATH">
-      <RegistrySearch Id="LegacyInstallPath" Root="$(var.ProductHive)" Key="Software\Codexo\ExoSnap"
-                      Name="InstallPath" Type="raw" Bitness="always64" />
-    </Property>
-    <SetProperty Id="INSTALLFOLDER" Action="RestoreExistingInstallPath" Value="[EXOSNAP_EXISTING_INSTALL_PATH]"
-                 Before="CostFinalize" Condition="(Installed OR WIX_UPGRADE_DETECTED) AND EXOSNAP_EXISTING_INSTALL_PATH" />
-    <SetProperty Id="INSTALLFOLDER" Action="RestoreLegacyInstallPath" Value="[EXOSNAP_LEGACY_INSTALL_PATH]"
-                 Before="RestoreExistingInstallPath" Condition="WIX_UPGRADE_DETECTED AND NOT EXOSNAP_EXISTING_INSTALL_PATH AND EXOSNAP_LEGACY_INSTALL_PATH" />
+    <!-- The native probe restores the actual MSI registration in the authored context in both sequences.
+         Missing or damaged custom metadata cannot relocate maintenance to a default destination. -->
+    <SetProperty Id="INSTALLFOLDER" Action="RestoreExistingInstallPath" Value="[ExoSnapInstallPath]"
+                 Before="CostFinalize" Sequence="both" Condition="(Installed OR WIX_UPGRADE_DETECTED) AND ExoSnapInstallPath" />
 
     <!-- Detects an upgrade from the 0.10.0 product or older. The legacy
          handoff component below needs exactly that transition, not every
@@ -108,16 +92,6 @@
          Resolve before removing the previous product, in both sequences,
          so interactive and silent installs use the same persisted marker. -->
     <Property Id="EXOSNAP_DISTRIBUTION_OWNER" Secure="yes" />
-    <Property Id="EXOSNAP_DISTRIBUTION_OWNER_REMEMBERED" Secure="yes">
-      <RegistrySearch Id="ExoSnapDistributionOwnerRemembered"
-                      Type="raw"
-                      Root="$(var.ProductHive)"
-                      Key="Software\ExoSnap"
-                      Name="DistributionOwner"
-                      Bitness="always64" />
-    </Property>
-    <Property Id="EXOSNAP_DISTRIBUTION_OWNER_PRESENT" Secure="yes" />
-    <Property Id="EXOSNAP_DISTRIBUTION_OWNER_STRING" Secure="yes" />
     <Property Id="EXOSNAP_RESOLVED_DISTRIBUTION_OWNER" Secure="yes" />
     <?if $(var.ExoSnapPerUser) = 1 ?>
     <Property Id="ExoSnapPackageIsPerUser" Value="1" />
@@ -132,26 +106,19 @@
                   DllEntry="ProbeDistributionOwner"
                   Execute="immediate"
                   Return="check" />
-    <?if $(var.ExoSnapPerUser) = 0 ?>
-    <Property Id="EXOSNAP_SETUP_MAINTENANCE" Secure="yes" />
-    <Property Id="EXOSNAP_LEGACY_SETUP_PRODUCT" Secure="yes" />
-    <CustomAction Id="ProbeLegacySetupProduct" BinaryRef="DistributionOwnerProbe" DllEntry="ProbeLegacySetupProduct"
-                  Execute="immediate" Return="check" />
-    <Launch Condition="NOT EXOSNAP_LEGACY_SETUP_PRODUCT OR EXOSNAP_SETUP_MAINTENANCE = 1"
-            Message="This installation is managed by an earlier ExoSnap Setup. Run the current ExoSnap Setup to upgrade it." />
-    <InstallUISequence>
-      <Custom Action="ProbeLegacySetupProduct" Before="LaunchConditions" />
-    </InstallUISequence>
-    <InstallExecuteSequence>
-      <Custom Action="ProbeLegacySetupProduct" Before="LaunchConditions" />
-    </InstallExecuteSequence>
-    <?endif ?>
+    <Launch Condition='Installed OR NOT WIX_UPGRADE_DETECTED OR ARPSYSTEMCOMPONENT = "1" OR (NOT ExoSnapHiddenRelatedMsi AND ExoSnapSetupManaged &lt;&gt; "1")'
+            Message="This installation is managed by ExoSnap Setup. Use the Setup package for its installation scope to update it." />
+    <SetProperty Id="ARPSYSTEMCOMPONENT" Value="1" Before="CostInitialize" Sequence="both"
+                 Condition='Installed AND (ExoSnapSetupManaged = "1" OR ExoSnapHiddenCurrentMsi = "1")' />
+    <Property Id="EXOSNAP_SETUP_REPAIR" Secure="yes" />
+    <Launch Condition="NOT EXOSNAP_SETUP_REPAIR OR Installed"
+            Message="Repair requires this MSI product to be installed in the selected scope. Run the matching ExoSnap Setup to install or upgrade it." />
     <CustomAction Id="ResolveDistributionOwnerFromCaller"
                   Property="EXOSNAP_RESOLVED_DISTRIBUTION_OWNER"
                   Value="[EXOSNAP_DISTRIBUTION_OWNER]" />
     <CustomAction Id="ResolveDistributionOwnerFromRegistry"
                   Property="EXOSNAP_RESOLVED_DISTRIBUTION_OWNER"
-                  Value="[EXOSNAP_DISTRIBUTION_OWNER_REMEMBERED]" />
+                  Value="[ExoSnapDistributionOwnerRemembered]" />
     <CustomAction Id="ResolveDistributionOwnerUnknown"
                   Property="EXOSNAP_RESOLVED_DISTRIBUTION_OWNER"
                   Value="unknown" />
@@ -161,16 +128,16 @@
     <InstallUISequence>
       <Custom Action="ProbeDistributionOwner" After="AppSearch" />
       <Custom Action="ResolveDistributionOwnerFromCaller" After="ProbeDistributionOwner" Condition="EXOSNAP_DISTRIBUTION_OWNER" />
-      <Custom Action="ResolveDistributionOwnerFromRegistry" After="ResolveDistributionOwnerFromCaller" Condition="NOT EXOSNAP_DISTRIBUTION_OWNER AND EXOSNAP_DISTRIBUTION_OWNER_REMEMBERED AND EXOSNAP_DISTRIBUTION_OWNER_STRING" />
-      <Custom Action="ResolveDistributionOwnerUnknown" After="ResolveDistributionOwnerFromRegistry" Condition="NOT EXOSNAP_DISTRIBUTION_OWNER AND EXOSNAP_DISTRIBUTION_OWNER_PRESENT AND (NOT EXOSNAP_DISTRIBUTION_OWNER_REMEMBERED OR NOT EXOSNAP_DISTRIBUTION_OWNER_STRING)" />
-      <Custom Action="ResolveDistributionOwnerDefault" After="ResolveDistributionOwnerUnknown" Condition="NOT EXOSNAP_DISTRIBUTION_OWNER AND NOT EXOSNAP_DISTRIBUTION_OWNER_REMEMBERED AND NOT EXOSNAP_DISTRIBUTION_OWNER_PRESENT" />
+      <Custom Action="ResolveDistributionOwnerFromRegistry" After="ResolveDistributionOwnerFromCaller" Condition="NOT EXOSNAP_DISTRIBUTION_OWNER AND ExoSnapDistributionOwnerRemembered AND ExoSnapDistributionOwnerString" />
+      <Custom Action="ResolveDistributionOwnerUnknown" After="ResolveDistributionOwnerFromRegistry" Condition="NOT EXOSNAP_DISTRIBUTION_OWNER AND ExoSnapDistributionOwnerPresent AND (NOT ExoSnapDistributionOwnerRemembered OR NOT ExoSnapDistributionOwnerString)" />
+      <Custom Action="ResolveDistributionOwnerDefault" After="ResolveDistributionOwnerUnknown" Condition="NOT EXOSNAP_DISTRIBUTION_OWNER AND NOT ExoSnapDistributionOwnerRemembered AND NOT ExoSnapDistributionOwnerPresent" />
     </InstallUISequence>
     <InstallExecuteSequence>
       <Custom Action="ProbeDistributionOwner" After="AppSearch" />
       <Custom Action="ResolveDistributionOwnerFromCaller" After="ProbeDistributionOwner" Condition="EXOSNAP_DISTRIBUTION_OWNER" />
-      <Custom Action="ResolveDistributionOwnerFromRegistry" After="ResolveDistributionOwnerFromCaller" Condition="NOT EXOSNAP_DISTRIBUTION_OWNER AND EXOSNAP_DISTRIBUTION_OWNER_REMEMBERED AND EXOSNAP_DISTRIBUTION_OWNER_STRING" />
-      <Custom Action="ResolveDistributionOwnerUnknown" After="ResolveDistributionOwnerFromRegistry" Condition="NOT EXOSNAP_DISTRIBUTION_OWNER AND EXOSNAP_DISTRIBUTION_OWNER_PRESENT AND (NOT EXOSNAP_DISTRIBUTION_OWNER_REMEMBERED OR NOT EXOSNAP_DISTRIBUTION_OWNER_STRING)" />
-      <Custom Action="ResolveDistributionOwnerDefault" After="ResolveDistributionOwnerUnknown" Condition="NOT EXOSNAP_DISTRIBUTION_OWNER AND NOT EXOSNAP_DISTRIBUTION_OWNER_REMEMBERED AND NOT EXOSNAP_DISTRIBUTION_OWNER_PRESENT" />
+      <Custom Action="ResolveDistributionOwnerFromRegistry" After="ResolveDistributionOwnerFromCaller" Condition="NOT EXOSNAP_DISTRIBUTION_OWNER AND ExoSnapDistributionOwnerRemembered AND ExoSnapDistributionOwnerString" />
+      <Custom Action="ResolveDistributionOwnerUnknown" After="ResolveDistributionOwnerFromRegistry" Condition="NOT EXOSNAP_DISTRIBUTION_OWNER AND ExoSnapDistributionOwnerPresent AND (NOT ExoSnapDistributionOwnerRemembered OR NOT ExoSnapDistributionOwnerString)" />
+      <Custom Action="ResolveDistributionOwnerDefault" After="ResolveDistributionOwnerUnknown" Condition="NOT EXOSNAP_DISTRIBUTION_OWNER AND NOT ExoSnapDistributionOwnerRemembered AND NOT ExoSnapDistributionOwnerPresent" />
     </InstallExecuteSequence>
 
     <!-- Add/Remove Programs uses the product icon, not the executable's. -->
@@ -202,7 +169,7 @@
                     Languages="1033" />
       </DirectorySearch>
     </Property>
-    <Launch Condition="Installed OR VCREDISTX64_RUNTIME"
+    <Launch Condition='VCREDISTX64_RUNTIME OR (Installed AND (REMOVE~="ALL" OR UPGRADINGPRODUCTCODE))'
             Message="ExoSnap requires the Microsoft Visual C++ 2015-2022 x64 Redistributable version $(var.VCRedistMinVersion) or newer. Install it from https://aka.ms/vs/17/release/vc_redist.x64.exe, or use ExoSnap Setup, and run this installer again." />
 
     <!-- Install-root directory skeleton. The product installs directly under
@@ -229,9 +196,11 @@
         <Shortcut Id="StartMenuExoSnap"
                   Name="ExoSnap"
                   Description="Windows-native screen, window and region recorder"
-                  Target="[INSTALLFOLDER]exosnap.exe"
+                  Target="[INSTALLFOLDER]ExoSnap.exe"
                   WorkingDirectory="INSTALLFOLDER"
-                  Icon="ExoSnapAppIcon" />
+                  Icon="ExoSnapAppIcon">
+          <ShortcutProperty Key="System.AppUserModel.ID" Value="Exoridus.ExoSnap" />
+        </Shortcut>
         <RegistryValue Root="$(var.ProductHive)"
                        Key="Software\ExoSnap"
                        Name="installed"
@@ -247,6 +216,8 @@
                        Name="DistributionOwner"
                        Value="[EXOSNAP_RESOLVED_DISTRIBUTION_OWNER]"
                        Type="string" />
+        <RegistryValue Root="$(var.ProductHive)" Key="Software\ExoSnap" Name="SetupManaged"
+                       Value="[ARPSYSTEMCOMPONENT]" Type="string" />
         <!-- Clear any stale v0.10.0 product marker under the vendor key. A
              legacy handoff component below rewrites only the two values the
              immutable v0.10.0 updater reads after its handoff; the runtime's
@@ -304,9 +275,11 @@
         <Shortcut Id="DesktopExoSnap"
                   Name="ExoSnap"
                   Description="Windows-native screen, window and region recorder"
-                  Target="[INSTALLFOLDER]exosnap.exe"
+                  Target="[INSTALLFOLDER]ExoSnap.exe"
                   WorkingDirectory="INSTALLFOLDER"
-                  Icon="ExoSnapAppIcon" />
+                  Icon="ExoSnapAppIcon">
+          <ShortcutProperty Key="System.AppUserModel.ID" Value="Exoridus.ExoSnap" />
+        </Shortcut>
         <RegistryValue Root="$(var.ProductHive)"
                        Key="Software\ExoSnap"
                        Name="DesktopShortcut"

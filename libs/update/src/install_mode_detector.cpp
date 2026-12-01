@@ -1,8 +1,10 @@
 // install_mode_detector.cpp -- portable vs. installed detection.
 
 #include <update/install_mode_detector.h>
+#include <update/msi_registration.h>
 
 #include <cstddef>
+#include <cwchar>
 #include <filesystem>
 #include <fstream>
 #include <nlohmann/json.hpp>
@@ -12,6 +14,7 @@
 #include <system_error>
 #include <update/update_types.h>
 #include <utility>
+#include <vector>
 
 #include "install_mode_classify.h"
 
@@ -54,8 +57,8 @@ std::wstring RunningExecutableDir() {
     return buffer;
 }
 
-// A REG_SZ value from an already-open key. Nothing when the value is absent, is
-// another type, malformed, or cannot be read.
+// A REG_SZ value from an already-open key. Absent or malformed values stay
+// distinct from a present empty string.
 std::optional<std::wstring> ReadStringValue(HKEY key, const wchar_t* value_name) {
     DWORD type = 0;
     DWORD size = 0;
@@ -75,7 +78,8 @@ std::optional<std::wstring> ReadStringValue(HKEY key, const wchar_t* value_name)
     value.resize(size / sizeof(wchar_t));
     if (value.back() != L'\0')
         return std::nullopt;
-    value.pop_back();
+    while (!value.empty() && value.back() == L'\0')
+        value.pop_back();
     if (value.find(L'\0') != std::wstring::npos)
         return std::nullopt;
     return value;
@@ -171,55 +175,72 @@ bool HasAdjacentScoopMetadata(const std::wstring& directory) {
     return HasLegacyScoopMetadata(std::filesystem::path(directory));
 }
 
-// One hive's stamp, read through a single open key so the marker and the path
-// cannot come from different hives. Reading them independently allowed a marker
-// found in HKLM to be compared against a path found in HKCU, i.e. against a
-// different installation's directory, and nothing downstream could tell.
-std::optional<InstallStamp> ReadStamp(HKEY root, const std::wstring& directory) {
-    for (const wchar_t* key_path : kKeyPaths) {
-        HKEY key = nullptr;
-        if (RegOpenKeyExW(root, key_path, 0, KEY_QUERY_VALUE | KEY_WOW64_64KEY, &key) != ERROR_SUCCESS)
-            continue;
+// Read each installation as one record; never combine facts across keys or
+// stop at an unrelated path before all higher-priority records are considered.
+std::optional<InstallStamp> ReadStamp(HKEY root, const wchar_t* key_path) {
+    HKEY key = nullptr;
+    if (RegOpenKeyExW(root, key_path, 0, KEY_QUERY_VALUE | KEY_WOW64_64KEY, &key) != ERROR_SUCCESS)
+        return std::nullopt;
 
-        DWORD type = 0;
-        DWORD data = 0;
-        DWORD size = sizeof(data);
-        const bool marker_present = RegQueryValueExW(key, L"installed", nullptr, &type, reinterpret_cast<LPBYTE>(&data),
-                                                     &size) == ERROR_SUCCESS &&
-                                    type == REG_DWORD && data == 1;
-        if (!marker_present) {
-            RegCloseKey(key);
-            continue;
-        }
-
-        std::optional<InstallStamp> stamp;
-        try {
-            stamp.emplace(InstallStamp{ReadStringValue(key, L"InstallPath").value_or(std::wstring{}), std::nullopt,
-                                       root == HKEY_LOCAL_MACHINE ? InstallScope::Machine : InstallScope::User});
-            if (MatchInstallStamp(stamp, directory))
-                stamp->distribution_owner = ReadOwnerMarker(key);
-            else
-                stamp.reset();
-        } catch (...) {
-            RegCloseKey(key);
-            throw;
-        }
+    DWORD type = 0;
+    DWORD data = 0;
+    DWORD size = sizeof(data);
+    const bool marker_present =
+        RegQueryValueExW(key, L"installed", nullptr, &type, reinterpret_cast<LPBYTE>(&data), &size) == ERROR_SUCCESS &&
+        type == REG_DWORD && size == sizeof(data) && data == 1;
+    if (!marker_present) {
         RegCloseKey(key);
-        if (stamp)
-            return stamp;
+        return std::nullopt;
     }
-    return std::nullopt;
+
+    InstallStamp stamp;
+    try {
+        stamp.install_dir = ReadStringValue(key, L"InstallPath").value_or(std::wstring{});
+        stamp.distribution_owner = ReadOwnerMarker(key);
+        stamp.scope = root == HKEY_LOCAL_MACHINE ? MsiInstallScope::Machine : MsiInstallScope::User;
+        stamp.setup_managed = ReadStringValue(key, L"SetupManaged") == L"1";
+    } catch (...) {
+        RegCloseKey(key);
+        throw;
+    }
+    RegCloseKey(key);
+    return stamp;
+}
+
+std::vector<InstallStamp> ReadInstallationStamps() {
+    std::vector<InstallStamp> stamps;
+    for (const auto root : {HKEY_LOCAL_MACHINE, HKEY_CURRENT_USER}) {
+        for (const auto* key_path : kKeyPaths) {
+            if (auto stamp = ReadStamp(root, key_path))
+                stamps.push_back(std::move(*stamp));
+        }
+    }
+    return stamps;
 }
 
 } // namespace
 
+std::wstring PackageRootForExecutableDirectory(const std::wstring& executable_directory) {
+    const std::filesystem::path directory(executable_directory);
+    if (_wcsicmp(directory.filename().c_str(), L"runtime") != 0)
+        return executable_directory;
+    const auto parent = directory.parent_path();
+    std::error_code error;
+    if (std::filesystem::is_regular_file(parent / L"ExoSnap.exe", error))
+        return parent.wstring();
+    return executable_directory;
+}
+
 DistributionContext DetectDistributionContext(const std::wstring& application_directory) noexcept {
     try {
-        const std::wstring directory = application_directory.empty() ? RunningExecutableDir() : application_directory;
-        const auto machine = ReadStamp(HKEY_LOCAL_MACHINE, directory);
-        const auto user = machine ? std::nullopt : ReadStamp(HKEY_CURRENT_USER, directory);
-        return ClassifyDistributionContext(machine, user, directory,
-                                           !machine && !user && HasAdjacentScoopMetadata(directory));
+        const std::wstring directory = PackageRootForExecutableDirectory(
+            application_directory.empty() ? RunningExecutableDir() : application_directory);
+        const auto stamps = ReadInstallationStamps();
+        if (!MatchInstallStamp(stamps, directory)) {
+            const auto registrations = ReadMsiRegistrations();
+            return ClassifyDistributionContext(stamps, registrations, directory, HasAdjacentScoopMetadata(directory));
+        }
+        return ClassifyDistributionContext(stamps, directory, HasAdjacentScoopMetadata(directory));
     } catch (...) {
         return {InstallMode::Portable, DistributionOwner::UnknownManaged};
     }
@@ -229,13 +250,35 @@ InstallMode DetectInstallMode() noexcept {
     return DetectDistributionContext().install_mode;
 }
 
-std::optional<std::wstring> ReadInstallPath(const std::wstring& application_directory) {
-    const std::wstring directory = application_directory.empty() ? RunningExecutableDir() : application_directory;
-    if (auto stamp = ReadStamp(HKEY_LOCAL_MACHINE, directory))
-        return std::move(stamp->install_dir);
-    if (auto stamp = ReadStamp(HKEY_CURRENT_USER, directory))
-        return std::move(stamp->install_dir);
-    return std::nullopt;
+std::optional<RegisteredInstallation> ReadRegisteredInstallation(const std::wstring& application_directory) {
+    const auto stamps = ReadInstallationStamps();
+    const auto directory = PackageRootForExecutableDirectory(application_directory);
+    return BindRegisteredInstallation(stamps, ReadMsiRegistrations(), directory);
+}
+
+std::optional<std::wstring> ReadInstallPath(const std::wstring& matching_directory) {
+    if (!matching_directory.empty()) {
+        const auto stamps = ReadInstallationStamps();
+        if (const auto* stamp = MatchInstallStamp(stamps, PackageRootForExecutableDirectory(matching_directory)))
+            return stamp->install_dir;
+        return std::nullopt;
+    }
+    auto try_key = [](HKEY root) -> std::optional<std::wstring> {
+        for (const wchar_t* key_path : kKeyPaths) {
+            HKEY key = nullptr;
+            if (RegOpenKeyExW(root, key_path, 0, KEY_QUERY_VALUE | KEY_WOW64_64KEY, &key) != ERROR_SUCCESS)
+                continue;
+            std::optional<std::wstring> value = ReadStringValue(key, L"InstallPath");
+            RegCloseKey(key);
+            if (value.has_value())
+                return value;
+        }
+        return std::nullopt;
+    };
+
+    if (auto v = try_key(HKEY_LOCAL_MACHINE))
+        return v;
+    return try_key(HKEY_CURRENT_USER);
 }
 
 } // namespace exosnap::update

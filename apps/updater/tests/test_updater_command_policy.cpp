@@ -51,6 +51,18 @@ bool Available(const char* name, const FlowState& state) {
     return AvailableActions(state).contains(QString::fromLatin1(name));
 }
 
+TEST(UpdaterCommandPolicy, UnconfirmedLiveInstallerOffersNoMutatingCommand) {
+    auto state = Manual(UpdatePhase::Applying);
+    state.install_mode = exosnap::update::InstallMode::Installed;
+    state.install_state = InstallState::Unknown;
+    EXPECT_FALSE(state.terminal());
+    for (const auto* command :
+         {"updater.check", "updater.download", "updater.apply", "updater.retry", "updater.cancel", "updater.close"}) {
+        EXPECT_FALSE(VerdictFor(command, state).allowed()) << command;
+        EXPECT_FALSE(Available(command, state)) << command;
+    }
+}
+
 // -- the invariant that makes one table worth having -------------------------
 
 TEST(UpdaterCommandPolicy, AvailableActionsAgreesWithEveryVerdict) {

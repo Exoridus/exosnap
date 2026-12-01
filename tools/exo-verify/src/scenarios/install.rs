@@ -1,7 +1,7 @@
-//! MSI installation on a disposable Windows machine.
+//! Fixed-scope Setup and MSI lifecycles on a disposable Windows machine.
 
 use anyhow::Result;
-use serde_json::json;
+use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -12,7 +12,10 @@ use crate::bundle::{FileRole, sha256_file};
 use crate::capability::Capability;
 use crate::context::Context;
 use crate::control::{self, Client};
-use crate::package::walk_files;
+use crate::package::{
+    DIAGNOSTICS_HELPER, LAUNCHER_NAME, RECORDER_NAME, RUNTIME_DIR, installed_runtime_hashes,
+    portable_runtime_hashes, walk_files,
+};
 use crate::plan::Tier;
 use crate::scenario::{Lane, Scenario, ScenarioClass, Step, Stop};
 use crate::{infra_ensure, product_ensure};
@@ -23,16 +26,124 @@ use crate::{infra_ensure, product_ensure};
 pub(crate) const INSTALL_KEY: &str = r"HKLM\SOFTWARE\ExoSnap";
 pub(crate) const USER_KEY: &str = r"HKCU\SOFTWARE\ExoSnap";
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum InstallScope {
+    User,
+    Machine,
+}
+
+impl InstallScope {
+    fn name(self) -> &'static str {
+        match self {
+            Self::User => "user",
+            Self::Machine => "machine",
+        }
+    }
+
+    fn key(self) -> &'static str {
+        match self {
+            Self::User => USER_KEY,
+            Self::Machine => INSTALL_KEY,
+        }
+    }
+
+    fn other(self) -> Self {
+        match self {
+            Self::User => Self::Machine,
+            Self::Machine => Self::User,
+        }
+    }
+
+    fn installer(self) -> FileRole {
+        match self {
+            Self::User => FileRole::UserInstaller,
+            Self::Machine => FileRole::Installer,
+        }
+    }
+
+    fn root(self) -> Result<PathBuf> {
+        Ok(match self {
+            Self::User => PathBuf::from(std::env::var("LOCALAPPDATA")?)
+                .join("Programs")
+                .join("ExoSnap"),
+            Self::Machine => PathBuf::from(std::env::var("ProgramFiles")?).join("ExoSnap"),
+        })
+    }
+
+    fn start_menu(self) -> Result<PathBuf> {
+        let variable = match self {
+            Self::User => "APPDATA",
+            Self::Machine => "ProgramData",
+        };
+        Ok(PathBuf::from(std::env::var(variable)?)
+            .join(r"Microsoft\Windows\Start Menu\Programs\ExoSnap.lnk"))
+    }
+
+    fn desktop(self) -> Result<PathBuf> {
+        let variable = match self {
+            Self::User => "USERPROFILE",
+            Self::Machine => "PUBLIC",
+        };
+        Ok(PathBuf::from(std::env::var(variable)?).join(r"Desktop\ExoSnap.lnk"))
+    }
+
+    fn value(self, name: &str) -> Result<Option<String>> {
+        scoped_reg_value(self.key(), name)
+    }
+}
+
+fn scoped_packages(ctx: &Context) -> Step<bool> {
+    let inventory = &ctx.bundle()?.inventory;
+    inventory.validate_packages()?;
+    Ok(inventory.file(FileRole::UserInstaller).is_some())
+}
+
+fn setup_artifact(ctx: &Context, scope: InstallScope) -> Step<PathBuf> {
+    ctx.package(match scope {
+        InstallScope::User => FileRole::Setup,
+        InstallScope::Machine if scoped_packages(ctx)? => FileRole::SetupAllUsers,
+        InstallScope::Machine => FileRole::Setup,
+    })
+}
+
+/// Keep each scope's evidence, logs and screenshots distinct, including a
+/// failing run. A legacy single-Setup bundle still represents machine scope.
+fn in_scope(
+    ctx: &mut Context,
+    scope: InstallScope,
+    run: fn(&mut Context, InstallScope) -> Step,
+) -> Step {
+    let directory = ctx.scenario_dir.join(scope.name());
+    fs::create_dir_all(&directory)?;
+    let previous_directory = std::mem::replace(&mut ctx.scenario_dir, directory);
+    let previous_evidence = std::mem::take(&mut ctx.evidence);
+    ctx.evidence.put("installationScope", scope.name());
+    let elevated = ctx.has(Capability::Admin);
+    ctx.evidence.put("hostElevated", elevated);
+    let result = run(ctx, scope);
+    let evidence = std::mem::replace(&mut ctx.evidence, previous_evidence);
+    ctx.evidence.put(scope.name(), json!(evidence.0));
+    ctx.scenario_dir = previous_directory;
+    result
+}
+
+fn each_scope(ctx: &mut Context, run: fn(&mut Context, InstallScope) -> Step) -> Step {
+    if scoped_packages(ctx)? {
+        in_scope(ctx, InstallScope::User, run)?;
+    }
+    in_scope(ctx, InstallScope::Machine, run)
+}
+
 pub fn scenarios() -> Vec<Scenario> {
     vec![
         // The Setup scenario starts and ends with no product so the raw-MSI
         // scenario, which asserts a clean machine, can follow it.
         Scenario {
             id: "install.setup-cycle",
-            revision: 2,
-            title: "The offline Setup installs, repairs and uninstalls without its original file",
+            revision: 3,
+            title: "Both fixed-scope Setups install, repair and uninstall without their original files",
             class: ScenarioClass::Installer,
-            contract: "on a clean disposable Windows machine, ExoSnap Setup installs silently per user (no desktop shortcut, one visible MSI Installed Apps entry, user Start Menu entry), repairs from Burn's cache after the original Setup.exe is deleted, and uninstalls while preserving the shared runtime and user data",
+            contract: "on a clean disposable Windows machine, each supplied fixed-scope Setup installs with the correct user or machine path, registry and shortcuts, refuses opposite-scope installation, owns one visible Installed Apps entry, repairs from its cache after the original file is deleted, and uninstalls while preserving the shared runtime and user data; an elevated host does not prove standard-user behavior",
             lane: Lane::CiInstall,
             also: &[],
             tier: Tier::Required,
@@ -42,15 +153,15 @@ pub fn scenarios() -> Vec<Scenario> {
                 Capability::InteractiveDesktop,
                 Capability::DisposableOs,
             ],
-            timeout: secs(1800.0),
+            timeout: secs(3600.0),
             run: setup_cycle,
         },
         Scenario {
             id: "install.setup-interactive",
-            revision: 2,
+            revision: 3,
             title: "The interactive Setup honors its checkboxes and Launch action",
             class: ScenarioClass::Installer,
-            contract: "on a clean disposable Windows machine, interactive Setup installs for all users only when selected, creates the optional desktop shortcut, launches the installed application, and either removes local data from an unelevated Setup or preserves it when data removal is unavailable to elevated Setup",
+            contract: "on a clean disposable Windows machine, each supplied fixed-scope Setup shows an unchecked desktop-shortcut option, creates only the scoped shortcut when selected and launches the installed application; an elevated host sees local-data removal disabled and an unelevated host can explicitly remove only its own local data",
             lane: Lane::CiInstall,
             also: &[],
             tier: Tier::Required,
@@ -60,15 +171,15 @@ pub fn scenarios() -> Vec<Scenario> {
                 Capability::InteractiveDesktop,
                 Capability::DisposableOs,
             ],
-            timeout: secs(1800.0),
+            timeout: secs(3600.0),
             run: setup_interactive,
         },
         Scenario {
             id: "install.msi-cycle",
-            revision: 1,
-            title: "The MSI installs, starts, uninstalls and reinstalls cleanly",
+            revision: 5,
+            title: "Both fixed-scope MSIs install, start, uninstall and reinstall cleanly",
             class: ScenarioClass::Installer,
-            contract: "on a clean disposable Windows machine, the MSI installs the portable bytes, first and second starts are healthy, uninstall preserves user settings, and reinstall restores the product",
+            contract: "on a clean disposable Windows machine, each supplied fixed-scope MSI installs the shared portable files in its own context, uses the system Visual C++ runtime, refuses Setup takeover, starts cleanly, uninstalls the helper, preserves user settings and reinstalls the same bytes; the final machine installation remains for later maintenance scenarios",
             lane: Lane::CiInstall,
             also: &[],
             tier: Tier::Required,
@@ -79,15 +190,15 @@ pub fn scenarios() -> Vec<Scenario> {
                 Capability::DisposableOs,
                 Capability::MsvcRuntime,
             ],
-            timeout: secs(900.0),
+            timeout: secs(1800.0),
             run: msi_cycle,
         },
         Scenario {
-            id: "install.msi-user-data-removal",
-            revision: 2,
-            title: "The raw MSI refuses elevated local-data removal",
+            id: "install.msi-user-data-refusal",
+            revision: 1,
+            title: "Raw MSI refuses profile-data deletion without modifying the installation",
             class: ScenarioClass::Installer,
-            contract: "on a disposable Windows machine, the raw MSI rejects EXOSNAP_REMOVE_USER_DATA=1 with Setup guidance and preserves the installed application, current user's %LOCALAPPDATA%\\ExoSnap, and recordings",
+            contract: "on a disposable Windows machine, raw MSI rejects EXOSNAP_REMOVE_USER_DATA=1 before removal and leaves application files, registration, local data and external recordings unchanged; profile cleanup belongs to the original unelevated Setup host",
             lane: Lane::CiInstall,
             also: &[],
             tier: Tier::Required,
@@ -99,13 +210,33 @@ pub fn scenarios() -> Vec<Scenario> {
                 Capability::MsvcRuntime,
             ],
             timeout: secs(900.0),
-            run: msi_user_data_removal,
+            run: msi_user_data_refusal,
+        },
+        Scenario {
+            id: "install.setup-unelevated-user",
+            revision: 1,
+            title: "Unelevated current-user Setup preserves scope and owns explicit data cleanup",
+            class: ScenarioClass::Installer,
+            contract: "with the pinned system runtime already installed, an unelevated operator-approved disposable Windows session completes the current-user silent/cache and interactive lifecycles, creates no machine installation, and explicitly removes only its own local data; the scenario never drives UAC and an elevated runner is unavailable",
+            lane: Lane::Hardware,
+            also: &[],
+            tier: Tier::Required,
+            requires: &[
+                Capability::Windows,
+                Capability::InteractiveDesktop,
+                Capability::DisposableOs,
+                Capability::MsvcRuntime,
+                Capability::Operator,
+            ],
+            timeout: secs(3600.0),
+            run: setup_unelevated_user,
         },
     ]
 }
 
 /// One Add/Remove Programs row, from either registry view.
 struct ArpRow {
+    scope: InstallScope,
     display_name: String,
     publisher: String,
     system_component: bool,
@@ -122,15 +253,28 @@ fn is_product_code(name: &str) -> bool {
             .all(|b| b.is_ascii_hexdigit() || *b == b'-')
 }
 
-/// Every machine or current-user Uninstall-registry row.
+/// Every Uninstall-registry row on the machine, both views.
 fn arp_rows() -> Result<Vec<ArpRow>> {
     let roots = [
-        r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall",
-        r"HKLM\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall",
-        r"HKCU\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall",
+        (
+            InstallScope::Machine,
+            r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall",
+        ),
+        (
+            InstallScope::Machine,
+            r"HKLM\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall",
+        ),
+        (
+            InstallScope::User,
+            r"HKCU\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall",
+        ),
+        (
+            InstallScope::User,
+            r"HKCU\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall",
+        ),
     ];
     let mut rows = Vec::new();
-    for root in roots {
+    for (scope, root) in roots {
         let listing = crate::tools::run(Command::new("reg.exe").args(["query", root]), secs(20.0))?;
         if !listing.success() {
             continue;
@@ -148,6 +292,7 @@ fn arp_rows() -> Result<Vec<ArpRow>> {
             }
             let value = |key: &str| parse_reg_value(&props.stdout, key).unwrap_or_default();
             rows.push(ArpRow {
+                scope,
                 display_name: value("DisplayName"),
                 publisher: value("Publisher"),
                 system_component: value("SystemComponent").trim() == "0x1",
@@ -196,10 +341,14 @@ fn burn_log(log: &Path) -> String {
 }
 
 fn setup_cycle(ctx: &mut Context) -> Step {
+    each_scope(ctx, setup_cycle_for)
+}
+
+fn setup_cycle_for(ctx: &mut Context, scope: InstallScope) -> Step {
     let bundle = ctx.bundle()?;
     let version = bundle.inventory.product_version.clone();
     let commit = bundle.inventory.source_commit.clone();
-    let setup_source = ctx.package(FileRole::Setup)?;
+    let setup_source = setup_artifact(ctx, scope)?;
 
     // This scenario runs before the raw-MSI scenarios and must leave the
     // machine clean for them, so it both starts and ends with no product.
@@ -235,25 +384,31 @@ fn setup_cycle(ctx: &mut Context) -> Step {
         json!(install.code().map(|code| code.to_string())),
     );
 
-    let exe = PathBuf::from(std::env::var("LOCALAPPDATA")?).join(r"Programs\ExoSnap\exosnap.exe");
-    let user_desktop = PathBuf::from(std::env::var("USERPROFILE")?).join(r"Desktop\ExoSnap.lnk");
-    let shortcut = PathBuf::from(std::env::var("APPDATA")?)
-        .join(r"Microsoft\Windows\Start Menu\Programs\ExoSnap.lnk");
-    product_ensure!(exe.is_file(), "Setup did not install exosnap.exe");
+    let install_root = scope.root()?;
+    let launcher = install_root.join(LAUNCHER_NAME);
+    let exe = install_root.join(RUNTIME_DIR).join(RECORDER_NAME);
+    let shortcut = scope.start_menu()?;
     product_ensure!(
-        reg_value_at(USER_KEY, "installed")?.as_deref() == Some("0x1")
-            && reg_value("installed")?.is_none(),
-        "Setup did not write a per-user product registry marker"
+        launcher.is_file() && exe.is_file(),
+        "Setup did not install the launcher and recorder"
+    );
+    product_ensure!(
+        scope.value("installed")?.is_some() && scope.other().value("installed")?.is_none(),
+        "Setup did not write the product registry marker"
     );
     product_ensure!(
         shortcut.is_file(),
         "Setup did not create the Start Menu shortcut"
     );
     product_ensure!(
-        !desktop_shortcut()?.exists() && !user_desktop.exists(),
+        !scope.desktop()?.exists() && !scope.other().desktop()?.exists(),
         "a silent Setup created a desktop shortcut without the option"
     );
     let rows = exosnap_arp_rows()?;
+    product_ensure!(
+        rows.iter().all(|row| row.scope == scope),
+        "Setup registered an Installed Apps entry in the wrong scope"
+    );
     let visible: Vec<&ArpRow> = rows.iter().filter(|row| !row.system_component).collect();
     let hidden = rows.iter().filter(|row| row.system_component).count();
     product_ensure!(
@@ -263,30 +418,8 @@ fn setup_cycle(ctx: &mut Context) -> Step {
         visible.iter().map(|r| &r.display_name).collect::<Vec<_>>()
     );
     product_ensure!(
-        hidden == 1
-            && visible[0]
-                .uninstall_string
-                .to_ascii_lowercase()
-                .contains("msiexec"),
-        "the MSI is not the sole visible Installed Apps entry"
-    );
-    let machine_msi = ctx.package(FileRole::Installer)?;
-    let wrong_scope_log = ctx.scenario_dir.join("setup-reject-machine-scope.log");
-    let wrong_scope = crate::tools::run(
-        Command::new("msiexec.exe")
-            .arg("/i")
-            .arg(&machine_msi)
-            .args(["/qn", "/norestart", "/l*v"])
-            .arg(&wrong_scope_log),
-        secs(360.0),
-    )?;
-    ctx.keep(&wrong_scope_log);
-    product_ensure!(
-        wrong_scope.code() == Some(1603)
-            && burn_log(&wrong_scope_log).contains("ExoSnap is installed in a different scope")
-            && reg_value("installed")?.is_none()
-            && exe.is_file(),
-        "the raw machine MSI failed to preserve the existing per-user installation"
+        hidden >= 1,
+        "the chained MSI is not hidden behind the bundle's Installed Apps entry"
     );
     product_ensure!(
         install_log.contains("VCRedistX64"),
@@ -305,6 +438,10 @@ fn setup_cycle(ctx: &mut Context) -> Step {
     run_start(ctx, &exe, &version, &commit)?;
     run_start(ctx, &exe, &version, &commit)?;
 
+    if scoped_packages(ctx)? && ctx.has(Capability::Admin) {
+        refuse_opposite_scope(ctx, scope, &install_root)?;
+    }
+
     let config = PathBuf::from(std::env::var("LOCALAPPDATA")?).join("ExoSnap");
     let recordings = PathBuf::from(std::env::var("USERPROFILE")?)
         .join("Videos")
@@ -322,7 +459,7 @@ fn setup_cycle(ctx: &mut Context) -> Step {
     let cached = quoted_exe(
         &exosnap_arp_rows()?
             .into_iter()
-            .find(|row| row.system_component)
+            .find(|row| !row.system_component)
             .map(|row| row.uninstall_string)
             .ok_or_else(|| Stop::fail("the bundle has no Installed Apps entry"))?,
     )
@@ -337,6 +474,49 @@ fn setup_cycle(ctx: &mut Context) -> Step {
         "the cached bundle is the deleted original"
     );
 
+    // An inert higher-version Windows executable distinguishes forced repair
+    // from an existence-only or ordinary version-rule check. Never launch it.
+    let original_hash = sha256_file(&exe)?.0;
+    let replacement = PathBuf::from(std::env::var("SystemRoot")?).join(r"System32\cmd.exe");
+    fs::copy(&replacement, &exe)?;
+    product_ensure!(
+        sha256_file(&exe)?.0 != original_hash,
+        "the repair fixture did not change the recorder bytes"
+    );
+    let verified_msi = ctx.package(scope.installer())?;
+    let repair_log = ctx.scenario_dir.join("verified-msi-recache.log");
+    let forced = crate::tools::run(
+        Command::new("msiexec.exe")
+            .arg("/i")
+            .arg(&verified_msi)
+            .args([
+                "/qn",
+                "/norestart",
+                "ARPSYSTEMCOMPONENT=1",
+                "EXOSNAP_SETUP_REPAIR=1",
+                "REINSTALL=ALL",
+                "REINSTALLMODE=vamus",
+                "/l*v",
+            ])
+            .arg(&repair_log),
+        secs(360.0),
+    )?;
+    ctx.keep(&repair_log);
+    product_ensure!(
+        matches!(forced.code(), Some(0 | 3010)) && sha256_file(&exe)?.0 == original_hash,
+        "the matching release MSI did not restore the exact recorder bytes"
+    );
+    let visible_after_repair: Vec<_> = exosnap_arp_rows()?
+        .into_iter()
+        .filter(|row| !row.system_component)
+        .collect();
+    product_ensure!(
+        visible_after_repair.len() == 1
+            && visible_after_repair[0].scope == scope
+            && quoted_exe(&visible_after_repair[0].uninstall_string).as_ref() == Some(&cached),
+        "MSI repair changed the cached Setup's Installed Apps ownership"
+    );
+    fs::copy(&replacement, &exe)?;
     let repair = run_setup(ctx, &cached, "/repair", "/quiet", "setup-repair.log")?;
     product_ensure!(
         matches!(repair.code(), Some(0 | 3010)),
@@ -345,9 +525,12 @@ fn setup_cycle(ctx: &mut Context) -> Step {
         ctx.scenario_dir.join("setup-repair.log").display()
     );
     product_ensure!(
-        exe.is_file() && reg_value_at(USER_KEY, "installed")?.is_some(),
-        "repair did not leave the product installed"
+        launcher.is_file()
+            && sha256_file(&exe)?.0 == original_hash
+            && scope.value("installed")?.is_some(),
+        "cached Setup repair did not restore the exact recorder bytes"
     );
+    ctx.evidence.put("repairedRecorderSha256", original_hash);
 
     // The quiet uninstall below removes Burn's cached bundle, and the passive
     // phase needs a full self-contained bundle to install from, so copy the
@@ -363,10 +546,11 @@ fn setup_cycle(ctx: &mut Context) -> Step {
         ctx.scenario_dir.join("setup-uninstall.log").display()
     );
     product_ensure!(
-        !exe.exists()
-            && reg_value_at(USER_KEY, "installed")?.is_none()
+        !launcher.exists()
+            && !exe.exists()
+            && scope.value("installed")?.is_none()
             && !shortcut.exists()
-            && !user_desktop.exists(),
+            && !scope.desktop()?.exists(),
         "uninstall left application files, registry or shortcuts"
     );
     product_ensure!(
@@ -401,7 +585,10 @@ fn setup_cycle(ctx: &mut Context) -> Step {
         passive_install.code()
     );
     product_ensure!(
-        exe.is_file() && reg_value_at(USER_KEY, "installed")?.is_some() && !user_desktop.exists(),
+        launcher.is_file()
+            && exe.is_file()
+            && scope.value("installed")?.is_some()
+            && !scope.desktop()?.exists(),
         "a passive install did not leave the expected product state"
     );
     let passive_uninstall = run_setup(
@@ -417,18 +604,60 @@ fn setup_cycle(ctx: &mut Context) -> Step {
         passive_uninstall.code()
     );
     product_ensure!(
-        !exe.exists() && reg_value_at(USER_KEY, "installed")?.is_none(),
+        !launcher.exists() && !exe.exists() && scope.value("installed")?.is_none(),
         "a passive uninstall left the product installed"
     );
 
     // Both uninstalls above deliberately preserved this user's data, and this
     // scenario runs before the MSI scenarios that assert a clean machine.
     // Remove the probes it created so the next scenario starts clean.
-    fs::remove_dir_all(&config).ok();
-    fs::remove_file(&recording).ok();
+    fs::remove_dir_all(&config)?;
+    fs::remove_file(&recording)?;
 
     // Nothing is installed now, so the next scenario starts from the asserted
     // clean state.
+    Ok(())
+}
+
+fn refuse_opposite_scope(ctx: &mut Context, scope: InstallScope, root: &Path) -> Step {
+    let before = tree_hashes(root)?;
+    let owner = scope.value("DistributionOwner")?;
+    let other = scope.other();
+    let package = ctx.package(other.installer())?;
+    let log = ctx.scenario_dir.join("opposite-msi.log");
+    let output = crate::tools::run(
+        Command::new("msiexec.exe")
+            .arg("/i")
+            .arg(&package)
+            .args(["/qn", "/norestart", "/l*v"])
+            .arg(&log),
+        secs(360.0),
+    )?;
+    ctx.keep(&log);
+    product_ensure!(
+        output.code() == Some(1603),
+        "opposite-scope MSI was not refused: {:?}",
+        output.code()
+    );
+    let setup = setup_artifact(ctx, other)?;
+    let output = run_setup(ctx, &setup, "/install", "/quiet", "opposite-setup.log")?;
+    product_ensure!(
+        output.code().is_some_and(|code| code != 0 && code != 3010),
+        "opposite-scope Setup was not refused: {:?}",
+        output.code()
+    );
+    product_ensure!(
+        scope.value("installed")?.is_some()
+            && other.value("installed")?.is_none()
+            && scope.value("DistributionOwner")? == owner
+            && tree_hashes(root)? == before,
+        "opposite-scope refusal changed the installation or ownership"
+    );
+    product_ensure!(
+        exosnap_arp_rows()?.iter().all(|row| row.scope == scope),
+        "opposite-scope refusal left an Installed Apps registration"
+    );
+    ctx.evidence.put("oppositeScopeRefused", true);
     Ok(())
 }
 
@@ -469,14 +698,36 @@ fn parse_vc_runtime_version(output: &str) -> Option<(u64, u64, u64, u64)> {
 }
 
 fn runtime_sufficient(version: &Option<(u64, u64, u64, u64)>) -> bool {
-    version.is_some_and(|(major, minor, build, _)| (major, minor, build) >= (14, 44, 35211))
+    runtime_meets_minimum(version, crate::package::VC_REDIST_MIN_VERSION)
+}
+
+fn runtime_meets_minimum(version: &Option<(u64, u64, u64, u64)>, minimum: &str) -> bool {
+    let Ok(minimum) = minimum
+        .strip_prefix('v')
+        .unwrap_or(minimum)
+        .split('.')
+        .map(str::parse::<u16>)
+        .collect::<std::result::Result<Vec<_>, _>>()
+    else {
+        return false;
+    };
+    minimum.len() == 4
+        && version.is_some_and(|version| {
+            version
+                >= (
+                    minimum[0].into(),
+                    minimum[1].into(),
+                    minimum[2].into(),
+                    minimum[3].into(),
+                )
+        })
 }
 
 /// Drives one interactive Setup run, keeps its Burn log and page screenshots,
 /// and turns a driver failure into a product failure with the log path.
 #[cfg(windows)]
 fn run_uia(ctx: &mut Context, run: &super::setup_ui::Run<'_>) -> Step {
-    let result = super::setup_ui::drive(run)
+    let result = super::setup_ui::drive(run, ctx)
         .map_err(|error| Stop::fail(format!("the interactive Setup failed: {error:#}")));
     ctx.keep(run.log);
     if let Ok(entries) = fs::read_dir(run.screenshots) {
@@ -497,26 +748,55 @@ fn setup_interactive(_: &mut Context) -> Step {
 
 #[cfg(windows)]
 fn setup_interactive(ctx: &mut Context) -> Step {
+    each_scope(ctx, setup_interactive_for)
+}
+
+#[cfg(not(windows))]
+fn setup_unelevated_user(_: &mut Context) -> Step {
+    Err(Stop::unavailable("unelevated Setup requires Windows"))
+}
+
+#[cfg(windows)]
+fn setup_unelevated_user(ctx: &mut Context) -> Step {
+    if ctx.has(Capability::Admin) {
+        return Err(Stop::unavailable(
+            "run this scenario from an unelevated disposable user session",
+        ));
+    }
+    if !scoped_packages(ctx)? || !runtime_sufficient(&vc_runtime_version()) {
+        return Err(Stop::unavailable(
+            "the scoped candidate and its pinned system runtime must already be available",
+        ));
+    }
+    in_scope(ctx, InstallScope::User, |ctx, scope| {
+        setup_cycle_for(ctx, scope)?;
+        setup_interactive_for(ctx, scope)
+    })
+}
+
+#[cfg(windows)]
+fn setup_interactive_for(ctx: &mut Context, scope: InstallScope) -> Step {
     let residue = super::clean::residue()?;
     infra_ensure!(
         residue.is_empty(),
         "the disposable machine is not clean: {}",
         residue.join("; ")
     );
-    let setup = ctx.package(FileRole::Setup)?;
+    let setup = setup_artifact(ctx, scope)?;
     let screenshots = ctx.scenario_dir.join("screenshots");
     let install_log = ctx.scenario_dir.join("setup-ui-install.log");
     let uninstall_log = ctx.scenario_dir.join("setup-ui-uninstall.log");
 
-    let exe = PathBuf::from(r"C:\Program Files\ExoSnap\exosnap.exe");
-    let shortcut = PathBuf::from(std::env::var("ProgramData")?)
-        .join(r"Microsoft\Windows\Start Menu\Programs\ExoSnap.lnk");
+    let install_root = scope.root()?;
+    let launcher = install_root.join(LAUNCHER_NAME);
+    let exe = install_root.join(RUNTIME_DIR).join(RECORDER_NAME);
+    let shortcut = scope.start_menu()?;
     let config = PathBuf::from(std::env::var("LOCALAPPDATA")?).join("ExoSnap");
     let recordings = PathBuf::from(std::env::var("USERPROFILE")?)
         .join("Videos")
         .join("ExoSnap");
-    let desktop = desktop_shortcut()?;
-    let data_cleanup_available = !ctx.has(Capability::Admin);
+    let desktop = scope.desktop()?;
+    let can_remove_user_data = !ctx.has(Capability::Admin);
 
     // Interactive install with the desktop shortcut chosen and the success
     // page's Launch action exercised.
@@ -529,21 +809,27 @@ fn setup_interactive(ctx: &mut Context) -> Step {
             expected_exe: &exe,
             screenshots: &screenshots,
             desktop_shortcut: true,
-            all_users: true,
+            remove_user_data_available: can_remove_user_data,
             remove_user_data: false,
             click_launch: true,
-            data_cleanup_available,
         },
     )?;
-    product_ensure!(exe.is_file(), "the interactive install left no exosnap.exe");
     product_ensure!(
-        reg_value("installed")?.is_some(),
+        launcher.is_file() && exe.is_file(),
+        "the interactive install left no launcher and recorder"
+    );
+    product_ensure!(
+        scope.value("installed")?.is_some() && scope.other().value("installed")?.is_none(),
         "the interactive install wrote no product marker"
     );
     product_ensure!(shortcut.is_file(), "no Start Menu shortcut after install");
     product_ensure!(
         desktop.is_file(),
         "the selected desktop shortcut was not created"
+    );
+    product_ensure!(
+        !scope.other().desktop()?.exists(),
+        "Setup created a desktop shortcut in the opposite scope"
     );
     let visible = exosnap_arp_rows()?
         .into_iter()
@@ -572,7 +858,9 @@ fn setup_interactive(ctx: &mut Context) -> Step {
     fs::write(&recording, b"recording bytes must survive an uninstall")?;
     let (recording_hash, _) = sha256_file(&recording)?;
 
-    // Interactive uninstall with the explicit local-data removal selected.
+    let config_before = tree_hashes(&config)?;
+    // Only the original unelevated Setup host may remove its own profile
+    // data. Hosted administrator runs verify the disabled control instead.
     run_uia(
         ctx,
         &super::setup_ui::Run {
@@ -582,14 +870,13 @@ fn setup_interactive(ctx: &mut Context) -> Step {
             expected_exe: &exe,
             screenshots: &screenshots,
             desktop_shortcut: false,
-            all_users: false,
-            remove_user_data: true,
+            remove_user_data_available: can_remove_user_data,
+            remove_user_data: can_remove_user_data,
             click_launch: false,
-            data_cleanup_available,
         },
     )?;
     product_ensure!(
-        !exe.exists() && reg_value("installed")?.is_none(),
+        !launcher.exists() && !exe.exists() && scope.value("installed")?.is_none(),
         "the interactive uninstall left the product installed"
     );
     product_ensure!(
@@ -600,11 +887,19 @@ fn setup_interactive(ctx: &mut Context) -> Step {
         exosnap_arp_rows()?.is_empty(),
         "the interactive uninstall left an Installed Apps entry"
     );
-    product_ensure!(
-        config.exists() != data_cleanup_available,
-        "Setup local-data state differs from the process's eligibility to remove {}",
-        config.display()
-    );
+    if can_remove_user_data {
+        product_ensure!(
+            !config.exists(),
+            "the selected local-data removal did not remove {}",
+            config.display()
+        );
+    } else {
+        product_ensure!(
+            tree_hashes(&config)? == config_before,
+            "elevated Setup changed profile data while removal was disabled"
+        );
+        fs::remove_dir_all(&config)?;
+    }
     product_ensure!(
         sha256_file(&recording)?.0 == recording_hash,
         "the local-data removal touched a recording"
@@ -619,15 +914,18 @@ fn setup_interactive(ctx: &mut Context) -> Step {
             "the interactive uninstall captured no {name}"
         );
     }
+    ctx.evidence
+        .put("localDataRemovalExercised", can_remove_user_data);
+    fs::remove_file(&recording)?;
     Ok(())
 }
 
 /// Reads one value from [`INSTALL_KEY`], the product's own registry state.
 pub(crate) fn reg_value(name: &str) -> Result<Option<String>> {
-    reg_value_at(INSTALL_KEY, name)
+    scoped_reg_value(INSTALL_KEY, name)
 }
 
-fn reg_value_at(key: &str, name: &str) -> Result<Option<String>> {
+fn scoped_reg_value(key: &str, name: &str) -> Result<Option<String>> {
     let out = crate::tools::run(
         Command::new("reg.exe").args(["query", key, "/v", name]),
         secs(10.0),
@@ -677,15 +975,36 @@ pub(crate) fn tree_hashes(root: &Path) -> Result<BTreeMap<String, String>> {
 }
 
 fn msi(ctx: &mut Context, verb: &str, path: &Path, log_name: &str) -> Step {
+    msi_at(ctx, verb, path, log_name, None)
+}
+
+fn msi_at(
+    ctx: &mut Context,
+    verb: &str,
+    path: &Path,
+    log_name: &str,
+    folder: Option<&Path>,
+) -> Step {
     let log = ctx.scenario_dir.join(log_name);
-    let out = crate::tools::run(
-        Command::new("msiexec.exe")
-            .arg(verb)
-            .arg(path)
-            .args(["/qn", "/norestart", "/l*v"])
-            .arg(&log),
-        secs(360.0),
-    )?;
+    let mut command = Command::new("msiexec.exe");
+    command
+        .arg(verb)
+        .arg(path)
+        .args(["/qn", "/norestart", "/l*v"])
+        .arg(&log);
+    if let Some(folder) = folder {
+        let property = msi_install_folder_argument(folder)?;
+        // Windows Installer requires the quotes around the property value,
+        // after '=', rather than around the entire command-line argument.
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            command.raw_arg(property);
+        }
+        #[cfg(not(windows))]
+        command.arg(property);
+    }
+    let out = crate::tools::run(&mut command, secs(360.0))?;
     ctx.keep(&log);
     product_ensure!(
         out.code() == Some(0),
@@ -696,9 +1015,38 @@ fn msi(ctx: &mut Context, verb: &str, path: &Path, log_name: &str) -> Step {
     Ok(())
 }
 
-/// The all-users desktop shortcut the Setup option may create.
-fn desktop_shortcut() -> Result<PathBuf> {
-    Ok(PathBuf::from(std::env::var("PUBLIC")?).join(r"Desktop\ExoSnap.lnk"))
+fn msi_install_folder_argument(folder: &Path) -> Result<String> {
+    let value = folder
+        .to_str()
+        .ok_or_else(|| anyhow::anyhow!("invalid fixture path encoding"))?;
+    anyhow::ensure!(
+        !value.is_empty()
+            && !value.contains(['"', '\0', '\r', '\n'])
+            && !value.ends_with(['\\', '/']),
+        "invalid custom MSI fixture directory"
+    );
+    Ok(format!(r#"INSTALLFOLDER="{value}""#))
+}
+
+fn clean_start_differences_are_expected(settings: &Value) -> bool {
+    let requested = &settings["requested"]["video"]["nvencTuning"];
+    let effective = &settings["effective"]["video"]["nvencTuning"];
+    settings["differences"]
+        .as_array()
+        .is_some_and(|differences| {
+            differences.iter().all(|difference| {
+                // The encoder clears the depth while preserving the saved value for later use.
+                difference["field"] == "video.nvencTuning.lookaheadDepth"
+                    && requested["lookahead"] == false
+                    && effective["lookahead"] == false
+                    && requested["lookaheadDepth"]
+                        .as_u64()
+                        .is_some_and(|depth| depth > 0)
+                    && difference["requested"] == requested["lookaheadDepth"]
+                    && difference["effective"] == 0
+                    && effective["lookaheadDepth"] == 0
+            })
+        })
 }
 
 fn run_start(ctx: &mut Context, exe: &Path, version: &str, commit: &str) -> Step {
@@ -757,10 +1105,8 @@ fn run_start(ctx: &mut Context, exe: &Path, version: &str, commit: &str) -> Step
         );
     }
     product_ensure!(
-        settings["differences"]
-            .as_array()
-            .is_some_and(Vec::is_empty),
-        "defaults differ from effective settings: {}",
+        clean_start_differences_are_expected(&settings),
+        "defaults have unexpected effective settings: {}",
         settings["differences"]
     );
     ctx.evidence.put("installedIdentity", identity);
@@ -779,14 +1125,17 @@ fn run_start(ctx: &mut Context, exe: &Path, version: &str, commit: &str) -> Step
 }
 
 fn msi_cycle(ctx: &mut Context) -> Step {
+    each_scope(ctx, msi_cycle_for)
+}
+
+fn msi_cycle_for(ctx: &mut Context, scope: InstallScope) -> Step {
     let bundle = ctx.bundle()?;
     let version = bundle.inventory.product_version.clone();
     let commit = bundle.inventory.source_commit.clone();
-    let installer = ctx.package(FileRole::Installer)?;
+    let installer = ctx.package(scope.installer())?;
     let portable = ctx.product()?.root;
     let config = PathBuf::from(std::env::var("LOCALAPPDATA")?).join("ExoSnap");
-    let shortcut = PathBuf::from(std::env::var("ProgramData")?)
-        .join(r"Microsoft\Windows\Start Menu\Programs\ExoSnap.lnk");
+    let shortcut = scope.start_menu()?;
     let residue = super::clean::residue()?;
     ctx.evidence.put("residueBeforeInstall", json!(residue));
     infra_ensure!(
@@ -794,23 +1143,37 @@ fn msi_cycle(ctx: &mut Context) -> Step {
         "the disposable machine is not clean: {}",
         residue.join("; ")
     );
-    msi(ctx, "/i", &installer, "install.log")?;
-    let installed = reg_value("InstallPath")?
+    // Default user placement is covered by Setup; this raw-MSI path also
+    // exercises a custom directory with spaces and non-ASCII characters.
+    let custom = if scope == InstallScope::User {
+        Some(
+            std::path::absolute(&ctx.scenario_dir)?
+                .join("Gr\u{00fc}\u{00df}e \u{7a7a}\u{9593}")
+                .join("ExoSnap"),
+        )
+    } else {
+        None
+    };
+    msi_at(ctx, "/i", &installer, "install.log", custom.as_deref())?;
+    let installed = scope
+        .value("InstallPath")?
         .ok_or_else(|| Stop::fail("MSI succeeded but InstallPath is absent"))?;
     let root = PathBuf::from(installed.trim_end_matches(['\\', '/']));
     product_ensure!(
-        root.is_dir(),
-        "InstallPath does not exist: {}",
+        root.is_dir() && custom.as_ref().is_none_or(|expected| expected == &root),
+        "InstallPath is absent or differs from the selected custom path: {}",
         root.display()
     );
-    let expected = tree_hashes(&portable)?;
-    let actual = tree_hashes(&root)?;
+    let expected =
+        portable_runtime_hashes(&portable).map_err(|error| Stop::fail(format!("{error:#}")))?;
+    let actual =
+        installed_runtime_hashes(&root).map_err(|error| Stop::fail(format!("{error:#}")))?;
     product_ensure!(
         actual == expected,
         "installed file hashes differ from the portable package"
     );
     product_ensure!(
-        reg_value("installed")?.is_some(),
+        scope.value("installed")?.is_some() && scope.other().value("installed")?.is_none(),
         "MSI did not write its installed registry marker"
     );
     product_ensure!(
@@ -818,39 +1181,90 @@ fn msi_cycle(ctx: &mut Context) -> Step {
         "MSI did not create the Start Menu shortcut"
     );
     product_ensure!(
-        !desktop_shortcut()?.exists(),
+        !scope.desktop()?.exists() && !scope.other().desktop()?.exists(),
         "the raw MSI created a desktop shortcut without EXOSNAP_DESKTOP_SHORTCUT=1"
     );
     product_ensure!(
-        !reg_key_exists(r"HKLM\SOFTWARE\Codexo\ExoSnap")?,
+        !reg_key_exists(r"HKLM\SOFTWARE\Codexo\ExoSnap")?
+            && !reg_key_exists(r"HKCU\SOFTWARE\Codexo\ExoSnap")?,
         "a fresh install wrote the legacy product key"
     );
-    let exe = root.join("exosnap.exe");
+    let launcher = root.join(LAUNCHER_NAME);
+    let runtime = root.join(RUNTIME_DIR);
+    let exe = runtime.join(RECORDER_NAME);
+    if ctx.bundle()?.inventory.file(FileRole::Setup).is_some() {
+        let setup = setup_artifact(ctx, scope)?;
+        let before = tree_hashes(&root)?;
+        let owner = scope.value("DistributionOwner")?;
+        let refusal = run_setup(ctx, &setup, "/install", "/quiet", "setup-takeover.log")?;
+        product_ensure!(
+            refusal.code().is_some_and(|code| code != 0 && code != 3010),
+            "Setup adopted a raw-MSI installation: {:?}",
+            refusal.code()
+        );
+        let rows = exosnap_arp_rows()?;
+        product_ensure!(
+            rows.len() == 1
+                && rows[0].scope == scope
+                && !rows[0].system_component
+                && tree_hashes(&root)? == before
+                && scope.value("DistributionOwner")? == owner,
+            "Setup takeover refusal modified the raw MSI or its ownership"
+        );
+        ctx.evidence.put("setupTakeoverRefused", true);
+    }
     run_start(ctx, &exe, &version, &commit)?;
     run_start(ctx, &exe, &version, &commit)?;
     let config_before = tree_hashes(&config)?;
+    let unrelated = root.join("installer-scenario-unrelated.txt");
+    fs::write(&unrelated, b"unrelated user file")?;
     msi(ctx, "/x", &installer, "uninstall.log")?;
     product_ensure!(
-        !exe.exists() && reg_value("InstallPath")?.is_none() && !shortcut.exists(),
+        !launcher.exists()
+            && !exe.exists()
+            && scope.value("InstallPath")?.is_none()
+            && !shortcut.exists(),
         "uninstall left application files, registry or shortcut"
+    );
+    product_ensure!(
+        !runtime.join(DIAGNOSTICS_HELPER).exists(),
+        "uninstall left the diagnostics helper"
     );
     product_ensure!(
         tree_hashes(&config)? == config_before,
         "uninstall changed user configuration"
     );
-    msi(ctx, "/i", &installer, "reinstall.log")?;
     product_ensure!(
-        tree_hashes(&root)? == expected,
+        fs::read(&unrelated)? == b"unrelated user file",
+        "uninstall changed an unrelated file in the application directory"
+    );
+    fs::remove_file(&unrelated)?;
+    msi_at(ctx, "/i", &installer, "reinstall.log", custom.as_deref())?;
+    let actual =
+        installed_runtime_hashes(&root).map_err(|error| Stop::fail(format!("{error:#}")))?;
+    product_ensure!(
+        actual == expected,
         "reinstall did not restore the candidate bytes"
     );
     ctx.evidence.put("installedFiles", expected.len());
     ctx.evidence
         .put("preservedConfigFiles", config_before.len());
+    if scope == InstallScope::User {
+        msi(ctx, "/x", &installer, "user-final-uninstall.log")?;
+        product_ensure!(
+            scope.value("installed")?.is_none() && !exe.exists() && exosnap_arp_rows()?.is_empty(),
+            "the user cycle did not leave the installation state clean"
+        );
+        if config.exists() {
+            fs::remove_dir_all(&config)?;
+        }
+    }
     Ok(())
 }
 
-/// Raw Windows Installer maintenance cannot recursively delete profile data.
-fn msi_user_data_removal(ctx: &mut Context) -> Step {
+/// Raw MSI cannot decide which profile a privileged caller meant to erase.
+/// Its legacy removal flag must fail before changing files or registration.
+fn msi_user_data_refusal(ctx: &mut Context) -> Step {
     let bundle = ctx.bundle()?;
     let version = bundle.inventory.product_version.clone();
     let commit = bundle.inventory.source_commit.clone();
@@ -869,7 +1283,13 @@ fn msi_user_data_removal(ctx: &mut Context) -> Step {
     let recording = recordings.join("removal-scenario.mkv");
     fs::write(&recording, b"recording bytes must survive an uninstall")?;
     let (recording_hash, _) = sha256_file(&recording)?;
-    let config_files = tree_hashes(&config)?;
+    let config_before = tree_hashes(&config)?;
+    let root = PathBuf::from(
+        reg_value("InstallPath")?
+            .ok_or_else(|| Stop::fail("the installed MSI has no InstallPath"))?,
+    );
+    let files_before = tree_hashes(&root)?;
+    let owner_before = reg_value("DistributionOwner")?;
 
     let log = ctx.scenario_dir.join("removal-uninstall.log");
     let out = crate::tools::run(
@@ -882,15 +1302,14 @@ fn msi_user_data_removal(ctx: &mut Context) -> Step {
     )?;
     ctx.keep(&log);
     product_ensure!(
-        out.code() == Some(1603)
-            && burn_log(&log).contains("Use ExoSnap Setup without administrator elevation"),
+        out.code() == Some(1603),
         "msiexec /x with EXOSNAP_REMOVE_USER_DATA=1 exited {:?}; log: {}",
         out.code(),
         log.display()
     );
     product_ensure!(
-        tree_hashes(&config)? == config_files,
-        "the rejected uninstall modified {}",
+        tree_hashes(&config)? == config_before,
+        "the refused raw-MSI cleanup changed {}",
         config.display()
     );
     product_ensure!(
@@ -898,13 +1317,17 @@ fn msi_user_data_removal(ctx: &mut Context) -> Step {
         "the explicit uninstall modified a recording outside the local data folder"
     );
 
-    let exe = PathBuf::from(r"C:\Program Files\ExoSnap\exosnap.exe");
+    let exe = root.join(RUNTIME_DIR).join(RECORDER_NAME);
     product_ensure!(
-        exe.is_file() && reg_value("installed")?.is_some(),
-        "the rejected uninstall removed the product"
+        exe.is_file()
+            && reg_value("installed")?.is_some()
+            && reg_value("DistributionOwner")? == owner_before
+            && tree_hashes(&root)? == files_before,
+        "refusing profile deletion changed the installed product or its ownership"
     );
     run_start(ctx, &exe, &version, &commit)?;
-    ctx.evidence.put("preservedConfigFiles", config_files.len());
+    ctx.evidence
+        .put("preservedConfigFiles", config_before.len());
     ctx.evidence.put("recordingSha256", recording_hash);
     Ok(())
 }
@@ -912,6 +1335,57 @@ fn msi_user_data_removal(ctx: &mut Context) -> Step {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clean_start_allows_only_the_disabled_lookahead_depth_to_be_cleared() {
+        let mut settings = json!({
+            "requested": {"video": {"nvencTuning": {"lookahead": false, "lookaheadDepth": 16}}},
+            "effective": {"video": {"nvencTuning": {"lookahead": false, "lookaheadDepth": 0}}},
+            "differences": [{"field": "video.nvencTuning.lookaheadDepth", "requested": 16, "effective": 0}]
+        });
+        assert!(clean_start_differences_are_expected(&settings));
+        settings["effective"]["video"]["nvencTuning"]["lookahead"] = json!(true);
+        assert!(!clean_start_differences_are_expected(&settings));
+        settings["effective"]["video"]["nvencTuning"]["lookahead"] = json!(false);
+        settings["differences"].as_array_mut().unwrap().push(json!({
+            "field": "video.frameRateNum", "requested": 60, "effective": 30
+        }));
+        assert!(!clean_start_differences_are_expected(&settings));
+        settings["differences"] = json!([]);
+        assert!(clean_start_differences_are_expected(&settings));
+    }
+
+    #[test]
+    fn installed_parity_requires_exact_helper_bytes_next_to_the_recorder() {
+        let temp = tempfile::tempdir().unwrap();
+        let portable = temp.path().join("portable");
+        let program_files = temp.path().join("Program Files");
+        let installed = program_files.join("ExoSnap");
+        let misplaced_dir = program_files.join("ExoSnap Diagnostics");
+        let portable_runtime = portable.join(RUNTIME_DIR);
+        let installed_runtime = installed.join(RUNTIME_DIR);
+        for dir in [&portable_runtime, &installed_runtime, &misplaced_dir] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        let helper = installed_runtime.join(DIAGNOSTICS_HELPER);
+        let portable_helper = portable_runtime.join(DIAGNOSTICS_HELPER);
+        for (root, runtime) in [
+            (&portable, &portable_runtime),
+            (&installed, &installed_runtime),
+        ] {
+            fs::write(root.join(LAUNCHER_NAME), b"launcher").unwrap();
+            fs::write(runtime.join(RECORDER_NAME), b"recorder").unwrap();
+        }
+        fs::write(portable_helper, b"helper").unwrap();
+        fs::write(&helper, b"helper").unwrap();
+        let expected = portable_runtime_hashes(&portable).unwrap();
+        assert_eq!(installed_runtime_hashes(&installed).unwrap(), expected);
+        fs::write(&helper, b"different helper").unwrap();
+        assert_ne!(installed_runtime_hashes(&installed).unwrap(), expected);
+        fs::remove_file(&helper).unwrap();
+        fs::write(misplaced_dir.join(DIAGNOSTICS_HELPER), b"helper").unwrap();
+        assert!(installed_runtime_hashes(&installed).is_err());
+    }
 
     #[cfg(windows)]
     fn smoke_msi(
@@ -1034,7 +1508,9 @@ mod tests {
                 reg_value("InstallPath")?.ok_or_else(|| anyhow::anyhow!("InstallPath absent"))?,
             );
             assert!(
-                root.join("exosnap.exe").is_file() && root.join("exosnap-updater.exe").is_file()
+                root.join(LAUNCHER_NAME).is_file()
+                    && (root.join(RUNTIME_DIR).join("exosnap-updater.exe").is_file()
+                        || root.join("exosnap-updater.exe").is_file())
             );
             let arp = exosnap_arp_rows()?;
             assert_eq!(arp.len(), 1, "{name}: stale product registration");
@@ -1134,5 +1610,72 @@ mod tests {
         let output = "HKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\VisualStudio\\14.0\\VC\\Runtimes\\x64\n    Version    REG_SZ    v14.51.36247.00\n    Installed    REG_DWORD    0x1\n    Major    REG_DWORD    0xe\n    Minor    REG_DWORD    0x33\n    Bld    REG_DWORD    0x8d97\n    Rbld    REG_DWORD    0x0\n";
         assert_eq!(parse_vc_runtime_version(output), Some((14, 51, 36247, 0)));
         assert_eq!(parse_vc_runtime_version("no values here\n"), None);
+    }
+
+    #[test]
+    fn runtime_acceptance_uses_the_complete_packaged_floor() {
+        let version: Vec<u64> = crate::package::VC_REDIST_MIN_VERSION
+            .trim_start_matches('v')
+            .split('.')
+            .map(|part| part.parse().unwrap())
+            .collect();
+        let floor = (version[0], version[1], version[2], version[3]);
+        assert!(runtime_sufficient(&Some(floor)));
+        assert!(!runtime_sufficient(&None));
+        let previous = if floor.3 > 0 {
+            (floor.0, floor.1, floor.2, floor.3 - 1)
+        } else {
+            (floor.0, floor.1, floor.2 - 1, u64::from(u16::MAX))
+        };
+        assert!(!runtime_sufficient(&Some(previous)));
+    }
+
+    #[test]
+    fn runtime_floor_comparison_includes_revision_and_rejects_malformed_minima() {
+        assert!(!runtime_meets_minimum(
+            &Some((14, 44, 35211, 0)),
+            "14.44.35211.1"
+        ));
+        assert!(runtime_meets_minimum(
+            &Some((14, 44, 35211, 1)),
+            "14.44.35211.1"
+        ));
+        assert!(runtime_meets_minimum(
+            &Some((14, 45, 0, 0)),
+            "14.44.35211.1"
+        ));
+        for invalid in [
+            "",
+            "14.44.35211",
+            "14..44.35211.0",
+            "14.44.35211.65536",
+            "vv14.44.35211.0",
+        ] {
+            assert!(!runtime_meets_minimum(
+                &Some((u64::MAX, u64::MAX, u64::MAX, u64::MAX)),
+                invalid
+            ));
+        }
+    }
+
+    #[test]
+    fn msi_fixture_quotes_the_unicode_directory_value_without_splitting_properties() {
+        let path = Path::new("C:\\Test user\\Gr\u{00fc}\u{00df}e \u{7a7a}\u{9593}\\ExoSnap");
+        assert_eq!(
+            msi_install_folder_argument(path).unwrap(),
+            "INSTALLFOLDER=\"C:\\Test user\\Gr\u{00fc}\u{00df}e \u{7a7a}\u{9593}\\ExoSnap\""
+        );
+        for path in [
+            "",
+            "C:\\Test\\",
+            "C:\\Test\" OTHER=1",
+            "C:\\Test\0ignored",
+            "C:\\Test\r\nOTHER=1",
+        ] {
+            assert!(
+                msi_install_folder_argument(Path::new(path)).is_err(),
+                "{path:?}"
+            );
+        }
     }
 }

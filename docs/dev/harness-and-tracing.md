@@ -31,8 +31,8 @@ The screenshot runner creates a real per-shot output directory and sets both `EX
 The standalone updater has its own deterministic render path, used by its tests and evidence: `exosnap-updater.exe --preview-state <idle|checking|available|ready|uptodate|cancelled|download|progress|verifying|success|amber|red|green|reboot|reinstall|long>` renders a canned state from the real controller, `--appearance dark|light` sets the shared theme singleton for that render, `--preview-smoke` exits after the first paint, and `--screenshot <path>` grabs the real Quick window and exits. These are argument-configured harness modes; they do not drive update transactions.
 
 The separate `exosnap-setup-preview.exe` target renders the offline Setup without loading Burn or installing anything.
-Use `--preview-state <checking|install|manage|uninstall|uninstall-data|progress|protected|success|reboot|failure|removed|cancelled>`,
-`--ui-language en|de`, and either `--screenshot <path>` or `--preview-smoke`.
+Use `--preview-state <checking|install|install-machine|install-prerequisite|manage|uninstall|uninstall-data|uninstall-elevated|progress|protected|success|reboot|failure|denied|removed|cancelled>`, `--theme dark|light`, `--ui-language en|de`, and either `--screenshot <path>` or `--preview-smoke`.
+The scope, prerequisite, declined-consent and elevated-uninstall states exercise decision sizing, the elevation indicator and disabled user-data removal. They do not prove real consent or installation behavior.
 Set `QT_QPA_PLATFORM=offscreen` and `QT_QUICK_BACKEND=software` for deterministic rendering without desktop input.
 The preview uses the development Qt plugin directory for the offscreen plugin. The real bootstrapper uses only its private deployed runtime.
 
@@ -105,6 +105,8 @@ cargo exo-dev screenshot
 cargo exo-dev screenshot shot --page record --dialog preset-rename
 cargo exo-dev screenshot shot --page record --popup source-picker-filters --sources many-windows --appearance dark,light --size 1120x850
 cargo exo-dev screenshot shot --page record --record-state completed --record-panel review-audio --appearance dark,light --size 1600x1000,860x700
+cargo exo-dev screenshot shot --page edit --edit edit-project-menu --appearance dark,light --size 1600x1000,860x700
+cargo exo-dev screenshot shot --page edit --edit edit-project-discard --appearance dark,light --size 1600x1000,860x700
 cargo exo-dev screenshot shot --page edit --edit edit-default --record-state completed --record-panel review-edit --appearance dark,light --size 1600x1000,860x700
 cargo exo-dev screenshot sweep --set pages,record --size 1600x1000,860x700
 cargo exo-dev screenshot sweep --set hud --scale 1,1.5,2

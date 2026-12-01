@@ -591,7 +591,15 @@ Outcome ExecuteMutating(const CommandDescriptor& command, const ParsedRequest& r
     }
 
     if (command.name == QLatin1String("record.selectTarget")) {
-        if (!source.SelectRecordTarget(ParamString(params, "kind"), ParamString(params, "titleFilter"), &error))
+        const auto kind = ParamString(params, "kind");
+        const auto handle = params.value(QStringLiteral("hwnd"));
+        const auto hwnd = handle.toInteger();
+        if (!handle.isUndefined() && (kind != QLatin1String("window") || hwnd <= 0 || !std::in_range<quintptr>(hwnd) ||
+                                      params.contains(QStringLiteral("titleFilter")))) {
+            return Failed(error_code::kInvalidParams,
+                          QStringLiteral("hwnd must be positive and used only for a window without titleFilter"));
+        }
+        if (!source.SelectRecordTarget(kind, ParamString(params, "titleFilter"), static_cast<quintptr>(hwnd), &error))
             return IntentRefused(command, source, error);
         return Succeeded(source.RecordSnapshot());
     }

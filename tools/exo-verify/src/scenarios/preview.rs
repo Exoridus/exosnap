@@ -89,13 +89,17 @@ fn preview_stimulus(ctx: &mut Context, app: &mut App) -> Step<Stimulus> {
     Ok(stimulus)
 }
 
-/// The fewest new frames a live preview consumes and renders over `interval_s`:
-/// half of what the source presents, and never more than half of what the
-/// main window's display can show, because rendering is paced by that display.
-fn required_advance(stimulus_rate: f64, display_hz: Option<f64>, interval_s: f64) -> f64 {
+/// Require half the rate achievable by the source, preview and display.
+fn required_advance(
+    stimulus_rate: f64,
+    preview_frame_rate: f64,
+    display_hz: Option<f64>,
+    interval_s: f64,
+) -> f64 {
+    let available = stimulus_rate.min(preview_frame_rate);
     let rate = display_hz
         .filter(|hz| hz.is_finite() && *hz > 0.0)
-        .map_or(stimulus_rate, |hz| stimulus_rate.min(hz));
+        .map_or(available, |hz| available.min(hz));
     0.5 * rate * interval_s
 }
 
@@ -125,17 +129,22 @@ fn live_frames(ctx: &mut Context) -> Step {
     let window = app.call("window.snapshot", json!({}))?;
     let display_hz = window["screen"]["refreshHz"].as_f64();
     let before = app.call("preview.snapshot", json!({}))?;
+    let preview_frame_rate = before["configuredFrameRate"]
+        .as_f64()
+        .filter(|rate| *rate > 0.0)
+        .ok_or_else(|| Stop::infra("preview.snapshot has no positive configuredFrameRate"))?;
     let started = Instant::now();
     std::thread::sleep(secs(3.0));
     let after = app.call("preview.snapshot", json!({}))?;
     let interval = started.elapsed().as_secs_f64();
     let rate = stimulus.frame_rate()?;
     stimulus.stop();
-    let required = required_advance(rate, display_hz, interval);
+    let required = required_advance(rate, preview_frame_rate, display_hz, interval);
     ctx.evidence.put("previewBefore", before.clone());
     ctx.evidence.put("previewAfter", after.clone());
     ctx.evidence.put("stimulusRate", rate);
     ctx.evidence.put("mainWindowRefreshHz", json!(display_hz));
+    ctx.evidence.put("configuredFrameRate", preview_frame_rate);
     ctx.evidence.put("requiredAdvance", required);
     judge_liveness(&before, &after, interval, required)
 }
@@ -273,11 +282,17 @@ mod tests {
 
     #[test]
     fn liveness_expectation_is_capped_by_the_display_that_renders_it() {
-        assert_eq!(required_advance(60.0, Some(60.0), 3.0), 90.0);
-        assert_eq!(required_advance(144.0, Some(60.0), 3.0), 90.0);
-        assert_eq!(required_advance(60.0, Some(144.0), 3.0), 90.0);
-        assert_eq!(required_advance(60.0, None, 2.0), 60.0);
-        assert_eq!(required_advance(60.0, Some(0.0), 2.0), 60.0);
+        assert_eq!(required_advance(60.0, 120.0, Some(60.0), 3.0), 90.0);
+        assert_eq!(required_advance(144.0, 120.0, Some(60.0), 3.0), 90.0);
+        assert_eq!(required_advance(60.0, 120.0, Some(144.0), 3.0), 90.0);
+        assert_eq!(required_advance(60.0, 120.0, None, 2.0), 60.0);
+        assert_eq!(required_advance(60.0, 120.0, Some(0.0), 2.0), 60.0);
+    }
+
+    #[test]
+    fn liveness_respects_the_preview_limit_on_high_refresh_displays() {
+        assert_eq!(required_advance(144.0, 60.0, Some(144.0), 3.0), 90.0);
+        assert_eq!(required_advance(144.0, 120.0, Some(144.0), 3.0), 180.0);
     }
 
     #[test]

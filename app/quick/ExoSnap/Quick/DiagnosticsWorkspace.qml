@@ -28,7 +28,6 @@ Item {
     signal backToOverviewRequested()
 
     readonly property int section: workspace.shell.diagnosticsSection
-    readonly property bool overviewReady: overviewLoader.status === Loader.Ready
     readonly property bool logsViewReady: logsLoader.status === Loader.Ready
 
     objectName: "quickDiagnosticsWorkspace"
@@ -48,11 +47,6 @@ Item {
     }
 
     Component.onCompleted: {
-        overviewLoader.setSource(Qt.resolvedUrl("DiagnosticsPage.qml"), {
-            diagnostics: workspace.diagnostics,
-            device: workspace.device,
-            shell: workspace.shell
-        });
         if (workspace.section === ShellAdapter.DiagnosticsLogs)
             workspace.ensureLogsLoaded();
     }
@@ -72,24 +66,17 @@ Item {
             Layout.fillWidth: true
             Layout.fillHeight: true
 
-            Loader {
-                id: overviewLoader
-
+            // Keep the eager overview in the workspace's incubation. A nested
+            // Loader can incubate asynchronously even with asynchronous set to false.
+            DiagnosticsPage {
                 anchors.fill: parent
-                asynchronous: false
-            }
+                diagnostics: workspace.diagnostics
+                device: workspace.device
+                logs: workspace.logs
+                shell: workspace.shell
 
-            Connections {
-                target: overviewLoader.item
-                ignoreUnknownSignals: true
-
-                function onNavigateToLogsRequested(): void {
-                    workspace.navigateToLogsRequested();
-                }
-
-                function onNavigateToSettingsRequested(): void {
-                    workspace.navigateToSettingsRequested();
-                }
+                onNavigateToLogsRequested: workspace.navigateToLogsRequested()
+                onNavigateToSettingsRequested: workspace.navigateToSettingsRequested()
             }
         }
 

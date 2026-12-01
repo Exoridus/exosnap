@@ -128,6 +128,7 @@ class UpdaterController {
 
     // --- Pipeline events -----------------------------------------------------
     void onStepStarted(UpStep s);                         // marks Working + status line
+    void onInstallerStillRunning(bool observable = true); // remains Applying; no retry or close
     void onDownloadProgress(quint64 got, quint64 total);  // ring within the download band
     void onStepDone(UpStep s);                            // Done + ring snaps to step weight
     void onAllDone();                                     // variant = Success

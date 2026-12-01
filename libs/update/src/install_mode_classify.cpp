@@ -1,6 +1,7 @@
 #include "install_mode_classify.h"
 
 #include <optional>
+#include <span>
 #include <string>
 #include <update/update_types.h>
 
@@ -52,24 +53,25 @@ DistributionOwner InstalledOwner(const std::optional<std::wstring>& marker) noex
 
 DistributionContext ClassifyDistributionContext(const std::optional<InstallStamp>& stamp,
                                                 const std::wstring& running_exe_dir, bool adjacent_scoop_metadata) {
-    return ClassifyDistributionContext(stamp, std::nullopt, running_exe_dir, adjacent_scoop_metadata);
+    const auto stamps = stamp ? std::span<const InstallStamp>(&*stamp, 1) : std::span<const InstallStamp>{};
+    return ClassifyDistributionContext(stamps, running_exe_dir, adjacent_scoop_metadata);
 }
 
-const InstallStamp* MatchInstallStamp(const std::optional<InstallStamp>& stamp, const std::wstring& directory) {
-    return stamp && !stamp->install_dir.empty() && !directory.empty() &&
-                   NormalizeDirForCompare(stamp->install_dir) == NormalizeDirForCompare(directory)
-               ? &*stamp
-               : nullptr;
+const InstallStamp* MatchInstallStamp(std::span<const InstallStamp> stamps, const std::wstring& directory) {
+    const auto normalized_directory = NormalizeDirForCompare(directory);
+    if (normalized_directory.empty())
+        return nullptr;
+    for (const auto& stamp : stamps) {
+        if (!stamp.install_dir.empty() && NormalizeDirForCompare(stamp.install_dir) == normalized_directory)
+            return &stamp;
+    }
+    return nullptr;
 }
 
-DistributionContext ClassifyDistributionContext(const std::optional<InstallStamp>& machine_stamp,
-                                                const std::optional<InstallStamp>& user_stamp,
+DistributionContext ClassifyDistributionContext(std::span<const InstallStamp> stamps,
                                                 const std::wstring& running_exe_dir, bool adjacent_scoop_metadata) {
-    const auto* stamp = MatchInstallStamp(machine_stamp, running_exe_dir);
-    if (!stamp)
-        stamp = MatchInstallStamp(user_stamp, running_exe_dir);
-    if (stamp)
-        return {InstallMode::Installed, InstalledOwner(stamp->distribution_owner), stamp->scope};
+    if (const auto* stamp = MatchInstallStamp(stamps, running_exe_dir))
+        return {InstallMode::Installed, InstalledOwner(stamp->distribution_owner)};
     const auto owner = adjacent_scoop_metadata || HasScoopLayout(running_exe_dir) ? DistributionOwner::Scoop
                                                                                   : DistributionOwner::Direct;
     return {InstallMode::Portable, owner};
@@ -78,6 +80,29 @@ DistributionContext ClassifyDistributionContext(const std::optional<InstallStamp
 InstallMode ClassifyInstallMode(const std::optional<InstallStamp>& stamp,
                                 const std::wstring& running_exe_dir) noexcept {
     return ClassifyDistributionContext(stamp, running_exe_dir).install_mode;
+}
+
+DistributionContext ClassifyDistributionContext(std::span<const InstallStamp> stamps,
+                                                const MsiRegistrationSnapshot& registrations,
+                                                const std::wstring& directory, bool adjacent_scoop_metadata) {
+    if (MatchInstallStamp(stamps, directory))
+        return ClassifyDistributionContext(stamps, directory, adjacent_scoop_metadata);
+    const auto match = MatchMsiRegistration(registrations, directory);
+    if (match.kind != MsiRegistrationMatchKind::Absent)
+        return {match.kind == MsiRegistrationMatchKind::Present ? InstallMode::Installed : InstallMode::Portable,
+                DistributionOwner::UnknownManaged};
+    return ClassifyDistributionContext(stamps, directory, adjacent_scoop_metadata);
+}
+
+std::optional<RegisteredInstallation> BindRegisteredInstallation(std::span<const InstallStamp> stamps,
+                                                                 const MsiRegistrationSnapshot& registrations,
+                                                                 const std::wstring& directory) {
+    const auto* stamp = MatchInstallStamp(stamps, directory);
+    const auto match = MatchMsiRegistration(registrations, directory);
+    if (!stamp || match.kind != MsiRegistrationMatchKind::Present || match.product->user_managed ||
+        match.product->scope != stamp->scope)
+        return std::nullopt;
+    return RegisteredInstallation{match.product->scope, stamp->setup_managed, match.product->product_code};
 }
 
 } // namespace exosnap::update

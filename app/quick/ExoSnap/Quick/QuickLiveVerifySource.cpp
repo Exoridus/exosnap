@@ -636,6 +636,7 @@ QJsonObject QuickLiveVerifySource::PreviewSnapshot() const {
     json.insert(QStringLiteral("sourceName"), preview->sourceName());
     json.insert(QStringLiteral("statusText"), preview->statusText());
     json.insert(QStringLiteral("errorText"), preview->errorText());
+    json.insert(QStringLiteral("configuredFrameRate"), preview->previewFrameRate());
     json.insert(QStringLiteral("presentationRate"), preview->presentationRate());
     json.insert(QStringLiteral("sourceDeliveryRate"), preview->sourceDeliveryRate());
     json.insert(QStringLiteral("consumedFrames"), static_cast<double>(preview->consumedFrames()));
@@ -999,6 +1000,7 @@ QJsonObject QuickLiveVerifySource::DiagnosticsSnapshot() const {
     // standard token with trace rights measures, and an elevated one can still
     // be refused.
     json.insert(QStringLiteral("inDepth"), diagnostics->inDepthEnabled());
+    json.insert(QStringLiteral("trendPlotsVisible"), diagnostics->trendPlotsVisible());
     json.insert(QStringLiteral("presentState"), diagnostics->presentProviderState());
     json.insert(QStringLiteral("measurementSources"), QJsonValue::fromVariant(diagnostics->measurementSources()));
     return json;
@@ -1243,11 +1245,13 @@ bool QuickLiveVerifySource::MoveWindowToScreen(const QString& screen_name, QStri
     return true;
 }
 
-bool QuickLiveVerifySource::SelectRecordTarget(const QString& kind, const QString& title_filter, QString* error) {
+bool QuickLiveVerifySource::SelectRecordTarget(const QString& kind, const QString& title_filter, quintptr hwnd,
+                                               QString* error) {
     const auto target_kind = kind == QStringLiteral("window") ? exosnap::engine::CaptureTarget::Kind::Window
                                                               : exosnap::engine::CaptureTarget::Kind::Monitor;
-    if (!application_.selectCaptureTargetForAutomation(target_kind, title_filter)) {
-        *error = QStringLiteral("No %1 target matched \"%2\"").arg(kind, title_filter);
+    if (!application_.selectCaptureTargetForAutomation(target_kind, title_filter, hwnd)) {
+        *error = hwnd ? QStringLiteral("No target matched window handle %1").arg(hwnd)
+                      : QStringLiteral("No %1 target matched \"%2\"").arg(kind, title_filter);
         return false;
     }
     return true;
@@ -1932,10 +1936,9 @@ bool QuickLiveVerifySource::DiagnosticsSetInDepth(bool enabled, QString* error) 
         *error = QStringLiteral("The diagnostics surface is not available");
         return false;
     }
-    // The page's own switch, not the application setter: the switch is what
-    // refuses the change while a recording is in flight, and going around it
-    // would let the channel reach a state no user can.
-    diagnostics->setInDepthEnabledFromUi(enabled);
+    // Automation opts into ordinary measurements without requesting UAC.
+    if (diagnostics->inDepthAvailable())
+        application_.setInDepthDiagnostics(enabled);
     if (diagnostics->inDepthEnabled() != enabled) {
         *error = QStringLiteral("The in-depth diagnostics switch refused the change");
         return false;

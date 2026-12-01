@@ -441,7 +441,15 @@ fn check_changelog_untouched(
         return;
     };
 
-    let range = format!("{epoch}..HEAD");
+    let start = resolve_base(git, request.base)
+        .and_then(|base| {
+            let (status, fork) = git.run(&["merge-base", "HEAD", &base]);
+            let fork = fork.trim();
+            (status == 0 && git.run(&["merge-base", "--is-ancestor", &epoch, fork]).0 == 0)
+                .then(|| fork.to_string())
+        })
+        .unwrap_or(epoch);
+    let range = format!("{start}..HEAD");
     let mut touched = false;
     let (_, committed) = git.run(&["diff", "--name-only", &range]);
     if committed.lines().any(|l| l.trim() == CHANGELOG_PATH) {
@@ -1064,6 +1072,35 @@ mod tests {
                 .iter()
                 .any(|v| v.contains("changelog-untouched"))
         );
+    }
+
+    #[test]
+    fn a_branch_inherits_the_base_release_cut_without_writing_the_changelog() {
+        let fx = new_fixture(true);
+        run_git(fx.path(), &["checkout", "-q", "main"]);
+        write_files(
+            fx.path(),
+            &[(
+                "CHANGELOG.md",
+                "# Changelog\n\n## [0.11.0]\n\n- release cut\n",
+            )],
+        );
+        run_git(fx.path(), &["add", "-A"]);
+        run_git(
+            fx.path(),
+            &[
+                "commit",
+                "-q",
+                "-m",
+                "chore(release): assemble the changelog",
+            ],
+        );
+        run_git(fx.path(), &["checkout", "-q", "work"]);
+        run_git(fx.path(), &["merge", "--ff-only", "main", "--quiet"]);
+        add_commit(fx.path(), "fix(app): accept the queued import");
+
+        let report = check(fx.path(), &base_request(None, None), &fx.options()).unwrap();
+        assert!(report.ok(), "{:?}", report.violations);
     }
 
     #[test]

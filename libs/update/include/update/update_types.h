@@ -117,6 +117,9 @@ struct UpdateManifest {
     SemVer minimum_accepted_version;
     std::vector<PackageEntry> packages;
     std::optional<PackageEntry> user_installer;
+    std::string vc_runtime_minimum;
+    std::optional<PackageEntry> user_setup;
+    std::optional<PackageEntry> machine_setup;
     // The ed25519 signature is detached: it lives in a sibling `.sig` asset and
     // covers the exact manifest bytes, so it is never carried inside this struct.
 };
@@ -130,7 +133,7 @@ enum class InstallMode : uint8_t {
     Portable = 1,  // extracted ZIP -> staged swap via external updater
 };
 
-enum class InstallScope : uint8_t { None, Machine, User };
+enum class MsiInstallScope : uint8_t { User, Machine };
 
 enum class DistributionOwner : uint8_t {
     Direct = 0,
@@ -143,7 +146,6 @@ enum class DistributionOwner : uint8_t {
 struct DistributionContext {
     InstallMode install_mode = InstallMode::Portable;
     DistributionOwner owner = DistributionOwner::Direct;
-    InstallScope scope = InstallScope::None;
 
     [[nodiscard]] bool operator==(const DistributionContext&) const noexcept = default;
 };

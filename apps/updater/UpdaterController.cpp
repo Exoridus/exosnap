@@ -238,7 +238,8 @@ void UpdaterController::onSelfUpdateBlocked(const QString& reason) {
     state_.headline =
         QCoreApplication::translate("UpdaterController", "Update this installation with its package manager");
     state_.detail_text = reason;
-    state_.safety_text = QCoreApplication::translate("UpdaterController", "Nothing was installed or changed.");
+    if (flow_.install_state != exosnap::update::InstallState::Unknown)
+        state_.safety_text = QCoreApplication::translate("UpdaterController", "Nothing was installed or changed.");
     state_.primary_action = QCoreApplication::translate("UpdaterController", "Close");
     state_.secondary_action.clear();
     flow_.retry_entry_step.reset();
@@ -267,13 +268,14 @@ void UpdaterController::onCancelled(bool installer_started) {
         state_.primary_action = QCoreApplication::translate("UpdaterController", "Close");
         state_.secondary_action.clear();
         flow_.install_state = exosnap::update::InstallState::Unknown;
+        flow_.retry_entry_step.reset();
         setPhase(UpdatePhase::Cancelled);
         return;
     }
     state_.headline = QCoreApplication::translate("UpdaterController", "Update canceled");
     state_.detail_text = QCoreApplication::translate("UpdaterController",
                                                      "The download was stopped and its partial files were discarded.");
-    if (state_.repairing) {
+    if (state_.repairing && flow_.install_state == exosnap::update::InstallState::Unknown) {
         state_.repairing = false;
         state_.headline = QCoreApplication::translate("UpdaterController", "Repair download canceled");
         state_.safety_text = QCoreApplication::translate(
@@ -317,6 +319,18 @@ void UpdaterController::onReadyToApply() {
 }
 
 // ── Pipeline events ─────────────────────────────────────────────────────────
+
+void UpdaterController::onInstallerStillRunning(bool observable) {
+    onStepStarted(UpStep::Install);
+    flow_.install_state = exosnap::update::InstallState::Unknown;
+    state_.status_line =
+        observable ? QCoreApplication::translate("UpdaterController",
+                                                 "Windows Installer is still running. Waiting for it to finish safely.")
+                   : QCoreApplication::translate(
+                         "UpdaterController",
+                         "Windows did not provide an installer process to observe. Restart Windows before "
+                         "using ExoSnap.");
+}
 
 void UpdaterController::onStepStarted(UpStep s) {
     if (s == UpStep::Count) {

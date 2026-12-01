@@ -24,6 +24,8 @@
 #include <QVariantList>
 #include <QtQmlIntegration/qqmlintegration.h>
 
+#include <functional>
+
 #include "UpdaterController.h"
 
 namespace exosnap::updater {
@@ -142,6 +144,12 @@ class UpdaterViewAdapter : public QObject {
     void setCancelConfirmationVisible(bool visible);
     [[nodiscard]] QStringList footerButtonLabels() const;
 
+    // The worker makes this final decision synchronously, before a window
+    // close is accepted or an automation close is acknowledged. Queued UI
+    // progress alone cannot prove that the installer has not started.
+    void setCloseAdmission(std::function<bool()> admission);
+    [[nodiscard]] bool admitClose();
+
     // The X, Alt+F4, the taskbar close and the native WM_CLOSE all arrive here
     // through Window.onClosing. Same three-way answer the Widgets closeEvent
     // gave: blocked -> false, needs confirmation -> ask and false, otherwise
@@ -161,7 +169,6 @@ class UpdaterViewAdapter : public QObject {
     void cancelConfirmationVisibleChanged();
     // The close was refused and the confirmation must be shown.
     void cancelConfirmationRequested();
-    void cancelDownloadRequested();
 
     void retryRequested();
     void openLogRequested();
@@ -207,6 +214,7 @@ class UpdaterViewAdapter : public QObject {
     bool close_blocked_ = false;
     bool cancel_confirmation_required_ = false;
     bool cancel_confirmation_visible_ = false;
+    std::function<bool()> close_admission_;
 };
 
 } // namespace exosnap::updater

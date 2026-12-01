@@ -60,7 +60,8 @@ struct Report {
 
 fn category(path: &str) -> &'static str {
     let lower = path.replace('\\', "/").to_ascii_lowercase();
-    let name = lower.rsplit('/').next().unwrap_or(&lower);
+    let lower = lower.strip_prefix("runtime/").unwrap_or(&lower);
+    let name = lower.rsplit('/').next().unwrap_or(lower);
     if lower.starts_with("qml/qt/labs/platform/") {
         "Qt Labs Platform"
     } else if name == "qt6widgets.dll" {
@@ -236,7 +237,10 @@ pub(super) fn write(out: &Path, package: &PackageResult, vc_redist: Option<&Path
         artifacts.push(artifact("MSI", msi)?);
     }
     if let Some(msi) = &package.user_installer {
-        artifacts.push(artifact("Per-user MSI", msi)?);
+        artifacts.push(artifact("Current-user MSI", msi)?);
+    }
+    if let Some(setup) = &package.setup_all_users {
+        artifacts.push(artifact("All-users Setup", setup)?);
     }
     if let Some(setup) = &package.setup {
         artifacts.push(artifact("Offline Setup", setup)?);
@@ -302,6 +306,7 @@ mod tests {
             installer: None,
             user_installer: None,
             setup: None,
+            setup_all_users: None,
             staging: stage,
             file_count: 3,
             dependency_audit: BTreeMap::new(),

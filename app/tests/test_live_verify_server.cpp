@@ -359,7 +359,7 @@ class StubSource final : public LiveVerifySource {
     bool MoveWindowToScreen(const QString&, QString*) override {
         return true;
     }
-    bool SelectRecordTarget(const QString&, const QString&, QString*) override {
+    bool SelectRecordTarget(const QString&, const QString&, quintptr, QString*) override {
         return true;
     }
     bool SelectRecordRegion(const QString&, int, int, int, int, QString*) override {

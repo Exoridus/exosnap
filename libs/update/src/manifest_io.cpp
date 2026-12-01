@@ -1,6 +1,7 @@
 // manifest_io.cpp -- ExoSnap update manifest parsing and verification.
 
 #include <array>
+#include <charconv>
 
 #include <cstdint>
 #include <cstring>
@@ -9,30 +10,14 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <update/ed25519_verify.h>
 #include <update/manifest_io.h>
+#include <update/release_key.h>
 #include <update/update_types.h>
 #include <utility>
 
 namespace exosnap::update {
-
-// ---------------------------------------------------------------------------
-// Embedded public key
-//
-// Development builds use an all-zero placeholder (EXOSNAP_OFFICIAL_BUILD=OFF).
-// Official release builds replace this with the real key injected at configure
-// time from the CMake variable EXOSNAP_UPDATE_PUBLIC_KEY_BYTES (generated from
-// the hex string in EXOSNAP_UPDATE_PUBLIC_KEY_HEX).
-// ---------------------------------------------------------------------------
-#ifndef EXOSNAP_UPDATE_PUBLIC_KEY_BYTES
-// Development placeholder: y=2 does not encode a valid curve point, so
-// ge_frombytes() rejects it and every signature verify returns false.
-// Official release builds inject the real key via EXOSNAP_UPDATE_PUBLIC_KEY_BYTES.
-#define EXOSNAP_UPDATE_PUBLIC_KEY_BYTES                                                                                \
-    2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
-#endif
-
-const uint8_t kUpdatePublicKey[32] = {EXOSNAP_UPDATE_PUBLIC_KEY_BYTES};
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -60,6 +45,31 @@ static std::optional<std::array<uint8_t, 64>> ParseHex64(std::string_view hex) n
     return out;
 }
 
+static bool ValidRuntimeVersion(std::string_view version) {
+    for (int field = 0; field < 4; ++field) {
+        const auto separator = version.find('.');
+        if ((field == 3) != (separator == std::string_view::npos))
+            return false;
+        const auto part = version.substr(0, separator);
+        unsigned value = 0;
+        const auto [end, error] = std::from_chars(part.data(), part.data() + part.size(), value);
+        if (error != std::errc{} || end != part.data() + part.size() || value > 65535)
+            return false;
+        if (field < 3)
+            version.remove_prefix(separator + 1);
+    }
+    return true;
+}
+
+static std::optional<PackageEntry> ParseScopedPackage(const nlohmann::json& package) {
+    const auto hash = package.at("sha256").get<std::string>();
+    const auto url = package.at("url").get<std::string>();
+    if (!url.starts_with("https://") || hash.size() != 64 ||
+        hash.find_first_not_of("0123456789ABCDEFabcdef") != std::string::npos)
+        return std::nullopt;
+    return PackageEntry{PackageKind::Installer, url, hash};
+}
+
 // ---------------------------------------------------------------------------
 // ParseManifest
 // ---------------------------------------------------------------------------
@@ -84,25 +94,52 @@ ParseResult ParseManifest(std::string_view json) noexcept {
             return std::string{"invalid minimum_accepted_version: "} + min_sv;
         m.minimum_accepted_version = *minver;
 
+        if (const auto runtime = j.find("vc_runtime_minimum"); runtime != j.end()) {
+            m.vc_runtime_minimum = runtime->get<std::string>();
+            if (!ValidRuntimeVersion(m.vc_runtime_minimum))
+                return std::string{"invalid shared runtime minimum"};
+        }
+
         // packages
-        const auto read_package = [](const nlohmann::json& pkg, PackageKind kind) {
-            return PackageEntry{kind, pkg.at("url").get<std::string>(), pkg.at("sha256").get<std::string>()};
-        };
         for (const auto& pkg : j.at("packages")) {
+            PackageEntry e;
             auto kind_str = pkg.at("kind").get<std::string>();
-            if (kind_str != "installer" && kind_str != "portable")
+            if (kind_str == "installer")
+                e.kind = PackageKind::Installer;
+            else if (kind_str == "portable")
+                e.kind = PackageKind::Portable;
+            else
                 return std::string{"unknown package kind: "} + kind_str;
-            auto e = read_package(pkg, kind_str == "installer" ? PackageKind::Installer : PackageKind::Portable);
+            e.url = pkg.at("url").get<std::string>();
+            e.sha256_hex = pkg.at("sha256").get<std::string>();
             if (e.sha256_hex.size() != 64)
                 return std::string{"sha256 must be 64 hex chars"};
             m.packages.push_back(std::move(e));
         }
-        // Older clients reject unfamiliar kinds in packages, but ignore new top-level fields.
+
+        // Existing clients accept only the two legacy package kinds, but ignore
+        // new top-level fields. Their installer entry remains the machine MSI.
         if (const auto user = j.find("user_installer"); user != j.end()) {
-            auto entry = read_package(*user, PackageKind::Installer);
-            if (entry.sha256_hex.size() != 64)
-                return std::string{"sha256 must be 64 hex chars"};
-            m.user_installer = std::move(entry);
+            if (user->at("kind").get<std::string>() != "installer")
+                return std::string{"invalid per-user installer kind"};
+            m.user_installer = ParseScopedPackage(*user);
+            if (!m.user_installer)
+                return std::string{"invalid per-user installer package"};
+        }
+        if (const auto setups = j.find("setup_packages"); setups != j.end()) {
+            if (!setups->is_array() || setups->size() != 2 || !m.user_installer)
+                return std::string{"invalid setup_packages"};
+            for (const auto& package : *setups) {
+                const auto scope = package.at("kind").get<std::string>();
+                if (scope != "user" && scope != "machine")
+                    return std::string{"invalid Setup scope"};
+                auto& target = scope == "user" ? m.user_setup : m.machine_setup;
+                if (target)
+                    return std::string{"duplicate Setup package"};
+                target = ParseScopedPackage(package);
+                if (!target)
+                    return std::string{"invalid Setup package"};
+            }
         }
 
         return m;

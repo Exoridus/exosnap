@@ -5,14 +5,13 @@ use anyhow::{Context as _, Result, anyhow, ensure};
 use ed25519_dalek::SigningKey;
 use rustls::{ServerConfig, ServerConnection, StreamOwned};
 use serde_json::json;
+use std::collections::BTreeMap;
 use std::io::{BufReader, Read, Seek, Write};
 use std::net::TcpListener;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use crate::bundle::{
-    Bundle, FileRole, installer_name, portable_name, sha256_file, user_installer_name,
-};
+use crate::bundle::{Bundle, FileRole, installer_name, portable_name, sha256_file};
 use crate::manifest;
 
 #[derive(clap::Args)]
@@ -45,7 +44,6 @@ struct Response {
     body: Body,
 }
 
-#[derive(Clone)]
 enum Body {
     Bytes(Vec<u8>),
     File(PathBuf, String, u64),
@@ -65,15 +63,14 @@ struct Feed {
     listing: Vec<u8>,
     manifest: Vec<u8>,
     signature: Vec<u8>,
-    installer: PathBuf,
-    portable: PathBuf,
-    installer_hash: String,
-    portable_hash: String,
-    installer_size: u64,
-    portable_size: u64,
-    installer_path: String,
-    user_installer: Option<(String, Body)>,
-    portable_path: String,
+    packages: BTreeMap<String, ServedPackage>,
+}
+
+struct ServedPackage {
+    path: PathBuf,
+    sha256: String,
+    size: u64,
+    content_type: &'static str,
 }
 
 impl Feed {
@@ -127,8 +124,40 @@ impl Feed {
             );
             Ok(path)
         };
-        let installer = read_bound(FileRole::Installer)?;
-        let portable = read_bound(FileRole::Portable)?;
+        let mut packages = BTreeMap::new();
+        let identities = bundle.inventory.packages();
+        for entry in &bundle.inventory.files {
+            if !matches!(
+                entry.role,
+                FileRole::Installer
+                    | FileRole::UserInstaller
+                    | FileRole::Setup
+                    | FileRole::SetupAllUsers
+                    | FileRole::Portable
+            ) {
+                continue;
+            }
+            let name = std::path::Path::new(&entry.path)
+                .file_name()
+                .and_then(|name| name.to_str())
+                .context("invalid package filename")?;
+            if !identities.contains_key(name) {
+                continue;
+            }
+            packages.insert(
+                format!("/{name}"),
+                ServedPackage {
+                    path: read_bound(entry.role)?,
+                    sha256: entry.sha256.clone(),
+                    size: entry.size,
+                    content_type: if entry.role == FileRole::Portable {
+                        "application/zip"
+                    } else {
+                        "application/octet-stream"
+                    },
+                },
+            );
+        }
         let mut assets = vec![
             (
                 manifest::MANIFEST_NAME.to_string(),
@@ -138,45 +167,23 @@ impl Feed {
                 manifest::SIGNATURE_NAME.to_string(),
                 "/update-manifest.json.sig".to_string(),
             ),
-            (installer_name(version), installer_path.clone()),
-            (portable_name(version), portable_path.clone()),
         ];
-        let user_installer = if let Some(entry) = bundle.inventory.file(FileRole::UserInstaller) {
-            let name = user_installer_name(version);
-            let path = format!("/{name}");
-            assets.push((name, path.clone()));
-            Some((
-                path,
-                Body::File(
-                    read_bound(FileRole::UserInstaller)?,
-                    entry.sha256.clone(),
-                    entry.size,
-                ),
-            ))
-        } else {
-            None
-        };
+        assets.extend(
+            packages
+                .keys()
+                .map(|path| (path.trim_start_matches('/').to_string(), path.clone())),
+        );
         let listing = serde_json::to_vec(&json!([{
             "tag_name": format!("v{version}"), "draft": false, "prerelease": false,
             "html_url": format!("https://api.github.com/releases/tag/v{version}"),
             "body": format!("ExoSnap {version}"),
             "assets": assets.iter().map(|(name, path)| json!({"name": name, "browser_download_url": url(path)})).collect::<Vec<_>>()
         }]))?;
-        let installer_entry = bundle.inventory.file(FileRole::Installer).unwrap();
-        let portable_entry = bundle.inventory.file(FileRole::Portable).unwrap();
         Ok(Self {
             listing,
             manifest,
             signature,
-            installer,
-            portable,
-            installer_path,
-            user_installer,
-            portable_path,
-            installer_hash: installer_entry.sha256.clone(),
-            portable_hash: portable_entry.sha256.clone(),
-            installer_size: installer_entry.size,
-            portable_size: portable_entry.size,
+            packages,
         })
     }
 
@@ -190,26 +197,14 @@ impl Feed {
             }
             "/update-manifest.json" => ("application/json", Body::Bytes(self.manifest.clone())),
             "/update-manifest.json.sig" => ("text/plain", Body::Bytes(self.signature.clone())),
-            p if p == self.installer_path => (
-                "application/octet-stream",
-                Body::File(
-                    self.installer.clone(),
-                    self.installer_hash.clone(),
-                    self.installer_size,
-                ),
-            ),
-            p if p == self.portable_path => (
-                "application/zip",
-                Body::File(
-                    self.portable.clone(),
-                    self.portable_hash.clone(),
-                    self.portable_size,
-                ),
-            ),
-            p => match &self.user_installer {
-                Some((path, body)) if p == path => ("application/octet-stream", body.clone()),
-                _ => return None,
-            },
+            p if self.packages.contains_key(p) => {
+                let package = &self.packages[p];
+                (
+                    package.content_type,
+                    Body::File(package.path.clone(), package.sha256.clone(), package.size),
+                )
+            }
+            _ => return None,
         };
         Some(Response { content_type, body })
     }
@@ -440,6 +435,58 @@ mod tests {
                 .is_none()
         );
         assert!(feed.response("GET", "/other").is_none());
+    }
+
+    #[test]
+    fn scoped_feed_serves_every_signed_package_and_rejects_changed_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let bundle = crate::bundle::tests::fixture_with_scope(dir.path(), "0.12.0", true);
+        let key = SigningKey::from_bytes(&[7; 32]);
+        let feed = Feed::new(&bundle, &key).unwrap();
+        let listing: serde_json::Value = serde_json::from_slice(&feed.listing).unwrap();
+        assert_eq!(listing[0]["assets"].as_array().unwrap().len(), 7);
+        for (name, hash) in bundle.inventory.packages() {
+            let body = feed
+                .response("GET", &format!("/{name}"))
+                .unwrap()
+                .bytes()
+                .unwrap();
+            assert_eq!(crate::bundle::sha256_bytes(&body), hash);
+        }
+        std::fs::write(bundle.require(FileRole::UserInstaller).unwrap(), b"changed").unwrap();
+        assert!(Feed::new(&bundle, &key).is_err());
+    }
+
+    #[test]
+    fn metadata_with_a_package_basename_cannot_replace_the_signed_download() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut bundle = crate::bundle::tests::fixture_with_scope(dir.path(), "0.12.0", true);
+        let name = crate::bundle::user_installer_name("0.12.0");
+        let relative = format!("metadata/{name}");
+        let metadata = bundle.root.join(&relative);
+        std::fs::create_dir(metadata.parent().unwrap()).unwrap();
+        std::fs::write(&metadata, b"unrelated metadata bytes").unwrap();
+        let (sha256, size) = sha256_file(&metadata).unwrap();
+        bundle.inventory.files.push(crate::bundle::BundleFile {
+            path: relative,
+            role: FileRole::Metadata,
+            sha256,
+            size,
+        });
+        let feed = Feed::new(&bundle, &SigningKey::from_bytes(&[7; 32])).unwrap();
+        let body = feed
+            .response("GET", &format!("/{name}"))
+            .unwrap()
+            .bytes()
+            .unwrap();
+        assert_eq!(
+            crate::bundle::sha256_bytes(&body),
+            bundle
+                .inventory
+                .file(FileRole::UserInstaller)
+                .unwrap()
+                .sha256
+        );
     }
 
     #[test]

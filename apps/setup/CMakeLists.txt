@@ -71,7 +71,10 @@ FetchContent_Declare(wix_dutil
     URL_HASH SHA256=2A07D064491B03121DAC9BA35723556EC73A83871043092678801EA97019C331)
 FetchContent_MakeAvailable(wix_balutil wix_bootstrappercore wix_dutil)
 
-add_library(exosnap_setup_ba SHARED native/Bootstrapper.cpp)
+add_library(exosnap_setup_ba SHARED native/Bootstrapper.cpp
+    ../../libs/update/src/msi_registration.cpp
+    ../../libs/update/src/msi_registration_win.cpp)
+target_include_directories(exosnap_setup_ba PRIVATE ../../libs/update/include)
 set_target_properties(exosnap_setup_ba PROPERTIES
     OUTPUT_NAME "exosnap-setup-ba"
     MSVC_RUNTIME_LIBRARY MultiThreaded
@@ -86,7 +89,7 @@ target_include_directories(exosnap_setup_ba SYSTEM PRIVATE
 target_link_libraries(exosnap_setup_ba PRIVATE
     "${wix_balutil_SOURCE_DIR}/build/native/v14/x64/balutil.lib"
     "${wix_dutil_SOURCE_DIR}/build/native/v14/x64/dutil.lib"
-    ole32 oleaut32 shell32 shlwapi version msi advapi32 wininet uuid)
+    ole32 oleaut32 shell32 shlwapi version msi advapi32 wininet)
 target_compile_options(exosnap_setup_ba PRIVATE /W4 /WX /EHsc /utf-8)
 
 get_target_property(_setup_qt_core Qt6::Core IMPORTED_LOCATION_RELEASE)
