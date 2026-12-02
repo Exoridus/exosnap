@@ -804,6 +804,54 @@ TEST(EditPlayerEngine, HardwareSeekReadsBackOnlySelectedAndLookaheadFrames) {
     EXPECT_EQ(held->y_plane[0], pixel);
 }
 
+void CheckSemiplanarReadback(const char* filename, exosnap::engine::DecodedPixelFormat format) {
+    using namespace exosnap::engine;
+    struct MeasurementScope {
+        MeasurementScope() {
+            EnablePerformanceMeasurements(true);
+        }
+        ~MeasurementScope() {
+            EnablePerformanceMeasurements(false);
+        }
+    } measurements;
+    const auto path = std::filesystem::path(__FILE__).parent_path() / "fixtures" / filename;
+    EditPlayerEngine engine(HardwareReadbackLayout::SemiPlanar);
+    std::string error;
+    ASSERT_TRUE(engine.Open(path, error)) << error;
+    const auto transfers = ReadPerformanceMeasurement(PerformanceStage::DecodeReadback).calls;
+    const auto normalizations = ReadPerformanceMeasurement(PerformanceStage::DecodeNormalize).calls;
+    const auto frame = engine.ReadFrameAtRaw(0, VideoReadMode::RandomAccess);
+    ASSERT_TRUE(frame);
+    const bool ten_bit = format == DecodedPixelFormat::P010;
+    if (ten_bit) {
+        EXPECT_TRUE(frame->is_pq_source);
+        EXPECT_EQ(frame->matrix, MatrixCoefficients::Bt2020Ncl);
+        EXPECT_EQ(frame->primaries, ColorPrimaries::Bt2020);
+    }
+    if (ReadPerformanceMeasurement(PerformanceStage::DecodeReadback).calls == transfers) {
+        ASSERT_EQ(frame->format, ten_bit ? DecodedPixelFormat::Yuv420P10 : DecodedPixelFormat::Yuv420P8);
+        GTEST_SKIP() << "D3D11VA unavailable for " << filename;
+    }
+    EXPECT_EQ(frame->format, format);
+    EXPECT_EQ(ReadPerformanceMeasurement(PerformanceStage::DecodeNormalize).calls, normalizations);
+    ASSERT_NE(frame->y_plane, nullptr);
+    ASSERT_NE(frame->u_plane, nullptr);
+    EXPECT_EQ(frame->v_plane, nullptr);
+    const auto pixel = frame->u_plane[1];
+    ASSERT_TRUE(engine.DecodeFrameAt(100'000));
+    engine.Close();
+    EXPECT_EQ(frame->u_plane[1], pixel);
+    EXPECT_GT(ReadPerformanceMeasurement(PerformanceStage::DecodeNormalize).calls, normalizations);
+}
+
+TEST(EditPlayerEngine, HardwareNv12ReadbackKeepsOwnedPixelsAndSkipsNormalization) {
+    CheckSemiplanarReadback("reordered_h264.mp4", exosnap::engine::DecodedPixelFormat::Nv12);
+}
+
+TEST(EditPlayerEngine, HardwareP010ReadbackKeepsOwnedPixelsAndSkipsNormalization) {
+    CheckSemiplanarReadback("hevc_main10_pq.mp4", exosnap::engine::DecodedPixelFormat::P010);
+}
+
 // Sums the Y plane's first row. Not a meaningful image checksum by itself --
 // it exists only to prove the bytes behind y_plane are still the SAME real
 // decoded pixel data across two points in time (a freed/reused buffer would

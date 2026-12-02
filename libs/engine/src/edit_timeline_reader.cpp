@@ -315,7 +315,7 @@ struct EditTimelineReader::Impl {
                     Retire(decoder, false);
             std::erase_if(video_decoders, [](const auto& decoder) { return !decoder.engine; });
             Decoder decoder;
-            decoder.engine = std::make_unique<EditPlayerEngine>();
+            decoder.engine = std::make_unique<EditPlayerEngine>(HardwareReadbackLayout::SemiPlanar);
             static const std::atomic<bool> never_cancelled{false};
             if (before_video_open && *before_video_open &&
                 !(*before_video_open)(cancelled ? *cancelled : never_cancelled)) {

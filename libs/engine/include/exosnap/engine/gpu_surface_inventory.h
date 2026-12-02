@@ -109,6 +109,7 @@ inline uint64_t LogicalSurfaceBytes(const D3D11_TEXTURE2D_DESC& desc) {
     case DXGI_FORMAT_R8G8_UINT:
         return pixels * 2;
     case DXGI_FORMAT_R16G16_UNORM:
+    case DXGI_FORMAT_R16G16_UINT:
         return pixels * 4;
     default:
         return 0;

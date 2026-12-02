@@ -58,7 +58,7 @@ class EditFrameGpuConverter {
     winrt::com_ptr<ID3D11Buffer> yuv_constants_;
     winrt::com_ptr<ID3D11Buffer> pq_constants_;
 
-    PlaneTexture planes_[3]; // 0 = Y, 1 = U/Cb, 2 = V/Cr
+    PlaneTexture planes_[3]; // 0 = Y, 1 = U or interleaved UV, 2 = V for planar input
 
     // Last values written into the constant buffers, so an unchanged clip does
     // not re-upload them every frame. Deliberately the *inputs*, not the

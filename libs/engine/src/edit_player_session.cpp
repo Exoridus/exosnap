@@ -22,7 +22,7 @@
 namespace exosnap::engine {
 
 struct EditPlayerSession::Impl {
-    EditPlayerEngine engine;
+    EditPlayerEngine engine{HardwareReadbackLayout::SemiPlanar};
     WasapiAudioRenderer audio;
     bool has_audio = false;
     bool playing = false;

@@ -31,6 +31,8 @@ with full-range BT.709 tags. Its neutral gray halves have luma codes 64 and 192
 and chroma codes 128. These values distinguish full-range conversion from
 limited-range expansion. The pinned decoder emits YUVJ420P in software.
 
+`hevc_main10_pq.mp4` contains twelve synthetic 192x192 Main 10 frames at 30 FPS with limited-range BT.2020/PQ tags. It exercises P010 hardware readback and verifies that the PQ metadata also survives software fallback.
+
 Regenerate from this directory with an external FFmpeg that has libx264 and libx265:
 
 ```powershell
@@ -38,5 +40,6 @@ ffmpeg -hide_banner -loglevel error -f lavfi -i 'color=c=red:s=32x32:r=10:d=0.3'
 ffmpeg -hide_banner -loglevel error -f lavfi -i "nullsrc=s=32x32:r=10:d=0.3,format=yuv420p,geq=lum='if(lt(X,16),64,192)':cb=128:cr=128,setparams=range=full" -pix_fmt yuv420p -c:v libx264 -profile:v high -qp 18 -x264-params 'keyint=1:bframes=0:fullrange=on:colorprim=bt709:transfer=bt709:colormatrix=bt709' -color_range pc -color_primaries bt709 -color_trc bt709 -colorspace bt709 -an -y h264_420_8_full.mp4
 ffmpeg -hide_banner -loglevel error -f lavfi -i 'color=c=red:s=32x32:r=10:d=0.3' -pix_fmt yuv444p -c:v libx264 -x264-params 'keyint=1:bframes=0' -color_primaries bt709 -color_trc bt709 -colorspace bt709 -an -y h264_444_8.mp4
 ffmpeg -hide_banner -loglevel error -f lavfi -i 'color=c=red:s=32x32:r=10:d=0.3' -pix_fmt yuv420p10le -c:v libx265 -x265-params 'keyint=1:bframes=0:log-level=error:pools=1:frame-threads=1' -color_primaries bt709 -color_trc bt709 -colorspace bt709 -an -y hevc_420_10.mp4
+ffmpeg -hide_banner -loglevel error -nostdin -filter_threads 1 -f lavfi -i 'testsrc2=size=192x192:rate=30' -frames:v 12 -c:v libx265 -preset ultrafast -threads 2 -profile:v main10 -x265-params 'pools=2:frame-threads=1:log-level=error:keyint=12:colorprim=bt2020:transfer=smpte2084:colormatrix=bt2020nc' -pix_fmt yuv420p10le -y hevc_main10_pq.mp4
 ffmpeg -hide_banner -loglevel error -f lavfi -i 'color=c=red:s=32x32:r=10:d=0.3' -pix_fmt yuv444p -c:v libx265 -x265-params 'keyint=1:bframes=0:log-level=error:pools=1:frame-threads=1' -color_primaries bt709 -color_trc bt709 -colorspace bt709 -an -y hevc_444_8.mp4
 ```

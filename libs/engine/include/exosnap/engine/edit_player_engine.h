@@ -86,13 +86,13 @@ struct AudioTrackDescription {
 
 using AudioBlockCallback = std::function<void(DecodedAudioBlock)>;
 
-// Pixel format of a RawDecodedVideoFrame's planes -- the decoder's own layout,
-// not yet color-converted. Mirrors the three formats IsConvertibleFrame
-// already discriminates on in edit_player_engine.cpp.
+// Storage layout of a decoded frame before color conversion.
 enum class DecodedPixelFormat : uint8_t {
     Yuv420P8,  // AV_PIX_FMT_YUV420P
     Yuv420P10, // AV_PIX_FMT_YUV420P10LE (10-bit codes in [0,1023], no P010 <<6 justification)
     Yuv444P8,  // AV_PIX_FMT_YUV444P
+    Nv12,      // Interleaved 8-bit UV.
+    P010,      // Interleaved UV and luma with 10-bit codes in the high bits.
 };
 
 // One decoded video frame, NOT yet color-converted: the raw planes plus enough
@@ -111,12 +111,13 @@ struct RawDecodedVideoFrame {
     uint32_t u_stride_bytes = 0;
     uint32_t v_stride_bytes = 0;
     const uint8_t* y_plane = nullptr;
+    // For NV12 and P010, u_plane addresses the interleaved UV plane and v_plane is null.
     const uint8_t* u_plane = nullptr;
     const uint8_t* v_plane = nullptr;
     // True for a natively-HDR10 (PQ) source that needs the tone-map path
     // rather than the ordinary matrix/range conversion -- mirrors
     // IsPqTonemapSource in edit_player_engine.cpp. Only meaningful when
-    // format == Yuv420P10.
+    // format is Yuv420P10 or P010.
     bool is_pq_source = false;
     // Color matrix/range to convert with (from the container's own tags, or
     // ColorMetadata::Sdr709() when unspecified) -- same meaning as today's
@@ -138,6 +139,8 @@ using VideoFrameCallback = std::function<void(RawDecodedVideoFrame)>;
 
 enum class VideoReadMode { RandomAccess, Sequential };
 
+enum class HardwareReadbackLayout { Planar, SemiPlanar };
+
 struct VideoReadMeasurements {
     uint64_t seeks = 0;
     uint64_t flushes = 0;
@@ -148,7 +151,9 @@ struct VideoReadMeasurements {
 
 class EditPlayerEngine {
   public:
-    EditPlayerEngine();
+    // GPU consumers can retain the hardware readback layout in raw frame APIs.
+    // BGRA decoding continues to use the planar CPU conversion path.
+    explicit EditPlayerEngine(HardwareReadbackLayout readback_layout = HardwareReadbackLayout::Planar);
     ~EditPlayerEngine();
 
     EditPlayerEngine(const EditPlayerEngine&) = delete;

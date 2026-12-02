@@ -549,6 +549,7 @@ bool TryAttachD3D11VA(AVCodecContext* vctx) {
 } // namespace
 
 struct EditPlayerEngine::Impl {
+    HardwareReadbackLayout readback_layout = HardwareReadbackLayout::Planar;
     std::filesystem::path source_path;
     uint64_t audio_seeks = 0;
     uint64_t audio_decoded_frames = 0;
@@ -688,7 +689,8 @@ struct EditPlayerEngine::Impl {
     }
 };
 
-EditPlayerEngine::EditPlayerEngine() : impl_(std::make_unique<Impl>()) {
+EditPlayerEngine::EditPlayerEngine(HardwareReadbackLayout readback_layout) : impl_(std::make_unique<Impl>()) {
+    impl_->readback_layout = readback_layout;
 }
 
 EditPlayerEngine::~EditPlayerEngine() {
@@ -1106,7 +1108,7 @@ bool IsConvertibleFrame(const AVFrame* frame) noexcept {
 
 // A readback failure ends this decode operation instead of silently discarding
 // every frame. Normal negotiation selects software for unsupported layouts.
-bool NormalizeHwFrame(AVFrame* frame) {
+bool ReadbackHwFrame(AVFrame* frame, HardwareReadbackLayout layout = HardwareReadbackLayout::Planar) {
     if (frame->format != AV_PIX_FMT_D3D11)
         return true;
     if (!frame->hw_frames_ctx ||
@@ -1120,9 +1122,15 @@ bool NormalizeHwFrame(AVFrame* frame) {
         return av_hwframe_transfer_data(destination, source, 0);
     };
     FrameGuard sw(av_frame_alloc());
-    if (sw.frame == nullptr || transfer(sw.frame, frame) < 0 || av_frame_copy_props(sw.frame, frame) < 0) {
+    if (sw.frame == nullptr || transfer(sw.frame, frame) < 0 || !IsSupportedHwReadbackFormat(sw.frame->format) ||
+        av_frame_copy_props(sw.frame, frame) < 0) {
         LogWarn("D3D11 decoder readback failed; video decoding stopped");
         return false;
+    }
+    if (layout == HardwareReadbackLayout::SemiPlanar) {
+        av_frame_unref(frame);
+        av_frame_move_ref(frame, sw.frame);
+        return true;
     }
     AVFrame* planar = DeinterleaveHwReadbackFrame(sw.frame);
     if (planar == nullptr) {
@@ -1219,25 +1227,40 @@ DecodedVideoFrame ConvertToDecodedFrame(const AVFrame* frame, int64_t pts_us, Ma
 // lambda checks av_frame_ref's return before trusting the ref) rather than
 // dereferencing a possibly-null AVFrame*, which would crash inside libavutil.
 std::optional<RawDecodedVideoFrame> WrapRawDecodedFrame(AVFrame* frame, int64_t pts_us, MatrixCoefficients matrix,
-                                                        ColorRange range, bool is_pq_source) {
+                                                        ColorRange range, bool pq_source) {
     RawDecodedVideoFrame out;
     out.pts_us = pts_us;
     out.width = static_cast<uint32_t>(frame->width);
     out.height = static_cast<uint32_t>(frame->height);
     out.matrix = matrix;
     out.range = range;
-    out.is_pq_source = is_pq_source;
+    out.is_pq_source = pq_source && (frame->format == AV_PIX_FMT_YUV420P10LE || frame->format == AV_PIX_FMT_P010LE);
     out.primaries = static_cast<ColorPrimaries>(frame->color_primaries);
     out.transfer = static_cast<TransferCharacteristics>(frame->color_trc);
-    out.format = (frame->format == AV_PIX_FMT_YUV444P)       ? DecodedPixelFormat::Yuv444P8
-                 : (frame->format == AV_PIX_FMT_YUV420P10LE) ? DecodedPixelFormat::Yuv420P10
-                                                             : DecodedPixelFormat::Yuv420P8;
+    switch (frame->format) {
+    case AV_PIX_FMT_YUV444P:
+        out.format = DecodedPixelFormat::Yuv444P8;
+        break;
+    case AV_PIX_FMT_YUV420P10LE:
+        out.format = DecodedPixelFormat::Yuv420P10;
+        break;
+    case AV_PIX_FMT_NV12:
+        out.format = DecodedPixelFormat::Nv12;
+        break;
+    case AV_PIX_FMT_P010LE:
+        out.format = DecodedPixelFormat::P010;
+        break;
+    default:
+        break;
+    }
     out.y_plane = frame->data[0];
     out.y_stride_bytes = static_cast<uint32_t>(frame->linesize[0]);
     out.u_plane = frame->data[1];
     out.u_stride_bytes = static_cast<uint32_t>(frame->linesize[1]);
-    out.v_plane = frame->data[2];
-    out.v_stride_bytes = static_cast<uint32_t>(frame->linesize[2]);
+    if (!IsSupportedHwReadbackFormat(frame->format)) {
+        out.v_plane = frame->data[2];
+        out.v_stride_bytes = static_cast<uint32_t>(frame->linesize[2]);
+    }
 
     // Ref-count the frame instead of copying its pixel data: av_frame_alloc a
     // fresh AVFrame*, av_frame_ref it to the decoded frame (bumps the buffer
@@ -1286,7 +1309,7 @@ std::optional<DecodedVideoFrame> DecodeForwardToTarget(AVFormatContext* fmt_ctx,
     const AVRational tb = fmt_ctx->streams[video_stream_idx]->time_base;
 
     const auto finish = [&]() -> std::optional<DecodedVideoFrame> {
-        if (!have_candidate || !NormalizeHwFrame(held.frame))
+        if (!have_candidate || !ReadbackHwFrame(held.frame))
             return std::nullopt;
         return ConvertToDecodedFrame(held.frame, candidate_pts_us, matrix, range, pq);
     };
@@ -1344,7 +1367,8 @@ std::optional<DecodedVideoFrame> DecodeForwardToTarget(AVFormatContext* fmt_ctx,
 // with additional presentation-order frames still buffered inside the codec.
 std::optional<RawDecodedVideoFrame>
 ReadForwardToTargetRaw(AVFormatContext* fmt_ctx, AVCodecContext* vctx, int video_stream_idx, int64_t target_us,
-                       MatrixCoefficients matrix, ColorRange range, const P010PqMonitorConverter* pq, bool& draining,
+                       MatrixCoefficients matrix, ColorRange range, const P010PqMonitorConverter* pq,
+                       HardwareReadbackLayout readback_layout, bool& draining,
                        std::optional<RawDecodedVideoFrame>& selected, std::optional<RawDecodedVideoFrame>& lookahead,
                        VideoReadMeasurements& measurements, const std::atomic<bool>* cancelled) {
     PacketGuard pkt(av_packet_alloc());
@@ -1356,10 +1380,9 @@ ReadForwardToTargetRaw(AVFormatContext* fmt_ctx, AVCodecContext* vctx, int video
     bool have_candidate = false;
     int64_t candidate_pts_us = 0;
     const auto own = [&](AVFrame* candidate, int64_t pts_us) -> std::optional<RawDecodedVideoFrame> {
-        if (!NormalizeHwFrame(candidate))
+        if (!ReadbackHwFrame(candidate, readback_layout))
             return std::nullopt;
-        const bool is_pq = pq != nullptr && candidate->format == AV_PIX_FMT_YUV420P10LE;
-        return WrapRawDecodedFrame(candidate, pts_us, matrix, range, is_pq);
+        return WrapRawDecodedFrame(candidate, pts_us, matrix, range, pq != nullptr);
     };
     const auto finish = [&]() -> std::optional<RawDecodedVideoFrame> {
         if (have_candidate) {
@@ -1579,9 +1602,10 @@ std::optional<RawDecodedVideoFrame> EditPlayerEngine::ReadFrameAtRaw(int64_t tar
             return impl_->cursor_frame;
         }
     }
-    auto frame = ReadForwardToTargetRaw(format, codec, impl_->video_stream_idx, select_us, impl_->matrix, impl_->range,
-                                        impl_->pq_converter.get(), impl_->cursor_draining, impl_->cursor_frame,
-                                        impl_->cursor_lookahead, impl_->video_read_measurements, cancelled);
+    auto frame =
+        ReadForwardToTargetRaw(format, codec, impl_->video_stream_idx, select_us, impl_->matrix, impl_->range,
+                               impl_->pq_converter.get(), impl_->readback_layout, impl_->cursor_draining,
+                               impl_->cursor_frame, impl_->cursor_lookahead, impl_->video_read_measurements, cancelled);
     if (frame)
         ++impl_->video_read_measurements.selected;
     else
@@ -2234,11 +2258,12 @@ void EditPlayerEngine::StartPlaybackDecode(int64_t start_us, VideoFrameCallback 
                             RecordPerformanceEvent(PerformanceStage::DecodeDropped);
                         }
 
-                        if (worth_converting && !NormalizeHwFrame(frame.frame)) {
-                            decode_failed = true;
-                            break;
-                        }
-                        if (worth_converting && IsConvertibleFrame(frame.frame)) {
+                        if (worth_converting &&
+                            (frame.frame->format == AV_PIX_FMT_D3D11 || IsConvertibleFrame(frame.frame))) {
+                            if (!ReadbackHwFrame(frame.frame, impl->readback_layout)) {
+                                decode_failed = true;
+                                break;
+                            }
                             // Wrap and release the decoder's frame BEFORE
                             // handing the result on: on_video is allowed to
                             // block on the consumer's bounded queue, and
@@ -2248,10 +2273,8 @@ void EditPlayerEngine::StartPlaybackDecode(int64_t start_us, VideoFrameCallback 
                             // gives the result its own reference on the
                             // buffer, so unref-ing frame.frame right after
                             // does not invalidate it.
-                            const bool is_pq =
-                                impl->pq_converter != nullptr && frame.frame->format == AV_PIX_FMT_YUV420P10LE;
-                            std::optional<RawDecodedVideoFrame> out =
-                                WrapRawDecodedFrame(frame.frame, pts_us, impl->matrix, impl->range, is_pq);
+                            std::optional<RawDecodedVideoFrame> out = WrapRawDecodedFrame(
+                                frame.frame, pts_us, impl->matrix, impl->range, impl->pq_converter != nullptr);
                             av_frame_unref(frame.frame);
                             // nullopt only on an av_frame_alloc/av_frame_ref
                             // OOM failure inside WrapRawDecodedFrame -- this
