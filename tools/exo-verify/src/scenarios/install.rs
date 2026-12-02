@@ -33,6 +33,13 @@ enum InstallScope {
 }
 
 impl InstallScope {
+    fn msi_context(self) -> u32 {
+        match self {
+            Self::User => 2,
+            Self::Machine => 4,
+        }
+    }
+
     fn name(self) -> &'static str {
         match self {
             Self::User => "user",
@@ -236,7 +243,7 @@ pub fn scenarios() -> Vec<Scenario> {
 
 /// One Add/Remove Programs row, from either registry view.
 struct ArpRow {
-    scope: InstallScope,
+    hive_scope: InstallScope,
     registry_key: String,
     display_version: String,
     display_name: String,
@@ -253,6 +260,78 @@ fn is_product_code(name: &str) -> bool {
         && bytes[1..37]
             .iter()
             .all(|b| b.is_ascii_hexdigit() || *b == b'-')
+}
+
+#[cfg(windows)]
+fn installed_contexts(code: &str) -> Result<Vec<(u32, String)>> {
+    #[link(name = "msi")]
+    unsafe extern "system" {
+        fn MsiGetProductInfoExW(
+            code: *const u16,
+            sid: *const u16,
+            context: u32,
+            property: *const u16,
+            value: *mut u16,
+            length: *mut u32,
+        ) -> u32;
+    }
+    let wide = |text: &str| text.encode_utf16().chain([0]).collect::<Vec<_>>();
+    let code = wide(code);
+    let property = wide("VersionString");
+    let mut installed = Vec::new();
+    // USERMANAGED, USERUNMANAGED, MACHINE. A null SID selects the current user.
+    for context in [1, 2, 4] {
+        let mut value = [0u16; 64];
+        let mut length = value.len() as u32;
+        let status = unsafe {
+            MsiGetProductInfoExW(
+                code.as_ptr(),
+                std::ptr::null(),
+                context,
+                property.as_ptr(),
+                value.as_mut_ptr(),
+                &mut length,
+            )
+        };
+        if status == 1605 {
+            continue;
+        }
+        anyhow::ensure!(status == 0, "query product context {context}: {status}");
+        installed.push((context, String::from_utf16(&value[..length as usize])?));
+    }
+    Ok(installed)
+}
+
+#[cfg(not(windows))]
+fn installed_contexts(_code: &str) -> Result<Vec<(u32, String)>> {
+    anyhow::bail!("Windows Installer registration requires Windows")
+}
+
+fn check_msi_scope(row: &ArpRow, scope: InstallScope) -> Step {
+    let code = row.registry_key.rsplit('\\').next().unwrap_or_default();
+    let contexts = installed_contexts(code)?;
+    product_ensure!(
+        matches!(contexts.as_slice(), [(context, version)] if *context == scope.msi_context() && version == &row.display_version),
+        "{} MSI has unexpected Windows Installer contexts: {contexts:?}",
+        row.registry_key
+    );
+    Ok(())
+}
+
+fn check_setup_scopes(rows: &[ArpRow], scope: InstallScope) -> Step {
+    for row in rows {
+        // Windows Installer can publish a per-user MSI's ARP row in HKLM.
+        if row.system_component {
+            check_msi_scope(row, scope)?;
+        } else {
+            product_ensure!(
+                row.hive_scope == scope,
+                "Setup bundle registered in the wrong hive: {}",
+                row.registry_key
+            );
+        }
+    }
+    Ok(())
 }
 
 /// Every Uninstall-registry row on the machine, both views.
@@ -294,7 +373,7 @@ fn arp_rows() -> Result<Vec<ArpRow>> {
             }
             let value = |key: &str| parse_reg_value(&props.stdout, key).unwrap_or_default();
             rows.push(ArpRow {
-                scope,
+                hive_scope: scope,
                 registry_key: subkey,
                 display_version: value("DisplayVersion"),
                 display_name: value("DisplayName"),
@@ -409,10 +488,7 @@ fn setup_cycle_for(ctx: &mut Context, scope: InstallScope) -> Step {
         "a silent Setup created a desktop shortcut without the option"
     );
     let rows = exosnap_arp_rows()?;
-    product_ensure!(
-        rows.iter().all(|row| row.scope == scope),
-        "Setup registered an Installed Apps entry in the wrong scope"
-    );
+    check_setup_scopes(&rows, scope)?;
     let visible: Vec<&ArpRow> = rows.iter().filter(|row| !row.system_component).collect();
     let hidden = rows.iter().filter(|row| row.system_component).count();
     product_ensure!(
@@ -516,7 +592,7 @@ fn setup_cycle_for(ctx: &mut Context, scope: InstallScope) -> Step {
         .collect();
     product_ensure!(
         visible_after_repair.len() == 1
-            && visible_after_repair[0].scope == scope
+            && visible_after_repair[0].hive_scope == scope
             && quoted_exe(&visible_after_repair[0].uninstall_string).as_ref() == Some(&cached),
         "MSI repair changed the cached Setup's Installed Apps ownership"
     );
@@ -658,13 +734,7 @@ fn refuse_opposite_scope(ctx: &mut Context, scope: InstallScope, root: &Path) ->
         "opposite-scope refusal changed the installation or ownership"
     );
     let rows = exosnap_arp_rows()?;
-    product_ensure!(
-        rows.iter().all(|row| row.scope == scope),
-        "opposite-scope refusal left an Installed Apps registration: {:?}",
-        rows.iter()
-            .map(|row| (&row.registry_key, &row.display_version))
-            .collect::<Vec<_>>()
-    );
+    check_setup_scopes(&rows, scope)?;
     ctx.evidence.put("oppositeScopeRefused", true);
     Ok(())
 }
@@ -1213,12 +1283,12 @@ fn msi_cycle_for(ctx: &mut Context, scope: InstallScope) -> Step {
         let rows = exosnap_arp_rows()?;
         product_ensure!(
             rows.len() == 1
-                && rows[0].scope == scope
                 && !rows[0].system_component
                 && tree_hashes(&root)? == before
                 && scope.value("DistributionOwner")? == owner,
             "Setup takeover refusal modified the raw MSI or its ownership"
         );
+        check_msi_scope(&rows[0], scope)?;
         ctx.evidence.put("setupTakeoverRefused", true);
     }
     run_start(ctx, &exe, &version, &commit)?;
@@ -1595,46 +1665,6 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(windows)]
-    fn installed_contexts(code: &str) -> Result<Vec<(u32, String)>> {
-        #[link(name = "msi")]
-        unsafe extern "system" {
-            fn MsiGetProductInfoExW(
-                code: *const u16,
-                sid: *const u16,
-                context: u32,
-                property: *const u16,
-                value: *mut u16,
-                length: *mut u32,
-            ) -> u32;
-        }
-        let wide = |text: &str| text.encode_utf16().chain([0]).collect::<Vec<_>>();
-        let code = wide(code);
-        let property = wide("VersionString");
-        let mut installed = Vec::new();
-        // USERMANAGED, USERUNMANAGED, MACHINE. A null SID selects the current user.
-        for context in [1, 2, 4] {
-            let mut value = [0u16; 64];
-            let mut length = value.len() as u32;
-            let status = unsafe {
-                MsiGetProductInfoExW(
-                    code.as_ptr(),
-                    std::ptr::null(),
-                    context,
-                    property.as_ptr(),
-                    value.as_mut_ptr(),
-                    &mut length,
-                )
-            };
-            if status == 1605 {
-                continue;
-            }
-            anyhow::ensure!(status == 0, "query product context {context}: {status}");
-            installed.push((context, String::from_utf16(&value[..length as usize])?));
-        }
-        Ok(installed)
-    }
-
     /// The production package with a failure injected immediately after the
     /// previous product has been removed.
     #[cfg(windows)]
@@ -1881,7 +1911,7 @@ mod tests {
             assert!(is_product_code(code));
             assert!(original.registry_key.ends_with(code));
             assert_eq!(original.display_version, version);
-            let expected_context = if scope == InstallScope::User { 2 } else { 4 };
+            let expected_context = scope.msi_context();
             let expected = vec![(expected_context, version.to_string())];
             let contexts = installed_contexts(code)?;
             println!(
