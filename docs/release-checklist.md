@@ -43,7 +43,7 @@ Recording Clip creation remains outside the offered product scope. Its inclusive
 
 ## 2. Build and audit a candidate
 
-Run `Build release candidate` from `next` with the full source commit and a unique candidate ID. The workflow verifies that `main` is an ancestor and the commit is on `next`. It compiles the final `X.Y.Z` identity once with the official update key and builds the portable ZIP, MSI and offline Setup from one pruned CMake install tree. The ZIP adds the portable marker and the pinned app-local MSVC DLLs. Update the Microsoft redistributable and the ZIP DLL pins together when changing that dependency. Setup embeds the same MSI and installs the shared redistributable only when necessary. The workflow uploads `candidate-bundle/` and `candidate-plan.json` as a private Actions artifact. A separate job signs disposable update-feed metadata.
+Run `Build release candidate` from `next` with the full source commit and a unique candidate ID. The workflow verifies that `main` is an ancestor and the commit is on `next`. It compiles the final `X.Y.Z` identity once with the official update key and builds the portable ZIP and both fixed-scope MSI and offline Setup pairs from one pruned CMake install tree. The ZIP adds the portable marker and the pinned app-local MSVC DLLs. Update the Microsoft redistributable and the ZIP DLL pins together when changing that dependency. Each Setup embeds the MSI for its own scope and installs the shared redistributable only when necessary. The workflow uploads `candidate-bundle/` and `candidate-plan.json` as a private Actions artifact. A separate job signs disposable update-feed metadata.
 
 Review the package report and bundle, not just whether archives were produced. The gate covers:
 
@@ -52,7 +52,7 @@ Review the package report and bundle, not just whether archives were produced. T
 | Identity | Final version equals the executable ProductVersion strings, package names and CMake base version; bundle binds the source commit and every file hash |
 | Install tree | Required executables, Qt/QML/plugins, FFmpeg, legal files and licenses present; development files, probes, secrets and unintended dependencies absent |
 | Runtime imports | Required imports resolved against packaged files or the explicit Windows-system classification; never satisfy a missing package DLL from a developer PATH |
-| MSI | Harvested contents match the validated staging tree, installer metadata is correct, smoke succeeds |
+| MSI and Setup | Both MSI packages match the validated staging tree. Verify scope metadata, the matching embedded MSI in each Setup, and successful smoke tests. |
 | Portable | Whole folder launches in the packaged layout, without source/build-tree dependencies |
 | Updater | Separate updater and required runtime are packaged and load correctly |
 | Candidate record | `bundle.json` inventories exact package bytes, a source commit, candidate ID and toolchain inputs; `candidate-plan.json` freezes the source registry |
@@ -95,7 +95,8 @@ Use a disposable install tree or OS. Never use the maintainer's working installa
 | Path | Acceptance |
 |---|---|
 | Portable natural update | Newer candidate is offered by the signed disposable feed; signature/hash checked; app closes; staged swap verifies and relaunches; installed bytes match intended artifact; backup/temp cleanup completes |
-| MSI update | Correct installed context, explicit UAC, correct version/product identity and retained user settings; independently inspect installer result |
+| MSI update | Select the artifact for the installed scope through the signed update feed. Verify version, product identity and retained settings. With the runtime present, verify user updates stay unelevated and machine updates ask for elevation. Independently inspect the installer result. |
+| Fixed-scope Setup | Use the exact user and machine candidate bytes and signed update feed. Verify an unelevated standard-user install and cached repair with the shared runtime present. With the runtime missing, verify UAC consent, refusal and alternate administrator credentials. Exercise policy that blocks unmanaged MSI, same-scope standard-user upgrades, supported signed legacy migration and cache retirement, and exact-candidate repair. Verify opt-in unelevated cleanup only removes eligible data in the current profile and preserves recordings. Capture native Setup in English and German, Dark and Light, and relevant DPI, keyboard-focus and refusal states. |
 | Declined elevation | Installation remains intact; retryable refusal, not a successful update |
 | Download failure/cancel | Installed version untouched; failure and intentional cancellation remain distinct; retries are offered only where they can change the outcome |
 | Critical close guard | Installing, verifying and launching cannot be interrupted through ordinary window-close routes |
@@ -120,6 +121,7 @@ Use `exo-verify list` to inspect the source registry and lane requirements. Sour
 | Area | Required checks for relevant release changes |
 |---|---|
 | Capture | Display, window and region; motion, quiet source, resize, reconnect, GPU failure handling; display/HDR transitions finalize rather than corrupt; exclusive-window and stall notices distinguish evidence from cause |
+| Display restoration | When display identity or WGC recovery changes, verify the saved source after physical connector or panel changes, temporary enumeration loss, and WGC device loss and recovery on representative hardware. Confirm ambiguous replacement identities are refused. |
 | Audio routing | APP only on a window, SYS and MIC, separate and merged tracks, live mute, 44.1 kHz endpoint with converted output; real playback and track counts |
 | Audio outages | Lost endpoint versus connected silence; full and partial merged-source recovery; every track preserves the intended elapsed timeline, including reopen duration; no silent switch to an unrelated fixed device |
 | Pacing | High-refresh to lower CFR coalescing is benign; source ring evictions stay neutral; processing/backpressure/tail losses agree on all surfaces; VFR static start establishes a valid epoch |
@@ -128,6 +130,7 @@ Use `exo-verify list` to inspect the source registry and lane requirements. Sour
 | Edit/export | Real decoded video/audio, hardware/software decode, 4:4:4 and HDR preview, seek/scrub/trim, closed-session resource release, immutable running export, destination errors and marker-sidecar lifecycle |
 | Interaction | Minimum size, Dark/Light × accents, keyboard focus/activation and modal guards, native chrome, cross-monitor preview debt, notifications and capture-excluded overlays |
 | Diagnostics | Correct attribution/availability/reset, optional elevated present and DPC/ISR measurement, independent present cross-check, report/ledger agreement |
+| Signed diagnostics companion | When capture diagnostics or guardian lifecycle changes, validate the signed guardian and elevated ETW/PresentMon companion on the release candidate. Verify standard-user fallback, UAC approval, refusal and alternate credentials, target exit with the wider trace still active, and cleanup after failed startup. |
 | Recovery | Controlled interrupted recording/finalize/remux, original partial preservation, atomic publication, missing/empty entry filtering and manifest-write failure notification |
 
 A scene-graph screenshot does not prove desktop composition of a capture-excluded overlay. A programmatic move does not prove the native interactive move loop. An operator confirmation alone does not prove a machine-observable postcondition. Record what each check actually reached.

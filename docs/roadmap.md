@@ -8,11 +8,11 @@ Broaden real-hardware coverage of capture transitions, HDR, high-refresh recordi
 
 Complete candidate-bound verification where a scenario still cannot prove which installed bytes it exercised. Continue hardening disposable-environment provisioning, interactive-console execution, clean installation, upgrade and restoration. A gate body existing is not evidence that its preconditions can be satisfied or that a release passed it.
 
-Installation scope is implemented as fixed current-user and all-users Setup and MSI packages, and pull-request CI exercises install, repair, failed-upgrade rollback, opposite-scope refusal and cached Setup maintenance for both on a disposable hosted Windows runner under an administrator account. Native qualification remains open for standard-user and UAC consent and denial, a missing shared runtime, machines whose policy blocks unmanaged MSI installation, and upgrades from signed legacy packages.
-
 Strengthen display restoration against identity ambiguity. The current matcher prefers an exact connector path before panel metadata; it cannot guarantee that a different physical panel on that connector will be rejected. Any stronger promise needs matcher changes and regression tests, not just different wording.
 
 Maintain repeatable privacy review and symbol delivery for official crash reports. Authenticode signing and its operational integration remain release work; signed update manifests are not a substitute for executable publisher signing. Keep signing status explicit in release documentation.
+
+Installation scope is implemented as fixed current-user and all-users Setup and MSI packages, and pull-request CI exercises install, repair, failed-upgrade rollback, opposite-scope refusal and cached Setup maintenance for both on a disposable hosted Windows runner under an administrator account. Native qualification remains open for standard-user and UAC consent and denial, a missing shared runtime, machines whose policy blocks unmanaged MSI installation, and upgrades from signed legacy packages.
 
 ## Product work
 
