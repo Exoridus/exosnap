@@ -276,13 +276,20 @@ void UpdaterViewAdapter::render(const UpdaterUiState& state) {
             panel_tone_ = QStringLiteral("accent");
             switch (active) {
             case UpStep::Download:
-                panel_title_ = state.verification_reinstall
+                panel_title_ = state.repairing
+                                   ? QCoreApplication::translate("UpdaterViewAdapter", "Downloading repair package")
+                               : state.verification_reinstall
                                    ? QCoreApplication::translate("UpdaterViewAdapter", "Downloading update again")
                                    : QCoreApplication::translate("UpdaterViewAdapter", "Downloading update");
                 panel_detail_ =
                     QCoreApplication::translate("UpdaterViewAdapter", "Fetching and checking the signed update.");
-                panel_safety_ = QCoreApplication::translate(
-                    "UpdaterViewAdapter", "Your installed version remains unchanged until installation begins.");
+                panel_safety_ = state.repairing
+                                    ? QCoreApplication::translate("UpdaterViewAdapter",
+                                                                  "The installation is still unconfirmed. Repair "
+                                                                  "ExoSnap before you use it.")
+                                    : QCoreApplication::translate(
+                                          "UpdaterViewAdapter",
+                                          "Your installed version remains unchanged until installation begins.");
                 panel_glyph_ = QStringLiteral("download");
                 break;
             case UpStep::CloseApp:
@@ -328,7 +335,8 @@ void UpdaterViewAdapter::render(const UpdaterUiState& state) {
     }
 
     // Action row.
-    const bool critical = (state.repairing && state.variant == TerminalVariant::None) ||
+    const bool critical = (state.repairing && state.variant == TerminalVariant::None &&
+                           state.steps[size_t(UpStep::Download)] != StepStatus::Working) ||
                           state.steps[size_t(UpStep::Install)] == StepStatus::Working ||
                           state.steps[size_t(UpStep::Verify)] == StepStatus::Working ||
                           state.steps[size_t(UpStep::Launch)] == StepStatus::Working;
@@ -551,6 +559,14 @@ QStringList UpdaterViewAdapter::footerButtonLabels() const {
     return labels;
 }
 
+void UpdaterViewAdapter::setCloseAdmission(std::function<bool()> admission) {
+    close_admission_ = std::move(admission);
+}
+
+bool UpdaterViewAdapter::admitClose() {
+    return !close_admission_ || close_admission_();
+}
+
 bool UpdaterViewAdapter::requestClose() {
     if (close_blocked_)
         return false;
@@ -559,11 +575,15 @@ bool UpdaterViewAdapter::requestClose() {
         emit cancelConfirmationRequested();
         return false;
     }
+    if (!admitClose())
+        return false;
     emit closeRequested();
     return true;
 }
 
 void UpdaterViewAdapter::confirmCancelAndClose() {
+    if (close_blocked_ || !admitClose())
+        return;
     cancel_confirmation_required_ = false;
     setCancelConfirmationVisible(false);
     emit closeRequested();
@@ -590,7 +610,7 @@ void UpdaterViewAdapter::activateAction(const QString& action) {
     else if (action == close_action_label_ && close_action_visible_ && close_action_enabled_)
         (void)requestClose();
     else
-        emit closeRequested();
+        (void)requestClose();
 }
 
 } // namespace exosnap::updater

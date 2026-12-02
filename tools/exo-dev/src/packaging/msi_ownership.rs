@@ -34,9 +34,6 @@ pub(super) fn validate(text: &str, report: &mut ValidationReport) {
     };
     for id in [
         "EXOSNAP_DISTRIBUTION_OWNER",
-        "EXOSNAP_DISTRIBUTION_OWNER_REMEMBERED",
-        "EXOSNAP_DISTRIBUTION_OWNER_PRESENT",
-        "EXOSNAP_DISTRIBUTION_OWNER_STRING",
         "EXOSNAP_RESOLVED_DISTRIBUTION_OWNER",
     ] {
         require(
@@ -46,17 +43,56 @@ pub(super) fn validate(text: &str, report: &mut ValidationReport) {
             "distribution ownership properties must be secure with no premature default",
         );
     }
+    for private in [
+        "ExoSnapDistributionOwnerRemembered",
+        "ExoSnapDistributionOwnerPresent",
+        "ExoSnapDistributionOwnerString",
+        "ExoSnapInstallPath",
+        "ExoSnapLegacyInstallPath",
+        "ExoSnapSetupManaged",
+        "ExoSnapHiddenCurrentMsi",
+        "ExoSnapHiddenRelatedMsi",
+        "ExoSnapOtherScopeInstalled",
+    ] {
+        require(
+            !doc.descendants().any(|node| {
+                node.attribute("Id") == Some(private)
+                    && (node.has_tag_name("Property") || node.has_tag_name("RegistrySearch"))
+            }),
+            "remembered scope state must come only from the native probe, without an authored default or AppSearch input",
+        );
+    }
+    let fixed_scopes = text
+        .split_once("<?if $(var.ExoSnapPerUser) = 1 ?>")
+        .and_then(|(_, branches)| branches.split_once("<?else ?>"))
+        .and_then(|(user, machine)| {
+            machine
+                .split_once("<?endif ?>")
+                .map(|(machine, _)| (user, machine))
+        })
+        .is_some_and(|(user, machine)| {
+            user.contains("<?define ProductHive = HKCU ?>")
+                && user.contains("<?define PackageScope = perUser ?>")
+                && user.contains("{8D129210-E66F-46F7-A558-D77D9151F0A8}")
+                && machine.contains("<?define ProductHive = HKLM ?>")
+                && machine.contains("<?define PackageScope = perMachine ?>")
+                && machine.contains("{8988DAFC-3AE4-4788-BA6D-62E3F73C7A7D}")
+        });
     require(
-        find("RegistrySearch", "Id", "ExoSnapDistributionOwnerRemembered").is_some_and(|node| {
-            node.attribute("Root") == Some("HKLM")
-                && node.attribute("Key") == Some("Software\\ExoSnap")
-                && node.attribute("Name") == Some("DistributionOwner")
-                && node.attribute("Type") == Some("raw")
-                && node.attribute("Bitness") == Some("always64")
-                && node.parent().and_then(|parent| parent.attribute("Id"))
-                    == Some("EXOSNAP_DISTRIBUTION_OWNER_REMEMBERED")
+        fixed_scopes
+            && find("Package", "Scope", "$(var.PackageScope)").is_some()
+            && find("CustomAction", "Id", "SelectInstallScope").is_none()
+            && find("Property", "Id", "ExoSnapPackageIsPerUser").is_some_and(|node| node.attribute("Value") == Some("1") && node.attribute("Secure").is_none())
+            && text.contains("<?if $(var.ExoSnapPerUser) = 1 ?>\n    <Property Id=\"ExoSnapPackageIsPerUser\" Value=\"1\" />\n    <?endif ?>"),
+        "package scope and registry hive must be fixed by per-user authoring, never selected by public properties",
+    );
+    require(
+        doc.descendants().any(|node| {
+            node.has_tag_name("Launch")
+                && node.attribute("Condition")
+                    == Some("Installed OR NOT ExoSnapOtherScopeInstalled")
         }),
-        "distribution owner AppSearch must read the authoritative 64-bit HKLM product marker",
+        "new installations must refuse an existing opposite-scope registration",
     );
     let caller_condition = "NOT EXOSNAP_DISTRIBUTION_OWNER OR EXOSNAP_DISTRIBUTION_OWNER = \"direct\" OR EXOSNAP_DISTRIBUTION_OWNER = \"winget\" OR EXOSNAP_DISTRIBUTION_OWNER = \"chocolatey\"";
     require(
@@ -67,7 +103,7 @@ pub(super) fn validate(text: &str, report: &mut ValidationReport) {
     );
     require(
         find("RegistryValue", "Name", "DistributionOwner").is_some_and(|owner| {
-            owner.attribute("Root") == Some("HKLM")
+            owner.attribute("Root") == Some("$(var.ProductHive)")
                 && owner.attribute("Key") == Some("Software\\ExoSnap")
                 && owner.attribute("Type") == Some("string")
                 && owner.attribute("Value") == Some("[EXOSNAP_RESOLVED_DISTRIBUTION_OWNER]")
@@ -77,13 +113,13 @@ pub(super) fn validate(text: &str, report: &mut ValidationReport) {
                             component.children().any(|node| {
                                 node.has_tag_name("RegistryValue")
                                     && node.attribute("Name") == Some(name)
-                                    && node.attribute("Root") == Some("HKLM")
+                                    && node.attribute("Root") == Some("$(var.ProductHive)")
                                     && node.attribute("Key") == Some("Software\\ExoSnap")
                             })
                         })
                 })
         }),
-        "distribution owner must be persisted with installed and InstallPath in the same HKLM product component",
+        "distribution owner must be persisted with installed and InstallPath in the same fixed-scope product component",
     );
     require(
         find("Binary", "Id", "DistributionOwnerProbe").is_some_and(|node| {
@@ -120,21 +156,21 @@ pub(super) fn validate(text: &str, report: &mut ValidationReport) {
         ),
         (
             "ResolveDistributionOwnerFromRegistry",
-            "[EXOSNAP_DISTRIBUTION_OWNER_REMEMBERED]",
+            "[ExoSnapDistributionOwnerRemembered]",
             "ResolveDistributionOwnerFromCaller",
-            "NOT EXOSNAP_DISTRIBUTION_OWNER AND EXOSNAP_DISTRIBUTION_OWNER_REMEMBERED AND EXOSNAP_DISTRIBUTION_OWNER_STRING",
+            "NOT EXOSNAP_DISTRIBUTION_OWNER AND ExoSnapDistributionOwnerRemembered AND ExoSnapDistributionOwnerString",
         ),
         (
             "ResolveDistributionOwnerUnknown",
             "unknown",
             "ResolveDistributionOwnerFromRegistry",
-            "NOT EXOSNAP_DISTRIBUTION_OWNER AND EXOSNAP_DISTRIBUTION_OWNER_PRESENT AND (NOT EXOSNAP_DISTRIBUTION_OWNER_REMEMBERED OR NOT EXOSNAP_DISTRIBUTION_OWNER_STRING)",
+            "NOT EXOSNAP_DISTRIBUTION_OWNER AND ExoSnapDistributionOwnerPresent AND (NOT ExoSnapDistributionOwnerRemembered OR NOT ExoSnapDistributionOwnerString)",
         ),
         (
             "ResolveDistributionOwnerDefault",
             "direct",
             "ResolveDistributionOwnerUnknown",
-            "NOT EXOSNAP_DISTRIBUTION_OWNER AND NOT EXOSNAP_DISTRIBUTION_OWNER_REMEMBERED AND NOT EXOSNAP_DISTRIBUTION_OWNER_PRESENT",
+            "NOT EXOSNAP_DISTRIBUTION_OWNER AND NOT ExoSnapDistributionOwnerRemembered AND NOT ExoSnapDistributionOwnerPresent",
         ),
     ];
     for (id, value, after, condition) in actions {
@@ -164,12 +200,9 @@ pub(super) fn validate(text: &str, report: &mut ValidationReport) {
     require(
         doc.descendants().any(|node| {
             node.has_tag_name("MajorUpgrade")
-                && matches!(
-                    node.attribute("Schedule"),
-                    None | Some("afterInstallValidate")
-                )
+                && node.attribute("Schedule") == Some("afterInstallInitialize")
         }),
-        "distribution ownership resolution requires product removal after launch validation",
+        "major upgrades must remove the previous product inside the rollback transaction",
     );
 }
 
@@ -214,6 +247,32 @@ mod tests {
     }
 
     #[test]
+    fn probe_outputs_cannot_be_supplied_by_authored_properties() {
+        for property in [
+            "ExoSnapDistributionOwnerRemembered",
+            "ExoSnapDistributionOwnerPresent",
+            "ExoSnapDistributionOwnerString",
+            "ExoSnapInstallPath",
+            "ExoSnapLegacyInstallPath",
+            "ExoSnapSetupManaged",
+            "ExoSnapHiddenCurrentMsi",
+            "ExoSnapHiddenRelatedMsi",
+            "ExoSnapOtherScopeInstalled",
+        ] {
+            for count in [1, 2] {
+                let authored = format!(r#"<Property Id="{property}" Value="1" />"#).repeat(count);
+                let mutated = PACKAGE.replace("</Package>", &format!("{authored}</Package>"));
+                let mut report = ValidationReport::default();
+                validate(&mutated, &mut report);
+                assert!(
+                    !report.ok(),
+                    "{count} authored {property} properties escaped validation"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn ownership_schema_rejects_missing_defaults_and_non_authoritative_markers() {
         for (from, to) in [
             (
@@ -233,12 +292,12 @@ mod tests {
                 "After=\"RemoveExistingProducts\" />",
             ),
             ("Value=\"unknown\"", "Value=\"direct\""),
-            ("AND EXOSNAP_DISTRIBUTION_OWNER_STRING", ""),
+            ("AND ExoSnapDistributionOwnerString", ""),
             (
-                "AND NOT EXOSNAP_DISTRIBUTION_OWNER_PRESENT",
-                "AND EXOSNAP_DISTRIBUTION_OWNER_PRESENT",
+                "AND NOT ExoSnapDistributionOwnerPresent",
+                "AND ExoSnapDistributionOwnerPresent",
             ),
-            ("Bitness=\"always64\"", "Bitness=\"always32\""),
+            ("ProductHive = HKCU", "ProductHive = HKLM"),
             ("Name=\"DistributionOwner\"", "Name=\"OtherOwner\""),
             (
                 "Value=\"[EXOSNAP_RESOLVED_DISTRIBUTION_OWNER]\"",
@@ -253,11 +312,11 @@ mod tests {
                 "After=\"RemoveExistingProducts\" Condition=\"EXOSNAP_DISTRIBUTION_OWNER\"",
             ),
             (
-                "Value=\"[EXOSNAP_DISTRIBUTION_OWNER_REMEMBERED]\"",
+                "Value=\"[ExoSnapDistributionOwnerRemembered]\"",
                 "Value=\"direct\"",
             ),
             (
-                "NOT EXOSNAP_DISTRIBUTION_OWNER AND NOT EXOSNAP_DISTRIBUTION_OWNER_REMEMBERED",
+                "NOT EXOSNAP_DISTRIBUTION_OWNER AND NOT ExoSnapDistributionOwnerRemembered",
                 "NOT EXOSNAP_DISTRIBUTION_OWNER",
             ),
         ] {
@@ -269,7 +328,7 @@ mod tests {
             validate(&PACKAGE.replace(from, to), &mut report);
             assert!(!report.ok(), "mutation escaped: {from} -> {to}");
         }
-        let marker_start = PACKAGE.find("        <RegistryValue Root=\"HKLM\"\n                       Key=\"Software\\ExoSnap\"\n                       Name=\"DistributionOwner\"").unwrap();
+        let marker_start = PACKAGE.find("        <RegistryValue Root=\"$(var.ProductHive)\"\n                       Key=\"Software\\ExoSnap\"\n                       Name=\"DistributionOwner\"").unwrap();
         let marker_end = marker_start + PACKAGE[marker_start..].find("/>").unwrap() + 2;
         let marker = &PACKAGE[marker_start..marker_end];
         let moved = PACKAGE.replace(marker, "").replace("    <Component Id=\"LegacyHandoff\"", &format!("    <Component Id=\"WrongOwner\" Directory=\"INSTALLFOLDER\">{marker}</Component>\n    <Component Id=\"LegacyHandoff\""));

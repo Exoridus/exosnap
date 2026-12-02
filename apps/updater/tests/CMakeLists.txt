@@ -39,6 +39,13 @@ exosnap_add_gtest(
     LIBRARIES exosnap_updater_logic
 )
 
+exosnap_add_gtest(
+    NAME    test_updater_manual_context
+    TEST_PREFIX updater.
+    SOURCES test_updater_manual_context.cpp
+    LIBRARIES exosnap_updater_logic
+)
+
 # The verification-only failure seam: unarmed by default, one named fault, and
 # an unrecognised name arms nothing. Pure environment reading; no process, no
 # elevation, no installer.

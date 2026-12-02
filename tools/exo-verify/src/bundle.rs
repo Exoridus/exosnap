@@ -20,7 +20,9 @@ pub const INVENTORY_NAME: &str = "bundle.json";
 #[serde(rename_all = "kebab-case")]
 pub enum FileRole {
     Installer,
+    UserInstaller,
     Setup,
+    SetupAllUsers,
     Portable,
     Runtime,
     Metadata,
@@ -59,10 +61,61 @@ impl Inventory {
     pub fn packages(&self) -> BTreeMap<String, String> {
         self.files
             .iter()
-            .filter(|f| matches!(f.role, FileRole::Installer | FileRole::Portable))
+            .filter(|f| {
+                matches!(
+                    f.role,
+                    FileRole::Installer | FileRole::UserInstaller | FileRole::Portable
+                ) || (self.file(FileRole::SetupAllUsers).is_some()
+                    && matches!(f.role, FileRole::Setup | FileRole::SetupAllUsers))
+            })
             .map(|f| (file_name(&f.path).to_string(), f.sha256.clone()))
             .collect()
     }
+
+    pub fn validate_packages(&self) -> Result<()> {
+        for (role, expected) in [
+            (FileRole::Installer, installer_name(&self.product_version)),
+            (
+                FileRole::UserInstaller,
+                user_installer_name(&self.product_version),
+            ),
+            (FileRole::Setup, setup_name(&self.product_version)),
+            (
+                FileRole::SetupAllUsers,
+                setup_all_users_name(&self.product_version),
+            ),
+            (FileRole::Portable, portable_name(&self.product_version)),
+        ] {
+            let files: Vec<_> = self.files.iter().filter(|file| file.role == role).collect();
+            ensure!(files.len() <= 1, "duplicate package role {role:?}");
+            if matches!(role, FileRole::Installer | FileRole::Portable) {
+                ensure!(files.len() == 1, "bundle lacks {role:?}");
+            }
+            if let Some(file) = files.first() {
+                ensure!(
+                    file_name(&file.path) == expected,
+                    "{role:?} must be named {expected}"
+                );
+            }
+        }
+        validate_scoped_setup(
+            self.file(FileRole::UserInstaller).is_some(),
+            self.file(FileRole::Setup).is_some(),
+            self.file(FileRole::SetupAllUsers).is_some(),
+        )
+    }
+}
+
+fn validate_scoped_setup(user_installer: bool, setup: bool, all_users: bool) -> Result<()> {
+    // A lone Setup is the legacy machine bundle. Once either scoped marker is
+    // present, a Setup pair must include its corresponding per-user MSI.
+    if all_users || user_installer && setup {
+        ensure!(
+            user_installer && setup && all_users,
+            "scoped Setup requires the user MSI and both user and machine bundles"
+        );
+    }
+    Ok(())
 }
 
 /// A verified bundle on disk.
@@ -100,9 +153,11 @@ pub struct CreateRequest {
     pub source_commit: String,
     pub candidate_id: String,
     pub installer: PathBuf,
+    pub user_installer: Option<PathBuf>,
     /// The offline Setup bootstrapper; optional so a bundle can be assembled
     /// before the Burn toolchain exists.
     pub setup: Option<PathBuf>,
+    pub setup_all_users: Option<PathBuf>,
     pub portable: PathBuf,
     pub runtimes: Vec<PathBuf>,
     pub metadata: Vec<PathBuf>,
@@ -150,6 +205,14 @@ pub fn setup_name(version: &str) -> String {
     format!("ExoSnap-{version}-Setup.exe")
 }
 
+pub fn user_installer_name(version: &str) -> String {
+    format!("ExoSnap-{version}-windows-x64-user.msi")
+}
+
+pub fn setup_all_users_name(version: &str) -> String {
+    format!("ExoSnap-{version}-Setup-AllUsers.exe")
+}
+
 pub fn portable_name(version: &str) -> String {
     format!("ExoSnap-{version}-windows-x64-portable.zip")
 }
@@ -165,6 +228,11 @@ pub fn is_final_version(version: &str) -> bool {
 }
 
 pub fn create(request: &CreateRequest) -> Result<Bundle> {
+    validate_scoped_setup(
+        request.user_installer.is_some(),
+        request.setup.is_some(),
+        request.setup_all_users.is_some(),
+    )?;
     ensure!(
         is_final_version(&request.product_version),
         "'{}' is not a final x.y.z version; a candidate carries the version it will be published as",
@@ -191,6 +259,12 @@ pub fn create(request: &CreateRequest) -> Result<Bundle> {
     if let Some(setup) = &request.setup {
         check_name(setup, &setup_name(&request.product_version))?;
     }
+    if let Some(msi) = &request.user_installer {
+        check_name(msi, &user_installer_name(&request.product_version))?;
+    }
+    if let Some(setup) = &request.setup_all_users {
+        check_name(setup, &setup_all_users_name(&request.product_version))?;
+    }
 
     let mut files = Vec::new();
     let mut place = |source: &Path, dir: &str, role: FileRole| -> Result<()> {
@@ -216,8 +290,14 @@ pub fn create(request: &CreateRequest) -> Result<Bundle> {
         Ok(())
     };
     place(&request.installer, "packages", FileRole::Installer)?;
+    if let Some(msi) = &request.user_installer {
+        place(msi, "packages", FileRole::UserInstaller)?;
+    }
     if let Some(setup) = &request.setup {
         place(setup, "packages", FileRole::Setup)?;
+    }
+    if let Some(setup) = &request.setup_all_users {
+        place(setup, "packages", FileRole::SetupAllUsers)?;
     }
     place(&request.portable, "packages", FileRole::Portable)?;
     for runtime in &request.runtimes {
@@ -275,11 +355,7 @@ pub fn open(root: &Path) -> Result<Bundle> {
         is_final_version(&inventory.product_version),
         "bundle version is not x.y.z"
     );
-    ensure!(
-        inventory.file(FileRole::Installer).is_some()
-            && inventory.file(FileRole::Portable).is_some(),
-        "a bundle must carry both the installer and the portable package"
-    );
+    inventory.validate_packages()?;
 
     let mut listed = BTreeMap::new();
     for file in &inventory.files {
@@ -300,7 +376,11 @@ pub fn open(root: &Path) -> Result<Bundle> {
                 size
             );
         }
-        listed.insert(file.path.clone(), ());
+        ensure!(
+            listed.insert(file.path.clone(), ()).is_none(),
+            "duplicate inventory path {}",
+            file.path
+        );
     }
     for path in walk(root)? {
         if path != INVENTORY_NAME && !listed.contains_key(&path) {
@@ -406,19 +486,32 @@ pub mod tests {
     use super::*;
 
     pub fn fixture(dir: &Path, version: &str) -> Bundle {
+        fixture_with_scope(dir, version, false)
+    }
+
+    pub fn fixture_with_scope(dir: &Path, version: &str, scoped: bool) -> Bundle {
         let src = dir.join("src");
         fs::create_dir_all(&src).unwrap();
         let installer = src.join(installer_name(version));
         let portable = src.join(portable_name(version));
         fs::write(&installer, b"msi bytes").unwrap();
         fs::write(&portable, b"zip bytes").unwrap();
+        let artifact = |name: String, bytes: &[u8]| {
+            scoped.then(|| {
+                let path = src.join(name);
+                fs::write(&path, bytes).unwrap();
+                path
+            })
+        };
         create(&CreateRequest {
             out_dir: dir.join("bundle"),
             product_version: version.to_string(),
             source_commit: "0123456789abcdef0123456789abcdef01234567".to_string(),
             candidate_id: format!("{version}-test"),
             installer,
-            setup: None,
+            user_installer: artifact(user_installer_name(version), b"user msi bytes"),
+            setup: artifact(setup_name(version), b"user setup bytes"),
+            setup_all_users: artifact(setup_all_users_name(version), b"machine setup bytes"),
             portable,
             runtimes: vec![],
             metadata: vec![],
@@ -426,6 +519,48 @@ pub mod tests {
             inputs: BTreeMap::new(),
         })
         .unwrap()
+    }
+
+    #[test]
+    fn scoped_artifacts_are_bound_and_ambiguous_inventories_are_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let bundle = fixture_with_scope(dir.path(), "0.12.0", true);
+        assert_eq!(bundle.inventory.packages().len(), 5);
+        for role in [
+            FileRole::Installer,
+            FileRole::UserInstaller,
+            FileRole::Setup,
+            FileRole::SetupAllUsers,
+            FileRole::Portable,
+        ] {
+            let file = bundle.inventory.file(role).unwrap();
+            assert_eq!(
+                bundle.inventory.packages()[file_name(&file.path)],
+                sha256_file(&bundle.path_of(file)).unwrap().0
+            );
+            let mut duplicate = bundle.inventory.clone();
+            duplicate.files.push(file.clone());
+            fs::write(
+                bundle.root.join(INVENTORY_NAME),
+                serde_json::to_vec(&duplicate).unwrap(),
+            )
+            .unwrap();
+            assert!(open(&bundle.root).is_err(), "duplicate {role:?}");
+        }
+        for role in [
+            FileRole::UserInstaller,
+            FileRole::Setup,
+            FileRole::SetupAllUsers,
+        ] {
+            let mut missing = bundle.inventory.clone();
+            missing.files.retain(|file| file.role != role);
+            fs::write(
+                bundle.root.join(INVENTORY_NAME),
+                serde_json::to_vec(&missing).unwrap(),
+            )
+            .unwrap();
+            assert!(open(&bundle.root).is_err(), "omitted {role:?}");
+        }
     }
 
     #[test]
@@ -445,7 +580,9 @@ pub mod tests {
             source_commit: "0123456789abcdef0123456789abcdef01234567".to_string(),
             candidate_id: "0.10.1-test".to_string(),
             installer,
+            user_installer: None,
             setup: Some(setup),
+            setup_all_users: None,
             portable,
             runtimes: vec![],
             metadata: vec![],
@@ -528,7 +665,9 @@ pub mod tests {
             source_commit: "0123456789abcdef0123456789abcdef01234567".into(),
             candidate_id: "c".into(),
             installer: src.clone(),
+            user_installer: None,
             setup: None,
+            setup_all_users: None,
             portable: src,
             runtimes: vec![],
             metadata: vec![],

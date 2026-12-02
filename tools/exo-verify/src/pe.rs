@@ -106,6 +106,8 @@ pub fn imports_of(path: &Path) -> Result<Vec<String>> {
 /// Anything imported that is neither shipped, listed here, nor part of the
 /// MSVC redistributable is an unresolved dependency.
 pub const WINDOWS_SYSTEM_DLLS: &[&str] = &[
+    "msi.dll",
+    "wintrust.dll",
     "kernel32.dll",
     "advapi32.dll",
     "ntdll.dll",
@@ -258,6 +260,22 @@ pub fn audit_tree(root: &Path) -> Result<Audit> {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    #[test]
+    fn installer_and_trust_imports_are_system_but_lookalike_helpers_are_not() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("exosnap-updater.exe"),
+            synthetic_pe(&["MSI.DLL", "WINTRUST.DLL", "wintrust-helper.dll"]),
+        )
+        .unwrap();
+        let audit = audit_tree(dir.path()).unwrap();
+        assert_eq!(audit.system, 2);
+        assert_eq!(
+            audit.unresolved,
+            vec!["exosnap-updater.exe -> wintrust-helper.dll".to_string()]
+        );
+    }
 
     #[test]
     fn reads_the_imports_of_this_test_binary() {

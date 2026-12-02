@@ -17,15 +17,17 @@ class SetupController : public QObject {
     Q_PROPERTY(QString primaryText READ primaryText NOTIFY changed FINAL)
     Q_PROPERTY(QString secondaryText READ secondaryText NOTIFY changed FINAL)
     Q_PROPERTY(QString statusTone READ statusTone NOTIFY changed FINAL)
-    Q_PROPERTY(QString installPath READ installPath CONSTANT FINAL)
+    Q_PROPERTY(QString installPath READ installPath NOTIFY changed FINAL)
     Q_PROPERTY(QString licenseText READ licenseText CONSTANT FINAL)
     Q_PROPERTY(bool decision READ decision NOTIFY changed FINAL)
+    Q_PROPERTY(bool elevationRequired READ elevationRequired NOTIFY changed FINAL)
     Q_PROPERTY(bool closeEnabled READ closeEnabled NOTIFY changed FINAL)
     Q_PROPERTY(bool cancelConfirmationVisible READ cancelConfirmationVisible NOTIFY changed FINAL)
     Q_PROPERTY(bool passive READ passive CONSTANT FINAL)
     Q_PROPERTY(bool indeterminate READ indeterminate NOTIFY changed FINAL)
     Q_PROPERTY(bool desktopShortcut READ desktopShortcut WRITE setDesktopShortcut NOTIFY changed FINAL)
     Q_PROPERTY(bool removeUserData READ removeUserData WRITE setRemoveUserData NOTIFY changed FINAL)
+    Q_PROPERTY(bool canRemoveUserData READ canRemoveUserData NOTIFY changed FINAL)
     Q_PROPERTY(qreal progress READ progress NOTIFY changed FINAL)
 
   public:
@@ -44,15 +46,18 @@ class SetupController : public QObject {
     [[nodiscard]] QString installPath() const;
     [[nodiscard]] QString licenseText() const;
     [[nodiscard]] bool decision() const;
+    [[nodiscard]] bool elevationRequired() const;
     [[nodiscard]] bool closeEnabled() const;
     [[nodiscard]] bool cancelConfirmationVisible() const;
     [[nodiscard]] bool passive() const;
     [[nodiscard]] bool indeterminate() const;
     [[nodiscard]] bool desktopShortcut() const;
     [[nodiscard]] bool removeUserData() const;
+    [[nodiscard]] bool canRemoveUserData() const;
     [[nodiscard]] qreal progress() const;
     void setDesktopShortcut(bool enabled);
     void setRemoveUserData(bool enabled);
+    void setCanRemoveUserData(bool enabled);
     Q_INVOKABLE void activatePrimary();
     Q_INVOKABLE void activateSecondary();
     Q_INVOKABLE void chooseRepair();
@@ -86,11 +91,15 @@ class SetupController : public QObject {
     bool uninstall_requested_ = false;
     bool repair_requested_ = false;
     bool installed_ = false;
+    bool machine_scope_ = false;
+    bool runtime_required_ = false;
     bool can_cancel_ = false;
     bool measured_ = false;
     bool cancelling_ = false;
     bool desktop_shortcut_ = false;
     bool remove_user_data_ = false;
+    bool can_remove_user_data_ = true;
+    bool data_cleanup_failed_ = false;
     bool restart_pending_ = false;
     bool cancel_confirmation_ = false;
     bool files_in_use_ = false;

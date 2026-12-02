@@ -198,7 +198,8 @@ impl Drop for ProbeLibrary {
 fn build_probe(root: &Path, scratch: &Path, registry_key: Option<&str>) -> std::path::PathBuf {
     let dll = scratch.join("exosnap-msi-owner-probe.dll");
     let mut command = Command::new("cl.exe");
-    command.args(["/nologo", "/std:c++20", "/W4", "/WX", "/MT", "/LD"]);
+    command.args(["/nologo", "/std:c++20", "/EHsc", "/W4", "/WX", "/MT", "/LD"]);
+    command.arg(format!("/I{}", root.join("libs/update/include").display()));
     if let Some(key) = registry_key {
         command.arg("/DEXOSNAP_OWNER_PROBE_TEST_ROOT=HKEY_CURRENT_USER");
         command.arg(format!(
@@ -208,6 +209,8 @@ fn build_probe(root: &Path, scratch: &Path, registry_key: Option<&str>) -> std::
     }
     let output = command
         .arg(root.join("packaging/msi/DistributionOwnerProbe.cpp"))
+        .arg(root.join("libs/update/src/msi_registration.cpp"))
+        .arg(root.join("libs/update/src/msi_registration_win.cpp"))
         .arg("/link")
         .args(["msi.lib", "advapi32.lib"])
         .arg(format!("/OUT:{}", dll.display()))
@@ -378,34 +381,30 @@ fn build_registry_msi(
 ) -> std::path::PathBuf {
     let source = std::fs::read_to_string(root.join("packaging/msi/Package.wxs")).unwrap();
     let doc = roxmltree::Document::parse(&source).unwrap();
-    let node = doc
+    let mut fixture = source.clone();
+    // The native probe owns production metadata. The test-only public search
+    // demonstrates why AppSearch cannot supply that private state safely.
+    for node in doc
         .descendants()
-        .find(|n| n.attribute("Id") == Some("ExoSnapDistributionOwnerRemembered"))
-        .unwrap();
-    let search = &source[node.range()];
-    let mut fixture = source.replace(
-        search,
-        &search.replace("Root=\"HKLM\"", "Root=\"HKCU\"").replace(
-            "Key=\"Software\\ExoSnap\"",
-            &format!("Key=\"{}\"", registry.path),
-        ),
-    );
-    // The fixture retains the production search schema and resolver actions,
-    // but AppSearch can read only the unique scratch key, never product state.
-    for node in doc.descendants().filter(|n| {
-        (n.has_tag_name("RegistrySearch") || n.has_tag_name("DirectorySearch"))
-            && n.attribute("Id") != Some("ExoSnapDistributionOwnerRemembered")
-    }) {
+        .filter(|n| n.has_tag_name("RegistrySearch") || n.has_tag_name("DirectorySearch"))
+    {
         fixture = fixture.replace(&source[node.range()], "");
     }
-    if extra_probe {
-        let package = doc
-            .descendants()
-            .find(|n| n.has_tag_name("Package"))
-            .unwrap();
-        let package_end = &source[package.range().end - "</Package>".len()..package.range().end];
-        fixture = fixture.replace(package_end, &format!(r#"<Property Id="EXOSNAP_TEST_OWNER_PROBE" Secure="yes"><RegistrySearchRef Id="ExoSnapDistributionOwnerRemembered" /></Property>{package_end}"#));
-    }
+    let package = doc
+        .descendants()
+        .find(|n| n.has_tag_name("Package"))
+        .unwrap();
+    let package_end = &source[package.range().end - "</Package>".len()..package.range().end];
+    let search = format!(
+        r#"<Property Id="EXOSNAP_TEST_OWNER_REMEMBERED" Secure="yes"><RegistrySearch Id="ExoSnapTestOwnerSearch" Root="HKCU" Key="{}" Name="DistributionOwner" Type="raw" Bitness="always64" /></Property>"#,
+        registry.path
+    );
+    let extra = if extra_probe {
+        r#"<Property Id="EXOSNAP_TEST_OWNER_PROBE" Secure="yes"><RegistrySearchRef Id="ExoSnapTestOwnerSearch" /></Property>"#
+    } else {
+        ""
+    };
+    fixture = fixture.replace(package_end, &format!("{search}{extra}{package_end}"));
     let fixture_path = scratch.join("Package.wxs");
     std::fs::write(&fixture_path, fixture).unwrap();
     build_msi_source(root, scratch, &fixture_path, probe)
@@ -473,20 +472,16 @@ fn compiled_msi_preserves_distribution_ownership_without_installing() {
         "SELECT `Root`, `Key`, `Name`, `Type` FROM `RegLocator` WHERE `Signature_`='ExoSnapDistributionOwnerRemembered'",
         4,
     );
-    assert_eq!(
-        locator,
-        [vec!["2", "Software\\ExoSnap", "DistributionOwner", "18"]
-            .into_iter()
-            .map(String::from)
-            .collect::<Vec<_>>()]
+    assert!(
+        locator.is_empty(),
+        "the private owner must come only from the native probe"
     );
-    assert_eq!(
+    assert!(
         rows(
             &database,
             "SELECT `Property` FROM `AppSearch` WHERE `Signature_`='ExoSnapDistributionOwnerRemembered'",
             1
-        ),
-        [vec!["EXOSNAP_DISTRIBUTION_OWNER_REMEMBERED".to_string()]]
+        ).is_empty()
     );
     assert_eq!(get(&session, "EXOSNAP_DISTRIBUTION_OWNER"), "");
     assert!(
@@ -531,6 +526,79 @@ fn compiled_msi_preserves_distribution_ownership_without_installing() {
         assert!(number("ProbeDistributionOwner") < number("LaunchConditions"));
         if table == "InstallExecuteSequence" {
             assert!(number("ProbeDistributionOwner") < number("RemoveExistingProducts"));
+        }
+        assert!(number("ProbeDistributionOwner") < number("RestoreExistingInstallPath"));
+        assert!(number("RestoreExistingInstallPath") < number("CostFinalize"));
+        let restore = rows(
+            &database,
+            &format!(
+                "SELECT `Condition` FROM `{table}` WHERE `Action`='RestoreExistingInstallPath'"
+            ),
+            1,
+        );
+        let hidden_actions = rows(
+            &database,
+            "SELECT `Action`, `Type`, `Target` FROM `CustomAction` WHERE `Source`='ARPSYSTEMCOMPONENT'",
+            3,
+        );
+        assert!(!hidden_actions.is_empty());
+        let mut hidden_actions_in_sequence = 0;
+        for action in &hidden_actions {
+            assert_eq!(&action[1..], ["51", "1"]);
+            let condition = rows(
+                &database,
+                &format!(
+                    "SELECT `Condition` FROM `{table}` WHERE `Action`='{}'",
+                    action[0]
+                ),
+                1,
+            );
+            if condition.is_empty() {
+                continue;
+            }
+            assert_eq!(condition.len(), 1);
+            hidden_actions_in_sequence += 1;
+            for (installed, marker, hidden, expected) in [
+                ("1", "", "1", true),
+                ("1", "1", "", true),
+                ("1", "", "", false),
+                ("", "", "1", false),
+            ] {
+                set(&session, "Installed", installed);
+                set(&session, "ExoSnapSetupManaged", marker);
+                set(&session, "ExoSnapHiddenCurrentMsi", hidden);
+                set(&session, "ARPSYSTEMCOMPONENT", "");
+                assert_eq!(
+                    unsafe { MsiEvaluateConditionW(session.0, wide(&condition[0][0]).as_ptr()) },
+                    u32::from(expected)
+                );
+                if expected {
+                    assert_eq!(
+                        unsafe { MsiDoActionW(session.0, wide(&action[0]).as_ptr()) },
+                        0
+                    );
+                }
+                assert_eq!(
+                    get(&session, "ARPSYSTEMCOMPONENT"),
+                    if expected { "1" } else { "" }
+                );
+            }
+        }
+        assert_eq!(hidden_actions_in_sequence, 1);
+        for (installed, related) in [("1", ""), ("", "{11111111-2222-3333-4444-555555555555}")] {
+            set(&session, "Installed", installed);
+            set(&session, "WIX_UPGRADE_DETECTED", related);
+            set(&session, "ExoSnapInstallPath", "D:\\Recovered ExoSnap\\");
+            set(&session, "INSTALLFOLDER", "C:\\Wrong Default\\");
+            assert_eq!(
+                unsafe { MsiEvaluateConditionW(session.0, wide(&restore[0][0]).as_ptr()) },
+                1
+            );
+            assert_eq!(
+                unsafe { MsiDoActionW(session.0, wide("RestoreExistingInstallPath").as_ptr()) },
+                0
+            );
+            assert_eq!(get(&session, "INSTALLFOLDER"), "D:\\Recovered ExoSnap\\");
         }
     }
 
@@ -600,14 +668,10 @@ fn compiled_msi_preserves_distribution_ownership_without_installing() {
             set(&session, "Installed", installed);
             set(&session, "WIX_UPGRADE_DETECTED", upgrading);
             set(&session, "EXOSNAP_DISTRIBUTION_OWNER", caller);
+            set(&session, "ExoSnapDistributionOwnerRemembered", remembered);
             set(
                 &session,
-                "EXOSNAP_DISTRIBUTION_OWNER_REMEMBERED",
-                remembered,
-            );
-            set(
-                &session,
-                "EXOSNAP_DISTRIBUTION_OWNER_STRING",
+                "ExoSnapDistributionOwnerString",
                 if remembered.is_empty() { "" } else { "1" },
             );
             set(&session, "EXOSNAP_RESOLVED_DISTRIBUTION_OWNER", "stale");
@@ -690,7 +754,7 @@ fn compiled_appsearch_cannot_distinguish_empty_owner_from_missing() {
             set(&session, "EXOSNAP_DISTRIBUTION_OWNER", "");
             set(
                 &session,
-                "EXOSNAP_DISTRIBUTION_OWNER_REMEMBERED",
+                "EXOSNAP_TEST_OWNER_REMEMBERED",
                 if seeded { sentinel_a } else { "" },
             );
             set(
@@ -702,7 +766,7 @@ fn compiled_appsearch_cannot_distinguish_empty_owner_from_missing() {
                 unsafe { MsiDoActionW(session.0, wide("AppSearch").as_ptr()) },
                 0
             );
-            let remembered = get(&session, "EXOSNAP_DISTRIBUTION_OWNER_REMEMBERED");
+            let remembered = get(&session, "EXOSNAP_TEST_OWNER_REMEMBERED");
             let probe = get(&session, "EXOSNAP_TEST_OWNER_PROBE");
             if let Some(owner) = owner.filter(|owner| !owner.is_empty()) {
                 assert_eq!(remembered, owner);
@@ -715,6 +779,69 @@ fn compiled_appsearch_cannot_distinguish_empty_owner_from_missing() {
             }
             eprintln!(
                 "owner={owner:?} seeded={seeded}: remembered={remembered:?}, probe={probe:?}"
+            );
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires x64 MSVC and WiX 4; uses only a unique HKCU Software\\ExoSnapTests key"]
+fn compiled_msi_probe_keeps_missing_maintenance_owner_unknown() {
+    let _session_lock = MSI_SESSION_LOCK.lock().unwrap();
+    assert!(unsafe { CoInitializeEx(std::ptr::null_mut(), 2) } >= 0);
+    let _com = Com;
+    let registry = RegistryFixture::create();
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let scratch = tempfile::tempdir().unwrap();
+    let dll = build_probe(&root, scratch.path(), Some(&registry.path));
+    let probe = ProbeLibrary::open(&dll);
+    let msi = build_registry_msi(&root, scratch.path(), &registry, &dll, false);
+    for (installed, upgrading, expected) in [
+        ("", "", "direct"),
+        ("1", "", "unknown"),
+        ("", "{11111111-2222-3333-4444-555555555555}", "unknown"),
+    ] {
+        let mut session = 0;
+        assert_eq!(
+            unsafe { MsiOpenPackageExW(wide(&msi.to_string_lossy()).as_ptr(), 1, &mut session) },
+            0
+        );
+        let session = Handle(session);
+        set(&session, "Installed", installed);
+        set(&session, "WIX_UPGRADE_DETECTED", upgrading);
+        // This scratch-key probe tests ownership policy after a maintenance
+        // identity has been established. Real MSI context and destination
+        // recovery require the disposable-guest installation scenarios.
+        probe.run(&session);
+        assert_eq!(
+            get(&session, "ExoSnapDistributionOwnerPresent"),
+            if expected == "unknown" { "1" } else { "" }
+        );
+        assert_eq!(get(&session, "ExoSnapDistributionOwnerRemembered"), "");
+        assert_eq!(get(&session, "ExoSnapDistributionOwnerString"), "");
+        let database = Handle(unsafe { MsiGetActiveDatabase(session.0) });
+        for table in ["InstallUISequence", "InstallExecuteSequence"] {
+            set(&session, "EXOSNAP_RESOLVED_DISTRIBUTION_OWNER", "stale");
+            for action in rows(
+                &database,
+                &format!("SELECT `Action`, `Condition` FROM `{table}` ORDER BY `Sequence`"),
+                2,
+            )
+            .iter()
+            .filter(|row| row[0].starts_with("ResolveDistributionOwner"))
+            {
+                match unsafe { MsiEvaluateConditionW(session.0, wide(&action[1]).as_ptr()) } {
+                    0 => {}
+                    1 => assert_eq!(
+                        unsafe { MsiDoActionW(session.0, wide(&action[0]).as_ptr()) },
+                        0
+                    ),
+                    result => panic!("unexpected MSI condition result {result}"),
+                }
+            }
+            assert_eq!(
+                get(&session, "EXOSNAP_RESOLVED_DISTRIBUTION_OWNER"),
+                expected
             );
         }
     }
@@ -800,7 +927,7 @@ fn compiled_msi_probe_preserves_empty_and_unknown_owners_without_installing() {
         let database = Handle(unsafe { MsiGetActiveDatabase(session.0) });
         assert_eq!(
             rows(&database, "SELECT `Property` FROM `AppSearch`", 1),
-            [vec!["EXOSNAP_DISTRIBUTION_OWNER_REMEMBERED".to_string()]]
+            [vec!["EXOSNAP_TEST_OWNER_REMEMBERED".to_string()]]
         );
         assert_eq!(
             rows(&database, "SELECT `Root`, `Key` FROM `RegLocator`", 2),
@@ -820,15 +947,15 @@ fn compiled_msi_probe_preserves_empty_and_unknown_owners_without_installing() {
         // Restricted MSI sessions reject Type 1 execution. Calling the actual
         // test-built export directly permits only its scratch-key read and
         // property write, without running an installer sequence.
-        set(&session, "EXOSNAP_DISTRIBUTION_OWNER_PRESENT", "stale");
+        set(&session, "ExoSnapDistributionOwnerPresent", "stale");
         probe.run(&session);
         assert_eq!(
-            get(&session, "EXOSNAP_DISTRIBUTION_OWNER_PRESENT"),
+            get(&session, "ExoSnapDistributionOwnerPresent"),
             if value.is_some() { "1" } else { "" }
         );
-        let remembered = get(&session, "EXOSNAP_DISTRIBUTION_OWNER_REMEMBERED");
+        let remembered = get(&session, "ExoSnapDistributionOwnerRemembered");
         assert_eq!(
-            get(&session, "EXOSNAP_DISTRIBUTION_OWNER_STRING"),
+            get(&session, "ExoSnapDistributionOwnerString"),
             if value.as_ref().is_some_and(|(kind, _)| *kind == 1) && !expected.is_empty() {
                 "1"
             } else {
@@ -907,7 +1034,7 @@ fn compiled_msi_probe_preserves_empty_and_unknown_owners_without_installing() {
         }
         eprintln!(
             "{label}: present={}, remembered={remembered:?}, retained={retained:?}",
-            get(&session, "EXOSNAP_DISTRIBUTION_OWNER_PRESENT")
+            get(&session, "ExoSnapDistributionOwnerPresent")
         );
     }
     drop(registry);
@@ -921,11 +1048,11 @@ fn compiled_msi_probe_preserves_empty_and_unknown_owners_without_installing() {
         unsafe { MsiDoActionW(session.0, wide("AppSearch").as_ptr()) },
         0
     );
-    set(&session, "EXOSNAP_DISTRIBUTION_OWNER_PRESENT", "stale");
-    set(&session, "EXOSNAP_DISTRIBUTION_OWNER_STRING", "stale");
+    set(&session, "ExoSnapDistributionOwnerPresent", "stale");
+    set(&session, "ExoSnapDistributionOwnerString", "stale");
     probe.run(&session);
-    assert_eq!(get(&session, "EXOSNAP_DISTRIBUTION_OWNER_PRESENT"), "");
-    assert_eq!(get(&session, "EXOSNAP_DISTRIBUTION_OWNER_STRING"), "");
+    assert_eq!(get(&session, "ExoSnapDistributionOwnerPresent"), "");
+    assert_eq!(get(&session, "ExoSnapDistributionOwnerString"), "");
     let database = Handle(unsafe { MsiGetActiveDatabase(session.0) });
     let default = rows(
         &database,

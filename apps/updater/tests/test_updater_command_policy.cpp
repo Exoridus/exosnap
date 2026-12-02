@@ -51,6 +51,18 @@ bool Available(const char* name, const FlowState& state) {
     return AvailableActions(state).contains(QString::fromLatin1(name));
 }
 
+TEST(UpdaterCommandPolicy, UnconfirmedLiveInstallerOffersNoMutatingCommand) {
+    auto state = Manual(UpdatePhase::Applying);
+    state.install_mode = exosnap::update::InstallMode::Installed;
+    state.install_state = InstallState::Unknown;
+    EXPECT_FALSE(state.terminal());
+    for (const auto* command :
+         {"updater.check", "updater.download", "updater.apply", "updater.retry", "updater.cancel", "updater.close"}) {
+        EXPECT_FALSE(VerdictFor(command, state).allowed()) << command;
+        EXPECT_FALSE(Available(command, state)) << command;
+    }
+}
+
 // -- the invariant that makes one table worth having -------------------------
 
 TEST(UpdaterCommandPolicy, AvailableActionsAgreesWithEveryVerdict) {
@@ -216,6 +228,15 @@ TEST(UpdaterCommandPolicy, ACancelledRunCanStartOverButHasNothingToRetry) {
     EXPECT_TRUE(VerdictFor("updater.close", state).allowed());
     EXPECT_FALSE(VerdictFor("updater.retry", state).allowed());
     EXPECT_FALSE(VerdictFor("updater.cancel", state).allowed());
+}
+
+TEST(UpdaterCommandPolicy, AnUnconfirmedInstallationCannotStartAFreshCheck) {
+    auto state = Manual(UpdatePhase::Cancelled);
+    state.install_state = InstallState::Unknown;
+    state.retry_entry_step = UpStep::CloseApp;
+    EXPECT_EQ(VerdictFor("updater.check", state).code, QLatin1String(kBlocked));
+    EXPECT_TRUE(VerdictFor("updater.retry", state).allowed());
+    EXPECT_TRUE(VerdictFor("updater.close", state).allowed());
 }
 
 // -- close --------------------------------------------------------------------

@@ -6,8 +6,11 @@
 // worth testing and the registry read is the part that cannot be.
 
 #include <optional>
+#include <span>
 #include <string>
 
+#include <update/install_mode_detector.h>
+#include <update/msi_registration.h>
 #include <update/update_types.h>
 
 namespace exosnap::update {
@@ -31,6 +34,8 @@ struct InstallStamp {
     std::wstring install_dir;
     // Missing is a legacy direct installation. Present but invalid fails closed.
     std::optional<std::wstring> distribution_owner;
+    MsiInstallScope scope = MsiInstallScope::Machine;
+    bool setup_managed = false;
 };
 
 // The install-mode rule: this copy is Installed only when a hive stamped an
@@ -40,15 +45,32 @@ struct InstallStamp {
 // a machine that also has an MSI install sees the same marker, so the directory
 // comparison is what separates "an install exists here" from "I am it".
 //
-// Everything that is not provably the install is Portable, because that is the
-// direction that fails safely: a portable answer costs a directory rename that
-// an installation refuses honestly, while a wrong Installed answer runs msiexec
-// on behalf of a copy that could not show it is the installed one.
+// This overload classifies custom-record facts only. Runtime discovery also
+// checks Windows Installer before allowing an unmarked tree to become Portable.
 [[nodiscard]] InstallMode ClassifyInstallMode(const std::optional<InstallStamp>& stamp,
                                               const std::wstring& running_exe_dir) noexcept;
 
 [[nodiscard]] DistributionContext ClassifyDistributionContext(const std::optional<InstallStamp>& stamp,
                                                               const std::wstring& running_exe_dir,
                                                               bool adjacent_scoop_metadata = false);
+
+// Records remain ordered by the caller's registry authority. An unrelated
+// record must not hide a later path match or lend it distribution ownership.
+// The matched record is an owned snapshot of all its installation facts.
+[[nodiscard]] std::optional<InstallStamp> MatchInstallStamp(std::span<const InstallStamp> stamps,
+                                                            const std::wstring& directory);
+
+[[nodiscard]] DistributionContext ClassifyDistributionContext(std::span<const InstallStamp> stamps,
+                                                              const std::wstring& running_exe_dir,
+                                                              bool adjacent_scoop_metadata = false);
+
+[[nodiscard]] DistributionContext ClassifyDistributionContext(std::span<const InstallStamp> stamps,
+                                                              const MsiRegistrationSnapshot& registrations,
+                                                              const std::wstring& directory,
+                                                              bool adjacent_scoop_metadata = false);
+
+[[nodiscard]] std::optional<RegisteredInstallation>
+BindRegisteredInstallation(std::span<const InstallStamp> stamps, const MsiRegistrationSnapshot& registrations,
+                           const std::wstring& directory);
 
 } // namespace exosnap::update

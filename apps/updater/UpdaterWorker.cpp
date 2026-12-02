@@ -13,10 +13,14 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <shellapi.h>
+#include <msi.h>
+#include <msiquery.h>
 // clang-format on
 
 #include <QCoreApplication>
+#include <QDir>
 #include <QElapsedTimer>
+#include <QVersionNumber>
 
 #include <chrono>
 #include <cstdio>
@@ -24,6 +28,8 @@
 #include <filesystem>
 #include <fstream>
 #include <sstream>
+#include <string>
+#include <system_error>
 #include <variant>
 
 #include <update/distribution_context.h>
@@ -51,9 +57,11 @@ using exosnap::update::IsDowngrade;
 using exosnap::update::IsInstanceMutexPresent;
 using exosnap::update::LocateRelease;
 using exosnap::update::MakeSwapPlan;
+using exosnap::update::MsiInstallScope;
 using exosnap::update::ParseManifest;
 using exosnap::update::ParseSemVer;
 using exosnap::update::ReadInstallPath;
+using exosnap::update::ReadRegisteredInstallation;
 using exosnap::update::RenameOutcome;
 using exosnap::update::RepairOrphanedSwap;
 using exosnap::update::RestoreBackup;
@@ -270,11 +278,76 @@ bool WaitForProcessOrCancel(void* process_handle, std::chrono::milliseconds time
         if (r == WAIT_OBJECT_0) {
             return true;
         }
-        if (cancel.load() || std::chrono::steady_clock::now() >= deadline) {
+        if (r == WAIT_FAILED || cancel.load() || std::chrono::steady_clock::now() >= deadline) {
             return false;
         }
     }
 }
+
+void WaitForOwnedInstaller(void* process_handle, std::chrono::milliseconds timeout, const std::atomic<bool>& cancel,
+                           const std::function<void()>& still_running) {
+    if (WaitForProcessOrCancel(process_handle, timeout, cancel))
+        return;
+    still_running();
+    for (;;) {
+        const auto result =
+            ::WaitForSingleObject(static_cast<HANDLE>(process_handle), static_cast<DWORD>(kMsiPollInterval.count()));
+        if (result == WAIT_OBJECT_0)
+            return;
+        // A failed observation is not evidence that the installer exited.
+        // Avoid a hot loop while retaining its package and refusing a new run.
+        if (result == WAIT_FAILED)
+            ::Sleep(static_cast<DWORD>(kMsiPollInterval.count()));
+    }
+}
+
+// A verified repair may recache only the MSI that is already registered at
+// this location. A different ProductCode would strand Burn's maintenance record.
+bool MatchesRegisteredMsi(const std::wstring& package, MsiInstallScope scope, const std::wstring& directory) {
+    PMSIHANDLE database, view, row;
+    if (MsiOpenDatabaseW(package.c_str(), nullptr, &database) != ERROR_SUCCESS ||
+        MsiDatabaseOpenViewW(database, L"SELECT `Value` FROM `Property` WHERE `Property`='ProductCode'", &view) !=
+            ERROR_SUCCESS ||
+        MsiViewExecute(view, 0) != ERROR_SUCCESS || MsiViewFetch(view, &row) != ERROR_SUCCESS)
+        return false;
+
+    wchar_t product[39]{};
+    DWORD productLength = _countof(product);
+    if (MsiRecordGetStringW(row, 1, product, &productLength) != ERROR_SUCCESS || productLength != 38)
+        return false;
+    wchar_t location[32768]{};
+    DWORD length = _countof(location);
+    const auto context =
+        scope == MsiInstallScope::Machine ? MSIINSTALLCONTEXT_MACHINE : MSIINSTALLCONTEXT_USERUNMANAGED;
+    if (MsiGetProductInfoExW(product, nullptr, context, L"InstallLocation", location, &length) != ERROR_SUCCESS ||
+        length == 0)
+        return false;
+    // Missing program directories are repairable. Compare the registered path
+    // without requiring the damaged tree to exist on disk.
+    const auto recorded = QDir::cleanPath(QDir::fromNativeSeparators(QString::fromWCharArray(location)));
+    const auto requested = QDir::cleanPath(QDir::fromNativeSeparators(QString::fromStdWString(directory)));
+    return !requested.isEmpty() && recorded.compare(requested, Qt::CaseInsensitive) == 0;
+}
+
+namespace {
+QVersionNumber SharedRuntimeVersion(const fs::path& system_directory) {
+    const auto path = (system_directory / L"vcruntime140.dll").wstring();
+    DWORD ignored = 0;
+    const auto size = GetFileVersionInfoSizeW(path.c_str(), &ignored);
+    if (size == 0)
+        return {};
+    std::string bytes(size, '\0');
+    if (!GetFileVersionInfoW(path.c_str(), 0, size, bytes.data()))
+        return {};
+    VS_FIXEDFILEINFO* info = nullptr;
+    UINT info_size = 0;
+    if (!VerQueryValueW(bytes.data(), L"\\", reinterpret_cast<void**>(&info), &info_size) ||
+        info_size < sizeof(VS_FIXEDFILEINFO) || info->dwSignature != 0xfeef04bd)
+        return {};
+    return QVersionNumber{HIWORD(info->dwFileVersionMS), LOWORD(info->dwFileVersionMS), HIWORD(info->dwFileVersionLS),
+                          LOWORD(info->dwFileVersionLS)};
+}
+} // namespace
 
 bool LaunchExoSnapFrom(const std::wstring& install_dir) {
     const std::wstring exe = (fs::path(install_dir) / kExeName).wstring();
@@ -304,12 +377,24 @@ UpdaterWorker::UpdaterWorker(UpdaterArgs args, QObject* parent) : QObject(parent
 UpdaterWorker::~UpdaterWorker() = default;
 
 void UpdaterWorker::repair() {
-    if (args_.install_mode != InstallMode::Installed || !have_package_) {
+    if (abortedByCancel())
+        return;
+    // A failed repair download releases the Setup file lock. Its authenticated
+    // manifest still identifies the exact MSI that runDownload must verify.
+    const bool pending_setup_repair = repair_msi_ && package_is_setup_ && setup_scope_ &&
+                                      exosnap::update::SelectSetupManagedPackage(manifest_, *setup_scope_, true);
+    if (args_.install_mode != InstallMode::Installed || (!have_package_ && !pending_setup_repair)) {
         emit failed(FailureCase::VerifyInstallFailedMsi,
                     QStringLiteral("The verified MSI package is unavailable for repair."));
         return;
     }
+    if (!selfUpdateAllowed())
+        return;
     repair_msi_ = true;
+    if (package_is_setup_) {
+        if (!runDownload())
+            return;
+    }
     run(UpStep::CloseApp);
 }
 
@@ -362,11 +447,35 @@ void UpdaterWorker::run(UpStep entry) {
     (void)runLaunch();
 }
 
-bool UpdaterWorker::abortedByCancel() {
+bool UpdaterWorker::abortedByCancel(bool installer_started) {
     if (!cancel_.load()) {
         return false;
     }
-    emit cancelled();
+    emit cancelled(installer_started);
+    return true;
+}
+
+bool UpdaterWorker::tryCancelDownload() {
+    std::lock_guard lock(installer_launch_mutex_);
+    if (installer_launch_admitted_)
+        return false;
+    requestCancel();
+    return true;
+}
+
+void UpdaterWorker::prepareOperation() {
+    std::lock_guard lock(installer_launch_mutex_);
+    cancel_.store(false);
+    installer_launch_admitted_ = false;
+}
+
+bool UpdaterWorker::admitInstallerLaunch() {
+    std::lock_guard lock(installer_launch_mutex_);
+    // Progress is queued to the UI. Order accepted cancellation and process
+    // admission here so a stale Download display cannot authorize both.
+    if (cancel_.load())
+        return false;
+    installer_launch_admitted_ = true;
     return true;
 }
 
@@ -387,13 +496,22 @@ QString SelfUpdateRefusalReason(exosnap::update::DistributionContext distributio
 
 bool UpdaterWorker::selfUpdateAllowed() {
     // A staged updater runs outside the installation it would replace.
-    const QString reason =
-        SelfUpdateRefusalReason(exosnap::update::DetectDistributionContext(args_.install_dir.toStdWString()));
-    if (reason.isEmpty()) {
-        return true;
+    const auto distribution = exosnap::update::DetectDistributionContext(args_.install_dir.toStdWString());
+    const auto reason = SelfUpdateRefusalReason(distribution);
+    if (!reason.isEmpty()) {
+        emit selfUpdateBlocked(reason);
+        return false;
     }
-    emit selfUpdateBlocked(reason);
-    return false;
+    const auto registration = ReadRegisteredInstallation(args_.install_dir.toStdWString());
+    if (distribution.install_mode != args_.install_mode ||
+        (registered_installation_ && (!registration || registration->scope != registered_installation_->scope ||
+                                      registration->product_code != registered_installation_->product_code ||
+                                      registration->setup_managed != registered_installation_->setup_managed))) {
+        emit selfUpdateBlocked(QCoreApplication::translate(
+            "UpdaterWorker", "The installation changed. Open ExoSnap and check for updates again."));
+        return false;
+    }
+    return true;
 }
 
 // ── Manual mode ──────────────────────────────────────────────────────────────
@@ -503,6 +621,22 @@ bool UpdaterWorker::resolveRelease(bool* no_release) {
 // ── Step 1: Download ─────────────────────────────────────────────────────────
 bool UpdaterWorker::runDownload() {
     emit stepStarted(UpStep::Download);
+    if (repair_msi_ && setup_scope_) {
+        // Keep the manifest which authorized the applied bundle across download
+        // retries. A newly published version must never become the repair source.
+        const auto* msi = exosnap::update::SelectSetupManagedPackage(manifest_, *setup_scope_, true);
+        if (!msi) {
+            emit failed(
+                FailureCase::VerifyInstallFailedMsi,
+                QCoreApplication::translate("UpdaterWorker", "The signed update manifest has no MSI for repair."));
+            return false;
+        }
+        if (!downloadVerifiedPackage(*msi, (fs::path(download_dir_) / L"package.msi").wstring()))
+            return false;
+        package_is_setup_ = false;
+        emit stepDone(UpStep::Download);
+        return true;
+    }
 
     // A handoff run resolves nothing. The application already picked the release
     // and handed over the manifest bytes that prove it; re-reading the feed here
@@ -681,6 +815,31 @@ bool UpdaterWorker::fetchAndStage() {
     }
 
     const exosnap::update::PackageEntry* package = SelectPackage(manifest, args_.install_mode);
+    setup_scope_.reset();
+    package_is_setup_ = false;
+    if (args_.install_mode == InstallMode::Installed) {
+        const auto registered = ReadRegisteredInstallation(args_.install_dir.toStdWString());
+        if (!registered) {
+            emit failed(
+                FailureCase::DownloadFailed,
+                QCoreApplication::translate("UpdaterWorker", "The selected installation is no longer registered."));
+            return false;
+        }
+        registered_installation_ = registered;
+        package = SelectPackage(manifest, args_.install_mode, registered->scope);
+        if (registered && registered->setup_managed) {
+            setup_scope_ = registered->scope;
+            package_is_setup_ = !args_.verify_reinstall;
+            package = exosnap::update::SelectSetupManagedPackage(manifest, *setup_scope_, args_.verify_reinstall);
+            if (!package && package_is_setup_) {
+                emit failed(
+                    FailureCase::DownloadFailed,
+                    QCoreApplication::translate(
+                        "UpdaterWorker", "The signed update manifest has no Setup for this installation scope."));
+                return false;
+            }
+        }
+    }
     if (package == nullptr) {
         emit failed(FailureCase::DownloadFailed, // A1
                     QStringLiteral("The update manifest has no %1 package.")
@@ -691,42 +850,13 @@ bool UpdaterWorker::fetchAndStage() {
 
     // Package download, with byte progress (throttled to ~12 Hz).
     const bool portable = args_.install_mode == InstallMode::Portable;
-    const fs::path package_path = download_dir / (portable ? L"package.zip" : L"package.msi");
-    QElapsedTimer throttle;
-    throttle.start();
-    const auto on_progress = [this, &throttle](const DownloadProgress& p) {
-        if (throttle.elapsed() >= 80 || (p.bytes_total != 0 && p.bytes_received >= p.bytes_total)) {
-            throttle.restart();
-            emit downloadProgress(p.bytes_received, p.bytes_total);
-        }
-    };
-    // Release any lock from a previous attempt so a retry's re-download can
-    // overwrite the file (a held deny-write/deny-delete handle would block it).
-    locked_package_.reset();
-    if (const auto err = DownloadToFile(package->url, package_path.wstring(), on_progress, cancel_)) {
-        // The one abort a person can cause on purpose. DownloadToFile deletes
-        // its partial file either way, so the installation is untouched and
-        // there is nothing to report as broken.
-        if (abortedByCancel())
-            return false;
-        emit failed(FailureCase::DownloadFailed, QString::fromStdString(*err)); // A1
+    const fs::path package_path = download_dir / (portable            ? L"package.zip"
+                                                  : package_is_setup_ ? L"package.exe"
+                                                                      : L"package.msi");
+    if (!downloadVerifiedPackage(*package, package_path.wstring()))
         return false;
-    }
-
-    // SHA-256 gate. Lock the downloaded file (deny-write/deny-delete) and hash it
-    // THROUGH that handle, then keep the handle open through consumption: the
-    // verified bytes cannot be swapped before the (elevated) installer / extractor
-    // reads them. A mismatch deletes the file inside LockAndVerifyPackage.
-    package_path_ = package_path.wstring();
-    package_sha256_ = package->sha256_hex;
-    QString verify_error;
-    if (!LockAndVerifyPackage(package_sha256_, &verify_error)) {
-        emit failed(FailureCase::VerifyDownloadFailed, verify_error); // A2 -- hard stop
-        return false;
-    }
 
     manifest_ = std::move(manifest);
-    have_package_ = true;
 
     if (portable) {
         plan_ = MakeSwapPlan(args_.install_dir.toStdWString(), manifest_.version);
@@ -823,6 +953,45 @@ bool UpdaterWorker::StagePortablePackage(QString* error, bool* unusable_package)
     return true;
 }
 
+bool UpdaterWorker::downloadVerifiedPackage(const exosnap::update::PackageEntry& package, const std::wstring& path) {
+    QElapsedTimer throttle;
+    throttle.start();
+    const auto on_progress = [this, &throttle](const DownloadProgress& p) {
+        if (throttle.elapsed() >= 80 || (p.bytes_total != 0 && p.bytes_received >= p.bytes_total)) {
+            throttle.restart();
+            emit downloadProgress(p.bytes_received, p.bytes_total);
+        }
+    };
+    // Release any lock from a previous attempt so a retry's re-download can
+    // overwrite the file (a held deny-write/deny-delete handle would block it).
+    have_package_ = false;
+    locked_package_.reset();
+    if (const auto err = DownloadToFile(package.url, path, on_progress, cancel_)) {
+        // The one abort a person can cause on purpose. DownloadToFile deletes
+        // its partial file either way, so the installation is untouched and
+        // there is nothing to report as broken.
+        if (abortedByCancel())
+            return false;
+        emit failed(FailureCase::DownloadFailed, QString::fromStdString(*err)); // A1
+        return false;
+    }
+
+    // SHA-256 gate. Lock the downloaded file (deny-write/deny-delete) and hash it
+    // THROUGH that handle, then keep the handle open through consumption: the
+    // verified bytes cannot be swapped before the (elevated) installer / extractor
+    // reads them. A mismatch deletes the file inside LockAndVerifyPackage.
+    package_path_ = path;
+    package_sha256_ = package.sha256_hex;
+    QString verify_error;
+    if (!LockAndVerifyPackage(package_sha256_, &verify_error)) {
+        emit failed(FailureCase::VerifyDownloadFailed, verify_error); // A2 -- hard stop
+        return false;
+    }
+
+    have_package_ = true;
+    return true;
+}
+
 // Lock package_path_ deny-write/deny-delete, verify its bytes through the handle,
 // and retain the handle (locked_package_) so nothing can swap the verified file
 // before it is consumed. Deletes the file on a hash mismatch.
@@ -901,6 +1070,12 @@ bool UpdaterWorker::runCloseApp() {
 
 // ── Step 3a: Install (portable staged swap) ──────────────────────────────────
 bool UpdaterWorker::runInstallPortable() {
+    // The same close/cancel admission protects the portable directory mutation
+    // while its queued Install progress has not reached the GUI yet.
+    if (!admitInstallerLaunch()) {
+        (void)abortedByCancel();
+        return false;
+    }
     emit stepStarted(UpStep::Install);
 
     // Heal a previous interrupted swap before touching anything else. A
@@ -974,6 +1149,8 @@ bool UpdaterWorker::runInstallPortable() {
 
 // ── Step 3b: Install (MSI handoff) ───────────────────────────────────────────
 bool UpdaterWorker::runInstallMsi() {
+    if (abortedByCancel() || !selfUpdateAllowed())
+        return false;
     emit stepStarted(UpStep::Install);
 
     // The deny-write lock must be held across the elevated handoff so the exact
@@ -1000,15 +1177,70 @@ bool UpdaterWorker::runInstallMsi() {
         return false;
     }
 
-    const std::wstring params = BuildMsiexecParams(package_path_, args_.verify_reinstall, repair_msi_);
+    const auto scope = ReadRegisteredInstallation(args_.install_dir.toStdWString());
+    if (!scope || !registered_installation_ || scope->scope != registered_installation_->scope ||
+        scope->product_code != registered_installation_->product_code ||
+        scope->setup_managed != registered_installation_->setup_managed) {
+        emit failed(FailureCase::MsiFailed,
+                    QCoreApplication::translate(
+                        "UpdaterWorker", "The registered installation no longer matches the selected directory."));
+        return false;
+    }
+    wchar_t system_directory[MAX_PATH]{};
+    const auto system_length = GetSystemDirectoryW(system_directory, MAX_PATH);
+    if (system_length == 0 || system_length >= MAX_PATH) {
+        emit failed(FailureCase::MsiFailed,
+                    QCoreApplication::translate("UpdaterWorker", "The Windows system directory is unavailable."));
+        return false;
+    }
+    bool needs_runtime = false;
+    if (!manifest_.vc_runtime_minimum.empty()) {
+        const auto actual = SharedRuntimeVersion(system_directory);
+        const auto minimum = QVersionNumber::fromString(QString::fromStdString(manifest_.vc_runtime_minimum));
+        needs_runtime = actual.isNull() || actual < minimum;
+        if (needs_runtime && !package_is_setup_) {
+            emit failed(
+                FailureCase::MsiFailed,
+                QCoreApplication::translate(
+                    "UpdaterWorker", "Install the Microsoft Visual C++ x64 Runtime %1 or newer, then retry the update.")
+                    .arg(minimum.toString()));
+            return false;
+        }
+    }
+    const bool machine = scope->scope == MsiInstallScope::Machine;
+    auto params = BuildMsiexecParams(package_path_, args_.verify_reinstall, repair_msi_);
+    params += machine ? L" ALLUSERS=1" : L" ALLUSERS=\"\"";
+    if (!package_is_setup_ && (args_.verify_reinstall || repair_msi_)) {
+        if (!MatchesRegisteredMsi(package_path_, scope->scope, args_.install_dir.toStdWString())) {
+            emit failed(FailureCase::MsiFailed,
+                        QCoreApplication::translate(
+                            "UpdaterWorker",
+                            "The verified repair MSI does not match the registered product and install location."));
+            return false;
+        }
+        if (scope->setup_managed)
+            params += L" ARPSYSTEMCOMPONENT=1 EXOSNAP_SETUP_REPAIR=1";
+    }
+    const auto msiexec = (fs::path(system_directory) / L"msiexec.exe").wstring();
+    if (package_is_setup_) {
+        params = L"/install";
+        if (!needs_runtime)
+            params += L" /quiet";
+        params += L" /norestart /log \"" + (fs::path(package_path_).parent_path() / L"msiexec.log").wstring() + L"\"";
+    }
     SHELLEXECUTEINFOW sei{};
     sei.cbSize = sizeof(sei);
-    sei.fMask = SEE_MASK_NOCLOSEPROCESS;
-    sei.lpVerb = L"runas"; // UAC elevation
-    sei.lpFile = L"msiexec.exe";
+    sei.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC;
+    sei.lpVerb = machine && !package_is_setup_ ? L"runas" : L"open";
+    sei.lpFile = package_is_setup_ ? package_path_.c_str() : msiexec.c_str();
     sei.lpParameters = params.c_str();
-    sei.nShow = SW_HIDE;
+    sei.lpDirectory = system_directory;
+    sei.nShow = needs_runtime && package_is_setup_ ? SW_SHOWNORMAL : SW_HIDE;
 
+    if (!admitInstallerLaunch()) {
+        (void)abortedByCancel();
+        return false;
+    }
     if (::ShellExecuteExW(&sei) == 0) {
         if (::GetLastError() == ERROR_CANCELLED) {
             emit failed(FailureCase::UacDeclined, QString()); // C1 -- Retry re-handoffs
@@ -1017,32 +1249,33 @@ bool UpdaterWorker::runInstallMsi() {
         }
         return false;
     }
-    if (sei.hProcess == nullptr) {
-        emit failed(FailureCase::MsiFailed, QStringLiteral("no process")); // C2 -- can't observe the install
-        return false;
-    }
     emit installerLogAvailable(
         QString::fromStdWString((fs::path(package_path_).parent_path() / L"msiexec.log").wstring()));
-
-    // Bounded, cancel-aware wait -- not WaitForSingleObject(..., INFINITE). A
-    // wedged msiexec (a hung custom action, a suppressed-but-still-open reboot
-    // prompt under /qn) must not pin this thread forever: main.cpp's shutdown
-    // only gives the worker thread 30 s before TerminateThread()-ing it, and an
-    // uncooperative INFINITE wait guarantees that fallback fires.
-    if (!WaitForProcessOrCancel(sei.hProcess, kMsiWaitTimeout, cancel_)) {
-        ::CloseHandle(sei.hProcess);
-        // Cancelled and timed out are the same return value and two different
-        // truths. msiexec keeps running in either case -- this process only
-        // stops WATCHING it -- so the honest report for a requested stop is a
-        // cancellation, not "the installer did not finish in time".
-        if (abortedByCancel())
-            return false;
-        emit failed(FailureCase::MsiFailed, QStringLiteral("The installer did not finish in time.")); // C2
+    if (sei.hProcess == nullptr) {
+        // A successful shell launch without a process handle is not a failed
+        // launch. Keep the verified package and admission owned, with no retry
+        // or ordinary close, because this process cannot prove when it is safe
+        // to release them. Restarting Windows is the recovery boundary.
+        emit installerStillRunning(false);
         return false;
     }
+
+    // The first observation has a bounded deadline. Missing that deadline does
+    // not finish the operation: the live child still owns these verified bytes.
+    // Keep polling, with close/retry blocked, until its exit is actually known.
+    WaitForOwnedInstaller(sei.hProcess, kMsiWaitTimeout, cancel_, [this] { emit installerStillRunning(true); });
     DWORD exit_code = 0;
-    ::GetExitCodeProcess(sei.hProcess, &exit_code);
+    const auto have_exit_code = ::GetExitCodeProcess(sei.hProcess, &exit_code);
     ::CloseHandle(sei.hProcess);
+    if (!have_exit_code) {
+        emit failed(FailureCase::VerifyInstallFailedMsi,
+                    QCoreApplication::translate("UpdaterWorker", "Windows Installer did not report an outcome."));
+        return false;
+    }
+    if (exit_code == ERROR_CANCELLED || exit_code == ERROR_INSTALL_USEREXIT) {
+        emit failed(FailureCase::UacDeclined, QString());
+        return false;
+    }
     switch (ClassifyMsiExit(exit_code)) {
     case MsiExitClass::Success:
         break;
@@ -1057,6 +1290,21 @@ bool UpdaterWorker::runInstallMsi() {
         return false;
     }
 
+    // A major upgrade changes ProductCode. Only the same scope, maintenance
+    // owner and location may establish the new identity used by verification
+    // and a possible exact-version repair on this retained worker.
+    const auto installed = ReadRegisteredInstallation(args_.install_dir.toStdWString());
+    if (!installed || installed->scope != registered_installation_->scope ||
+        installed->setup_managed != registered_installation_->setup_managed ||
+        !exosnap::update::ResolveUpdatePolicy(
+             exosnap::update::DetectDistributionContext(args_.install_dir.toStdWString()))
+             .CanSelfUpdate()) {
+        emit failed(FailureCase::VerifyInstallFailedMsi,
+                    QCoreApplication::translate(
+                        "UpdaterWorker", "The registered installation no longer matches the selected directory."));
+        return false;
+    }
+    registered_installation_ = installed;
     emit stepDone(UpStep::Install);
     return true;
 }
@@ -1077,13 +1325,20 @@ bool UpdaterWorker::runVerify() {
     } else {
         // The MSI stamps [INSTALLFOLDER] (may carry a trailing backslash --
         // MakeSwapPlan normalises it) into the registry post-install.
-        const std::wstring install_dir = ReadInstallPath().value_or(args_.install_dir.toStdWString());
-        if (install_dir.empty()) {
+        const auto install_dir = ReadInstallPath(args_.install_dir.toStdWString());
+        const auto registered = ReadRegisteredInstallation(args_.install_dir.toStdWString());
+        if (!install_dir || install_dir->empty() || !registered || !registered_installation_ ||
+            registered->scope != registered_installation_->scope ||
+            registered->product_code != registered_installation_->product_code ||
+            registered->setup_managed != registered_installation_->setup_managed ||
+            !exosnap::update::ResolveUpdatePolicy(
+                 exosnap::update::DetectDistributionContext(args_.install_dir.toStdWString()))
+                 .CanSelfUpdate()) {
             emit failed(FailureCase::VerifyInstallFailedMsi,
                         QStringLiteral("The installer did not record an install location.")); // B3-MSI
             return false;
         }
-        const exosnap::update::SwapPlan msi_plan = MakeSwapPlan(install_dir, manifest_.version);
+        const exosnap::update::SwapPlan msi_plan = MakeSwapPlan(*install_dir, manifest_.version);
         if (!VerifyInstalledVersion(msi_plan)) {
             emit failed(FailureCase::VerifyInstallFailedMsi, QString()); // B3-MSI
             return false;

@@ -12,6 +12,8 @@ Broaden native display-restoration qualification after panel replacement, cable 
 
 Maintain repeatable privacy review and symbol delivery for official crash reports. Authenticode signing and its operational integration remain release work; signed update manifests are not a substitute for executable publisher signing. Keep signing status explicit in release documentation.
 
+Installation scope is implemented as fixed current-user and all-users Setup and MSI packages, and pull-request CI exercises install, repair, failed-upgrade rollback, opposite-scope refusal and cached Setup maintenance for both on a disposable hosted Windows runner under an administrator account. Native qualification remains open for standard-user and UAC consent and denial, a missing shared runtime, machines whose policy blocks unmanaged MSI installation, and upgrades from signed legacy packages.
+
 ## Product work
 
 | Direction | Boundary |

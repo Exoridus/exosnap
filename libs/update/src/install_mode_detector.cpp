@@ -1,6 +1,7 @@
 // install_mode_detector.cpp -- portable vs. installed detection.
 
 #include <update/install_mode_detector.h>
+#include <update/msi_registration.h>
 
 #include <cstddef>
 #include <cwchar>
@@ -12,6 +13,8 @@
 #include <string>
 #include <system_error>
 #include <update/update_types.h>
+#include <utility>
+#include <vector>
 
 #include "install_mode_classify.h"
 
@@ -54,26 +57,31 @@ std::wstring RunningExecutableDir() {
     return buffer;
 }
 
-// A REG_SZ value from an already-open key. Nothing when the value is absent, is
-// another type, or cannot be read -- which stays distinct from a value that IS
-// present and empty, because ReadInstallPath's callers rely on that difference.
+// A REG_SZ value from an already-open key. Absent or malformed values stay
+// distinct from a present empty string.
 std::optional<std::wstring> ReadStringValue(HKEY key, const wchar_t* value_name) {
     DWORD type = 0;
     DWORD size = 0;
     // First query the size (in bytes, including the terminating NUL for REG_SZ).
     if (RegQueryValueExW(key, value_name, nullptr, &type, nullptr, &size) != ERROR_SUCCESS || type != REG_SZ ||
-        size == 0) {
+        size == 0 || size % sizeof(wchar_t) != 0 || size > 32768 * sizeof(wchar_t)) {
         return std::nullopt;
     }
 
     std::wstring value(size / sizeof(wchar_t), L'\0');
-    if (RegQueryValueExW(key, value_name, nullptr, nullptr, reinterpret_cast<LPBYTE>(value.data()), &size) !=
-        ERROR_SUCCESS) {
+    if (RegQueryValueExW(key, value_name, nullptr, &type, reinterpret_cast<LPBYTE>(value.data()), &size) !=
+            ERROR_SUCCESS ||
+        type != REG_SZ || size == 0 || size % sizeof(wchar_t) != 0 || size > value.size() * sizeof(wchar_t)) {
         return std::nullopt;
     }
 
-    // Trim any trailing NUL characters that REG_SZ may include in the count.
-    value.resize(wcslen(value.c_str()));
+    value.resize(size / sizeof(wchar_t));
+    if (value.back() != L'\0')
+        return std::nullopt;
+    while (!value.empty() && value.back() == L'\0')
+        value.pop_back();
+    if (value.find(L'\0') != std::wstring::npos)
+        return std::nullopt;
     return value;
 }
 
@@ -167,39 +175,47 @@ bool HasAdjacentScoopMetadata(const std::wstring& directory) {
     return HasLegacyScoopMetadata(std::filesystem::path(directory));
 }
 
-// One hive's stamp, read through a single open key so the marker and the path
-// cannot come from different hives. Reading them independently allowed a marker
-// found in HKLM to be compared against a path found in HKCU, i.e. against a
-// different installation's directory, and nothing downstream could tell.
-std::optional<InstallStamp> ReadStamp(HKEY root) {
-    for (const wchar_t* key_path : kKeyPaths) {
-        HKEY key = nullptr;
-        if (RegOpenKeyExW(root, key_path, 0, KEY_READ, &key) != ERROR_SUCCESS)
-            continue;
+// Read each installation as one record; never combine facts across keys or
+// stop at an unrelated path before all higher-priority records are considered.
+std::optional<InstallStamp> ReadStamp(HKEY root, const wchar_t* key_path) {
+    HKEY key = nullptr;
+    if (RegOpenKeyExW(root, key_path, 0, KEY_QUERY_VALUE | KEY_WOW64_64KEY, &key) != ERROR_SUCCESS)
+        return std::nullopt;
 
-        DWORD type = 0;
-        DWORD data = 0;
-        DWORD size = sizeof(data);
-        const bool marker_present = RegQueryValueExW(key, L"installed", nullptr, &type, reinterpret_cast<LPBYTE>(&data),
-                                                     &size) == ERROR_SUCCESS &&
-                                    type == REG_DWORD && data == 1;
-        if (!marker_present) {
-            RegCloseKey(key);
-            continue;
-        }
-
-        InstallStamp stamp;
-        try {
-            stamp.install_dir = ReadStringValue(key, L"InstallPath").value_or(std::wstring{});
-            stamp.distribution_owner = ReadOwnerMarker(key);
-        } catch (...) {
-            RegCloseKey(key);
-            throw;
-        }
+    DWORD type = 0;
+    DWORD data = 0;
+    DWORD size = sizeof(data);
+    const bool marker_present =
+        RegQueryValueExW(key, L"installed", nullptr, &type, reinterpret_cast<LPBYTE>(&data), &size) == ERROR_SUCCESS &&
+        type == REG_DWORD && size == sizeof(data) && data == 1;
+    if (!marker_present) {
         RegCloseKey(key);
-        return stamp;
+        return std::nullopt;
     }
-    return std::nullopt;
+
+    InstallStamp stamp;
+    try {
+        stamp.install_dir = ReadStringValue(key, L"InstallPath").value_or(std::wstring{});
+        stamp.distribution_owner = ReadOwnerMarker(key);
+        stamp.scope = root == HKEY_LOCAL_MACHINE ? MsiInstallScope::Machine : MsiInstallScope::User;
+        stamp.setup_managed = ReadStringValue(key, L"SetupManaged") == L"1";
+    } catch (...) {
+        RegCloseKey(key);
+        throw;
+    }
+    RegCloseKey(key);
+    return stamp;
+}
+
+std::vector<InstallStamp> ReadInstallationStamps() {
+    std::vector<InstallStamp> stamps;
+    for (const auto root : {HKEY_LOCAL_MACHINE, HKEY_CURRENT_USER}) {
+        for (const auto* key_path : kKeyPaths) {
+            if (auto stamp = ReadStamp(root, key_path))
+                stamps.push_back(std::move(*stamp));
+        }
+    }
+    return stamps;
 }
 
 } // namespace
@@ -217,14 +233,14 @@ std::wstring PackageRootForExecutableDirectory(const std::wstring& executable_di
 
 DistributionContext DetectDistributionContext(const std::wstring& application_directory) noexcept {
     try {
-        // The first stamped record owns all installation facts. A portable copy
-        // must not inherit its ownership unless the executable directory matches.
-        std::optional<InstallStamp> stamp = ReadStamp(HKEY_LOCAL_MACHINE);
-        if (!stamp)
-            stamp = ReadStamp(HKEY_CURRENT_USER);
         const std::wstring directory = PackageRootForExecutableDirectory(
             application_directory.empty() ? RunningExecutableDir() : application_directory);
-        return ClassifyDistributionContext(stamp, directory, HasAdjacentScoopMetadata(directory));
+        const auto stamps = ReadInstallationStamps();
+        if (!MatchInstallStamp(stamps, directory)) {
+            const auto registrations = ReadMsiRegistrations();
+            return ClassifyDistributionContext(stamps, registrations, directory, HasAdjacentScoopMetadata(directory));
+        }
+        return ClassifyDistributionContext(stamps, directory, HasAdjacentScoopMetadata(directory));
     } catch (...) {
         return {InstallMode::Portable, DistributionOwner::UnknownManaged};
     }
@@ -234,11 +250,23 @@ InstallMode DetectInstallMode() noexcept {
     return DetectDistributionContext().install_mode;
 }
 
-std::optional<std::wstring> ReadInstallPath() {
+std::optional<RegisteredInstallation> ReadRegisteredInstallation(const std::wstring& application_directory) {
+    const auto stamps = ReadInstallationStamps();
+    const auto directory = PackageRootForExecutableDirectory(application_directory);
+    return BindRegisteredInstallation(stamps, ReadMsiRegistrations(), directory);
+}
+
+std::optional<std::wstring> ReadInstallPath(const std::wstring& matching_directory) {
+    if (!matching_directory.empty()) {
+        const auto stamps = ReadInstallationStamps();
+        if (const auto stamp = MatchInstallStamp(stamps, PackageRootForExecutableDirectory(matching_directory)))
+            return stamp->install_dir;
+        return std::nullopt;
+    }
     auto try_key = [](HKEY root) -> std::optional<std::wstring> {
         for (const wchar_t* key_path : kKeyPaths) {
             HKEY key = nullptr;
-            if (RegOpenKeyExW(root, key_path, 0, KEY_READ, &key) != ERROR_SUCCESS)
+            if (RegOpenKeyExW(root, key_path, 0, KEY_QUERY_VALUE | KEY_WOW64_64KEY, &key) != ERROR_SUCCESS)
                 continue;
             std::optional<std::wstring> value = ReadStringValue(key, L"InstallPath");
             RegCloseKey(key);

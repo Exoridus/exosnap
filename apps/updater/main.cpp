@@ -289,7 +289,8 @@ void PlaceNearAppWindow(QWindow& w, quint32 app_pid) {
 // registry-stamped InstallPath, falling back to --install-dir.
 std::wstring ResolveOpenDir(const UpdaterArgs& args) {
     if (args.install_mode == exosnap::update::InstallMode::Installed) {
-        if (const auto path = exosnap::update::ReadInstallPath(); path.has_value() && !path->empty()) {
+        if (const auto path = exosnap::update::ReadInstallPath(args.install_dir.toStdWString());
+            path.has_value() && !path->empty()) {
             return *path;
         }
     }
@@ -384,11 +385,13 @@ QString AcceptHandoff(const QString& path, UpdaterArgs* args, const UpdaterComma
 // Everything a manual start has to work out for itself, because no launcher told
 // it: which install this is, where it lives, and what version is actually there.
 void FillManualContext(UpdaterArgs& args) {
-    const auto registry_path = exosnap::update::ReadInstallPath();
+    const auto updater_directory = QCoreApplication::applicationDirPath();
+    const auto package_directory = exosnap::update::PackageRootForExecutableDirectory(updater_directory.toStdWString());
+    const auto registry_path = exosnap::update::ReadInstallPath(package_directory);
     const ManualContext context =
-        ResolveManualContext(exosnap::update::DetectDistributionContext().install_mode,
+        ResolveManualContext(exosnap::update::DetectDistributionContext(package_directory).install_mode,
                              registry_path.has_value() ? QString::fromStdWString(*registry_path) : QString(),
-                             QCoreApplication::applicationDirPath());
+                             updater_directory, QString::fromStdWString(package_directory));
     args.install_mode = context.install_mode;
     args.install_dir = context.install_dir;
     args.current_version = ReadInstalledVersion(context.install_dir);
@@ -572,10 +575,12 @@ int main(int argc, char** argv) {
         return c;
     };
     auto controller = MakeController(to_version);
-    // Reentrancy guard: true while a worker call is queued or running. A
+    // Reentrancy guard: true while a worker call is queued/running or owns an
+    // installer whose exit cannot yet be observed. A
     // double-fired Retry (or a click landing before a terminal state) must not
     // queue a second run onto the worker. Cleared only on a terminal state.
     bool in_flight = false;
+    bool close_pending = false;
 
     UpdaterViewAdapter view_adapter;
     QQmlApplicationEngine engine;
@@ -621,6 +626,12 @@ int main(int argc, char** argv) {
         render();
     });
     QObject::connect(&worker, &UpdaterWorker::installerLogAvailable, &view_adapter, &UpdaterViewAdapter::setLogPath);
+    QObject::connect(&worker, &UpdaterWorker::installerStillRunning, &view_adapter, [&](bool observable) {
+        // Still in flight: an observation timeout cannot release the child or
+        // its verified package, nor authorize another command.
+        controller->onInstallerStillRunning(observable);
+        render();
+    });
     QObject::connect(&view_adapter, &UpdaterViewAdapter::openLogRequested, &app, [&] {
         if (view_adapter.logAvailable())
             QDesktopServices::openUrl(QUrl::fromLocalFile(view_adapter.logPath()));
@@ -682,9 +693,9 @@ int main(int argc, char** argv) {
         render();
     });
 
-    QObject::connect(&worker, &UpdaterWorker::cancelled, &view_adapter, [&] {
+    QObject::connect(&worker, &UpdaterWorker::cancelled, &view_adapter, [&](bool installer_started) {
         in_flight = false;
-        controller->onCancelled();
+        controller->onCancelled(installer_started);
         render();
     });
 
@@ -718,7 +729,7 @@ int main(int argc, char** argv) {
 
     // ── Footer actions ───────────────────────────────────────────────────────
     const auto start = [&](void (UpdaterWorker::*slot)()) {
-        if (in_flight)
+        if (in_flight || close_pending)
             return false; // a call is already queued/running -- ignore the double-fire
         worker.prepareOperation();
         in_flight = true;
@@ -739,7 +750,7 @@ int main(int argc, char** argv) {
                      [&] { (void)start(&UpdaterWorker::apply); });
 
     const auto doRetry = [&] {
-        if (in_flight) {
+        if (in_flight || close_pending) {
             return false; // a run is already queued/running -- ignore the double-fire
         }
         if (!controller->flowState().retry_entry_step.has_value())
@@ -790,9 +801,19 @@ int main(int argc, char** argv) {
     // process survives as a headless updater nothing can reach except Task
     // Manager. The window's own guards have already been consulted by the
     // time these fire, so the decision to leave has been made.
+    view_adapter.setCloseAdmission([&] {
+        if (in_flight && !worker.tryCancelDownload())
+            return false;
+        // The automation response is flushed before the delayed exit. No new
+        // command may reset accepted cancellation during that interval.
+        close_pending = true;
+        return true;
+    });
     const auto exitNow = [] { QCoreApplication::exit(0); };
     QObject::connect(&view_adapter, &UpdaterViewAdapter::closeRequested, &app, exitNow);
     const auto openAndQuit = [&] {
+        if (!view_adapter.admitClose())
+            return;
         (void)LaunchExoSnapFrom(ResolveOpenDir(args));
         exitNow();
     };
@@ -832,13 +853,20 @@ int main(int argc, char** argv) {
             }
             return true;
         };
-        intents.cancel = [&](QString*) {
+        intents.cancel = [&](QString* error) {
             // Cooperative, and only meaningful where the engine observes it --
             // the policy has already refused every phase where it would not.
-            worker.requestCancel();
+            if (!worker.tryCancelDownload()) {
+                *error = QStringLiteral("The installer has already started");
+                return false;
+            }
             return true;
         };
-        intents.close = [&](QString*) {
+        intents.close = [&](QString* error) {
+            if (!view_adapter.admitClose()) {
+                *error = QStringLiteral("The installer has already started");
+                return false;
+            }
             // Accepted, then the process ends. The client sees the response and
             // then the connection closing, and THAT is the completion: there is
             // no state left to observe once the endpoint is gone. The small

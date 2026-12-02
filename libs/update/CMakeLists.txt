@@ -79,6 +79,8 @@ add_library(exosnap_update STATIC
     src/distribution_context.cpp
     src/install_mode_detector.cpp
     src/install_mode_classify.cpp
+    src/msi_registration.cpp
+    src/msi_registration_win.cpp
     src/url_utils.cpp
     src/zip_extract.cpp
     src/http_download.cpp
@@ -102,6 +104,7 @@ target_link_libraries(exosnap_update
         bcrypt     # BCrypt.lib  (Windows SDK, SHA-256)
         shell32    # ShellExecuteW
         version    # Version.lib (GetFileVersionInfoW / VerQueryValueW)
+        msi        # Installed product identity and context, independent of custom markers
 )
 
 # ---------------------------------------------------------------------------

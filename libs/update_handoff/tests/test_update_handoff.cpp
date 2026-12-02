@@ -304,9 +304,9 @@ TEST(InstallContext, InstalledModeMustAgreeWithTheRecordedLocation) {
     facts.registry_install_dir = QStringLiteral("C:\\SCRATCH\\install\\");
     EXPECT_EQ(ValidateInstallContext(facts), InstallContextRejection::None);
 
-    // No record kept: the check has nothing to compare and does not invent one.
+    // Installed mode needs independent registration evidence for this directory.
     facts.registry_install_dir.clear();
-    EXPECT_EQ(ValidateInstallContext(facts), InstallContextRejection::None);
+    EXPECT_EQ(ValidateInstallContext(facts), InstallContextRejection::RegistryMismatch);
 }
 
 // Portable installations are not registered, so a stray registry stamp from an

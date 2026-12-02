@@ -4,9 +4,12 @@ import QtQuick.Layouts
 
 Item {
     id: root
+    objectName: "setupDecisionBody"
     required property SetupController controller
+    implicitHeight: content.implicitHeight
 
     ColumnLayout {
+        id: content
         anchors.fill: parent
         spacing: 0
 
@@ -83,6 +86,7 @@ Item {
             ExoCheckBox {
                 id: deleteData
                 objectName: "setupRemoveUserData"
+                enabled: root.controller.canRemoveUserData
                 text: qsTr("Also delete my ExoSnap data")
                 Accessible.description: deleteDescription.text
                 checked: root.controller.removeUserData
@@ -106,15 +110,17 @@ Item {
                 }
             }
             Label {
-                    id: deleteDescription
-                    Layout.fillWidth: true
-                    Layout.leftMargin: 26
-                    text: qsTr("Settings, presets, history, caches, recovery data, logs and crash reports. This can't be undone.")
-                    wrapMode: Text.WordWrap
-                    color: ExoTheme.textMuted
-                    font.family: ExoTheme.sansFamily
-                    font.pixelSize: 12
-                    lineHeight: 1.45
+                id: deleteDescription
+                Layout.fillWidth: true
+                Layout.leftMargin: 26
+                text: root.controller.canRemoveUserData
+                    ? qsTr("Settings, presets, history, caches, recovery data, logs and crash reports. This can't be undone.")
+                    : qsTr("Run Setup without administrator elevation to remove your local ExoSnap data.")
+                wrapMode: Text.WordWrap
+                color: ExoTheme.textMuted
+                font.family: ExoTheme.sansFamily
+                font.pixelSize: 12
+                lineHeight: 1.45
             }
         }
         Rectangle {
