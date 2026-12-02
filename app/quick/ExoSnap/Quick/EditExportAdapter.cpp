@@ -288,11 +288,10 @@ struct EditExportAdapter::PreparedExport {
                             {QStringLiteral("position"), position}};
             QString name;
             if (source != snapshot.sources.end())
-                for (const auto& track : source->metadata.audio_metadata.actual_tracks)
-                    if (track.track_id == clip.stream->stream_identity) {
-                        name = QString::fromStdString(track.name);
-                        row.insert(QStringLiteral("role"), QString::fromStdString(track.role));
-                    }
+                if (const auto* track = FindEditExportAudioTrack(source->metadata, *clip.stream)) {
+                    name = QString::fromStdString(track->name);
+                    row.insert(QStringLiteral("role"), QString::fromStdString(track->role));
+                }
             // Foreign media rarely names its streams; the reviewer still has to
             // tell which file and stream a row stands for.
             if (name.isEmpty())

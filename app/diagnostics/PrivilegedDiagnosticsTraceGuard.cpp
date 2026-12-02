@@ -1,4 +1,5 @@
 #include "diagnostics/PrivilegedDiagnosticsTraceGuard.h"
+#include "diagnostics/PrivilegedDiagnosticsStartingGuard.h"
 
 #include <evntrace.h>
 
@@ -97,13 +98,18 @@ bool TraceGuard::Start(const ProtectedHelper& location, const std::wstring& nonc
     startup.lpAttributeList = attributes;
     PROCESS_INFORMATION child{};
     if (!::CreateProcessW(location.executable.c_str(), command.data(), nullptr, nullptr, TRUE,
-                          EXTENDED_STARTUPINFO_PRESENT, nullptr, location.directory.c_str(), &startup.StartupInfo,
-                          &child))
+                          EXTENDED_STARTUPINFO_PRESENT | CREATE_SUSPENDED, nullptr, location.directory.c_str(),
+                          &startup.StartupInfo, &child))
         return false;
-    child_ = Handle(child.hProcess);
+    StartingTraceGuard pending{Handle(child.hProcess)};
     const Handle child_thread(child.hThread);
-    HANDLE signals[]{ready.get(), child_.get()};
-    return ::WaitForMultipleObjects(2, signals, FALSE, kIoTimeoutMs) == WAIT_OBJECT_0;
+    if (!pending.Resume(child_thread.get(), location.executable_pin.get()))
+        return false;
+    HANDLE signals[]{ready.get(), pending.get()};
+    if (::WaitForMultipleObjects(2, signals, FALSE, kIoTimeoutMs) != WAIT_OBJECT_0)
+        return false;
+    child_ = pending.Handoff();
+    return true;
 }
 
 bool TraceGuard::Alive() const {

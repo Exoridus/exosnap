@@ -36,7 +36,8 @@ struct CaptureHubGateState {
     // must open none until the lease comes back.
     bool leased = false;
 
-    // A registry subscription is live right now.
+    // A subscription is admitted. Device recovery may temporarily release the
+    // concrete registry subscription while retaining this requested preview.
     bool subscribed = false;
 
     // A Subscribe arrived while leased. Its payload waits for the lease return
@@ -68,5 +69,11 @@ struct CaptureHubGateAction {
 };
 
 CaptureHubGateAction StepCaptureHubGate(CaptureHubGateState state, CaptureHubOp op) noexcept;
+
+// Device creation can fail after the lost subscription was released. The
+// absent device retains that recovery need; only admitted, unleased previews
+// may act on it. The caller still applies the existing bounded retry policy.
+[[nodiscard]] bool CaptureHubNeedsDeviceRecovery(CaptureHubGateState state, bool device_available,
+                                                 bool source_lost) noexcept;
 
 } // namespace exosnap

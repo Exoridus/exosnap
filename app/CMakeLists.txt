@@ -704,6 +704,7 @@ exosnap_add_gtest(
         tests/test_output_settings.cpp
         services/RecordingCoordinator.cpp
         services/RecordingCoordinatorClips.cpp
+        services/RecordingSegmentPublication.cpp
         services/RecordingClipJobs.cpp
         services/RecordingArtifactRegistry.cpp
         services/RecordingAdmission.cpp
@@ -820,6 +821,7 @@ exosnap_add_gtest(
         quick/ExoSnap/Quick/RecordingClipAdapter.h
         services/RecordingCoordinator.cpp
         services/RecordingCoordinatorClips.cpp
+        services/RecordingSegmentPublication.cpp
         services/RecordingClipJobs.cpp
         services/RecordingArtifactRegistry.cpp
         services/RecordingAdmission.cpp
@@ -847,6 +849,7 @@ exosnap_add_gtest(
         tests/test_session_report_handoff.cpp
         services/RecordingCoordinator.cpp
         services/RecordingCoordinatorClips.cpp
+        services/RecordingSegmentPublication.cpp
         services/RecordingClipJobs.cpp
         services/RecordingArtifactRegistry.cpp
         services/RecordingAdmission.cpp
@@ -872,6 +875,7 @@ exosnap_add_gtest(
         tests/test_mp4_split_remux.cpp
         services/RecordingCoordinator.cpp
         services/RecordingCoordinatorClips.cpp
+        services/RecordingSegmentPublication.cpp
         services/RecordingClipJobs.cpp
         services/RecordingArtifactRegistry.cpp
         services/RecordingAdmission.cpp
@@ -888,6 +892,17 @@ exosnap_add_gtest(
 target_include_directories(mp4_split_remux_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(mp4_split_remux_tests PRIVATE tomlplusplus::tomlplusplus mfplat.lib mf.lib mfuuid.lib ole32.lib)
 set_target_properties(mp4_split_remux_tests PROPERTIES AUTOMOC ON)
+
+exosnap_add_gtest(
+    NAME recording_segment_publication_tests
+    TEST_PREFIX recording.
+    SOURCES
+        tests/test_recording_segment_publication.cpp
+        services/RecordingSegmentPublication.cpp
+        settings/RecoveryManifestStore.cpp
+    LIBRARIES exosnap_app_log_test_support Qt6::Core exosnap_engine
+)
+target_include_directories(recording_segment_publication_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 
 exosnap_add_gtest(
     NAME app_settings_store_tests
@@ -950,6 +965,7 @@ exosnap_add_gtest(
     SOURCES
         tests/test_elevation.cpp
         tests/test_privileged_diagnostics_protocol.cpp
+        tests/test_privileged_diagnostics_guard_start.cpp
         diagnostics/PrivilegedDiagnosticsIntegrity.cpp
         diagnostics/PrivilegedDiagnosticsPath.cpp
     LIBRARIES exosnap::update exosnap_monocypher advapi32 bcrypt ole32 shell32
@@ -995,6 +1011,7 @@ target_include_directories(present_provider_tests PRIVATE ${CMAKE_CURRENT_SOURCE
 if(EXOSNAP_WITH_PRESENTMON)
     target_compile_definitions(present_provider_tests PRIVATE EXOSNAP_HAS_PRESENTMON)
     target_link_libraries(present_provider_tests PRIVATE PresentMon::consumer)
+    target_sources(present_provider_tests PRIVATE tests/test_present_process_events.cpp)
 endif()
 
 # Wave D: the app -> engine present overlay. Pure mapping; needs exosnap_engine for
@@ -1066,7 +1083,7 @@ target_include_directories(test_edit_context PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}
 exosnap_add_gtest(
     NAME edit_timeline_model_tests
     TEST_PREFIX edit_timeline_model.
-    SOURCES tests/test_edit_timeline_model.cpp tests/test_edit_projects.cpp tests/test_edit_project_store.cpp services/EditProjectStore.cpp tests/test_edit_workspace.cpp tests/test_edit_pointer_geometry.cpp tests/test_edit_qualification.cpp
+    SOURCES tests/test_edit_timeline_model.cpp tests/test_edit_projects.cpp tests/test_edit_project_store.cpp services/EditProjectStore.cpp tests/test_edit_workspace.cpp tests/test_edit_linked_ripple.cpp tests/test_edit_pointer_geometry.cpp tests/test_edit_qualification.cpp
     LIBRARIES Qt6::Core
 )
 target_include_directories(edit_timeline_model_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${PROJECT_SOURCE_DIR}/libs/engine/include)
@@ -1377,6 +1394,7 @@ exosnap_add_gtest(
     TEST_PREFIX capture.
     SOURCES
         tests/test_capture_hub_commands.cpp
+        tests/test_capture_hub_device_recovery.cpp
         services/CaptureHubGate.cpp
         services/CaptureHubRegistry.cpp
         services/CaptureSourceHub.cpp
@@ -1424,6 +1442,7 @@ if(NOT CMAKE_BUILD_TYPE STREQUAL "Release")
             tests/test_capture_frame.cpp
             services/RecordingCoordinator.cpp
             services/RecordingCoordinatorClips.cpp
+            services/RecordingSegmentPublication.cpp
             services/RecordingClipJobs.cpp
         services/RecordingArtifactRegistry.cpp
             services/RecordingAdmission.cpp
@@ -1480,6 +1499,7 @@ if(NOT CMAKE_BUILD_TYPE STREQUAL "Release")
             tests/test_recording_markers.cpp
             services/RecordingCoordinator.cpp
             services/RecordingCoordinatorClips.cpp
+            services/RecordingSegmentPublication.cpp
             services/RecordingClipJobs.cpp
         services/RecordingArtifactRegistry.cpp
             services/RecordingAdmission.cpp
@@ -1654,6 +1674,7 @@ exosnap_add_gtest(
         services/WhatsNewPayload.cpp
         services/RecordingCoordinator.cpp
         services/RecordingCoordinatorClips.cpp
+        services/RecordingSegmentPublication.cpp
         services/RecordingClipJobs.cpp
         services/RecordingArtifactRegistry.cpp
         services/RecordingAdmission.cpp

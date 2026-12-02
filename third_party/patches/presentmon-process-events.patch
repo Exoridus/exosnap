@@ -1,0 +1,25 @@
+diff --git a/PresentData/PresentMonTraceConsumer.hpp b/PresentData/PresentMonTraceConsumer.hpp
+--- a/PresentData/PresentMonTraceConsumer.hpp
++++ b/PresentData/PresentMonTraceConsumer.hpp
+@@ -221,6 +221,7 @@ struct PMTraceConsumer
+     bool mTrackGPU = false;             // Whether the analysis should track GPU work
+     bool mTrackGPUVideo = false;        // Whether the analysis should track GPU video work separately
+     bool mTrackInput = false;           // Whether to track keyboard/mouse click times
++    bool mTrackProcessEvents = true;    // Whether to retain process lifecycle events; set before consuming
+ 
+     // Whether we've completed any presents yet.  This is used to indicate that
+     // all the necessary providers have started and it's safe to start tracking
+diff --git a/PresentData/PresentMonTraceConsumer.cpp b/PresentData/PresentMonTraceConsumer.cpp
+--- a/PresentData/PresentMonTraceConsumer.cpp
++++ b/PresentData/PresentMonTraceConsumer.cpp
+@@ -2170,6 +2170,10 @@ void PMTraceConsumer::HandleProcessEvent(EVENT_RECORD* pEventRecord)
+ void PMTraceConsumer::HandleProcessEvent(EVENT_RECORD* pEventRecord)
+ {
++    if (!mTrackProcessEvents) {
++        return;
++    }
++
+     auto const& hdr = pEventRecord->EventHeader;
+ 
+     ProcessEvent event;
+     event.QpcTime = hdr.TimeStamp.QuadPart;
