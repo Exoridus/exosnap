@@ -312,9 +312,10 @@ bool EditFrameGpuConverter::UploadPlane(int index, const uint8_t* src, UINT src_
 bool EditFrameGpuConverter::Convert(const RawDecodedVideoFrame& frame, ID3D11Texture2D* dst, float hdr_peak_scale,
                                     std::string& err, bool linear_bt709, ID3D11RenderTargetView* destination_view) {
     const bool interleaved = frame.format == DecodedPixelFormat::Nv12 || frame.format == DecodedPixelFormat::P010;
+    const bool valid_planes = frame.gpu_planes ? interleaved && frame.gpu_planes->y && frame.gpu_planes->uv
+                                               : frame.y_plane && frame.u_plane && (interleaved || frame.v_plane);
     if (context_ == nullptr || device_ == nullptr || vertex_shader_ == nullptr || dst == nullptr || frame.width == 0 ||
-        frame.height == 0 || frame.y_plane == nullptr || frame.u_plane == nullptr ||
-        (!interleaved && frame.v_plane == nullptr)) {
+        frame.height == 0 || !valid_planes) {
         err = "EditFrameGpuConverter::Convert called before Init or with invalid arguments";
         return false;
     }
@@ -333,16 +334,30 @@ bool EditFrameGpuConverter::Convert(const RawDecodedVideoFrame& frame, ID3D11Tex
     const bool pq = frame.is_pq_source && ten_bit;
     const bool subsampled = frame.format != DecodedPixelFormat::Yuv444P8;
 
-    const DXGI_FORMAT plane_format = ten_bit ? DXGI_FORMAT_R16_UINT : DXGI_FORMAT_R8_UINT;
-    const DXGI_FORMAT chroma_format =
-        interleaved ? (ten_bit ? DXGI_FORMAT_R16G16_UINT : DXGI_FORMAT_R8G8_UINT) : plane_format;
-    const UINT chroma_w = subsampled ? ((frame.width + 1u) / 2u) : frame.width;
-    const UINT chroma_h = subsampled ? ((frame.height + 1u) / 2u) : frame.height;
-
-    if (!UploadPlane(0, frame.y_plane, frame.y_stride_bytes, frame.width, frame.height, plane_format, err) ||
-        !UploadPlane(1, frame.u_plane, frame.u_stride_bytes, chroma_w, chroma_h, chroma_format, err) ||
-        (!interleaved && !UploadPlane(2, frame.v_plane, frame.v_stride_bytes, chroma_w, chroma_h, plane_format, err))) {
-        return false;
+    ID3D11ShaderResourceView* srvs[3]{};
+    if (frame.gpu_planes) {
+        winrt::com_ptr<ID3D11Device> owner;
+        frame.gpu_planes->y->GetDevice(owner.put());
+        if (owner.get() != device_) {
+            err = "Edit frame belongs to a different D3D11 device";
+            return false;
+        }
+        srvs[0] = frame.gpu_planes->y;
+        srvs[1] = frame.gpu_planes->uv;
+    } else {
+        const DXGI_FORMAT plane_format = ten_bit ? DXGI_FORMAT_R16_UINT : DXGI_FORMAT_R8_UINT;
+        const DXGI_FORMAT chroma_format =
+            interleaved ? (ten_bit ? DXGI_FORMAT_R16G16_UINT : DXGI_FORMAT_R8G8_UINT) : plane_format;
+        const UINT chroma_w = subsampled ? ((frame.width + 1u) / 2u) : frame.width;
+        const UINT chroma_h = subsampled ? ((frame.height + 1u) / 2u) : frame.height;
+        if (!UploadPlane(0, frame.y_plane, frame.y_stride_bytes, frame.width, frame.height, plane_format, err) ||
+            !UploadPlane(1, frame.u_plane, frame.u_stride_bytes, chroma_w, chroma_h, chroma_format, err) ||
+            (!interleaved &&
+             !UploadPlane(2, frame.v_plane, frame.v_stride_bytes, chroma_w, chroma_h, plane_format, err)))
+            return false;
+        srvs[0] = planes_[0].srv.get();
+        srvs[1] = planes_[1].srv.get();
+        srvs[2] = interleaved ? nullptr : planes_[2].srv.get();
     }
 
     if (!constants_valid_ || frame.matrix != last_matrix_ || frame.range != last_range_ ||
@@ -382,8 +397,6 @@ bool EditFrameGpuConverter::Convert(const RawDecodedVideoFrame& frame, ID3D11Tex
 
     ID3D11RenderTargetView* rtv_raw = destination_view ? destination_view : rtv.get();
     ID3D11Buffer* constants = pq ? pq_constants_.get() : yuv_constants_.get();
-    ID3D11ShaderResourceView* srvs[3] = {planes_[0].srv.get(), planes_[1].srv.get(),
-                                         interleaved ? nullptr : planes_[2].srv.get()};
 
     context_->OMSetRenderTargets(1, &rtv_raw, nullptr);
     context_->RSSetViewports(1, &viewport);

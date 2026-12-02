@@ -160,7 +160,7 @@ bool StepA_Open(exosnap::engine::EditPlayerEngine& engine, const std::string& pa
 }
 
 // ---- Step B: real playback-decode throughput, max speed, 10s wall clock ----
-void StepB_PlaybackThroughput(exosnap::engine::EditPlayerEngine& engine, int64_t kStartUs, bool upload = false) {
+void StepB_PlaybackThroughput(exosnap::engine::EditPlayerEngine& engine, int64_t kStartUs, ID3D11Device* device) {
     printf("=== [B] Playback-decode throughput (start_us=%lld, 10s wall clock, no pacing) ===\n",
            static_cast<long long>(kStartUs));
 
@@ -171,18 +171,16 @@ void StepB_PlaybackThroughput(exosnap::engine::EditPlayerEngine& engine, int64_t
     std::atomic<uint32_t> firstWidth{0};
     std::atomic<uint32_t> firstHeight{0};
 
-    winrt::com_ptr<ID3D11Device> device;
     winrt::com_ptr<ID3D11DeviceContext> context;
+    if (device)
+        device->GetImmediateContext(context.put());
     winrt::com_ptr<ID3D11Texture2D> target;
     exosnap::engine::EditFrameGpuConverter converter;
     auto onVideo = [&](exosnap::engine::RawDecodedVideoFrame frame) {
-        if (upload) {
+        if (device) {
             std::string error;
-            if (!device) {
-                D3D_FEATURE_LEVEL level{};
-                if (FAILED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, nullptr, 0,
-                                             D3D11_SDK_VERSION, device.put(), &level, context.put())) ||
-                    !converter.Init(device.get(), context.get(), error)) {
+            if (!target) {
+                if (!converter.Init(device, context.get(), error)) {
                     fprintf(stderr, "GPU upload initialization failed: %s\n", error.c_str());
                     std::abort();
                 }
@@ -192,7 +190,7 @@ void StepB_PlaybackThroughput(exosnap::engine::EditPlayerEngine& engine, int64_t
                 desc.MipLevels = desc.ArraySize = desc.SampleDesc.Count = 1;
                 desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
                 desc.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
-                if (FAILED(exosnap::engine::CreateTrackedTexture2D(device.get(), &desc, nullptr, target.put(),
+                if (FAILED(exosnap::engine::CreateTrackedTexture2D(device, &desc, nullptr, target.put(),
                                                                    exosnap::engine::GpuSurfaceOwner::Editor)))
                     std::abort();
             }
@@ -990,7 +988,7 @@ int ForwardCursorProbe(exosnap::engine::EditPlayerEngine& engine, int64_t start_
 int main(int argc, char** argv) {
     if (argc < 2) {
         printf("usage: probe_edit_playback.exe <path-to-mkv> [start_us] "
-               "[--decode-only | --decode-upload | --decode-upload-planar | --forward-cursor [count]]\n");
+               "[--decode-only | --decode-native | --decode-upload | --decode-upload-planar | --forward-cursor [count]]\n");
         printf("  start_us: playback start position for the timed steps, default 600000000 (600s).\n");
         printf("            Pass a position inside the clip when probing a short recording.\n");
         return 1;
@@ -1011,9 +1009,18 @@ int main(int argc, char** argv) {
 
     exosnap::engine::EnablePerformanceMeasurements(true);
     const std::string mode = argc >= 4 ? argv[3] : "";
+    const bool native = mode == "--decode-native";
+    const bool upload = mode == "--decode-upload" || mode == "--decode-upload-planar" || native;
+    winrt::com_ptr<ID3D11Device> device;
+    if (upload && FAILED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
+                                          nullptr, 0, D3D11_SDK_VERSION, device.put(), nullptr, nullptr))) {
+        fprintf(stderr, "D3D11 video device initialization failed\n");
+        return 1;
+    }
     using exosnap::engine::HardwareReadbackLayout;
-    exosnap::engine::EditPlayerEngine engine(mode == "--decode-upload" ? HardwareReadbackLayout::SemiPlanar
-                                                                       : HardwareReadbackLayout::Planar);
+    exosnap::engine::EditPlayerEngine engine(mode == "--decode-upload" || native ? HardwareReadbackLayout::SemiPlanar
+                                                                                 : HardwareReadbackLayout::Planar,
+                                              native ? device.get() : nullptr);
     if (!StepA_Open(engine, path)) {
         return 1;
     }
@@ -1021,8 +1028,7 @@ int main(int argc, char** argv) {
     if (mode == "--forward-cursor")
         return ForwardCursorProbe(engine, startUs, argc >= 5 ? std::atoi(argv[4]) : 90);
 
-    const bool upload = mode == "--decode-upload" || mode == "--decode-upload-planar";
-    StepB_PlaybackThroughput(engine, startUs, upload);
+    StepB_PlaybackThroughput(engine, startUs, device.get());
     if (mode == "--decode-only" || upload) {
         using namespace exosnap::engine;
         for (size_t i = 0; i < static_cast<size_t>(PerformanceStage::Count); ++i) {

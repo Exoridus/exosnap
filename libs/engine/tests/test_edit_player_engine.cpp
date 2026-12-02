@@ -1,7 +1,12 @@
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <d3d11.h>
 #include <exosnap/engine/color_metadata.h>
+#include <exosnap/engine/edit_frame_gpu_converter.h>
 #include <exosnap/engine/edit_types.h>
 #include <exosnap/engine/performance_measurements.h>
 #include <gtest/gtest.h>
@@ -49,6 +54,7 @@ extern "C" {
 #include <mutex>
 #include <string>
 #include <vector>
+#include <wrl/client.h>
 
 namespace {
 
@@ -850,6 +856,96 @@ TEST(EditPlayerEngine, HardwareNv12ReadbackKeepsOwnedPixelsAndSkipsNormalization
 
 TEST(EditPlayerEngine, HardwareP010ReadbackKeepsOwnedPixelsAndSkipsNormalization) {
     CheckSemiplanarReadback("hevc_main10_pq.mp4", exosnap::engine::DecodedPixelFormat::P010);
+}
+
+TEST(EditPlayerEngine, SameDeviceP010FramesStayGpuOwnedAcrossSeeksAndClose) {
+    using namespace exosnap::engine;
+    Microsoft::WRL::ComPtr<ID3D11Device> device;
+    if (FAILED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, D3D11_CREATE_DEVICE_VIDEO_SUPPORT, nullptr,
+                                 0, D3D11_SDK_VERSION, device.GetAddressOf(), nullptr, nullptr)))
+        GTEST_SKIP() << "D3D11 video device unavailable";
+    struct MeasurementScope {
+        MeasurementScope() {
+            EnablePerformanceMeasurements(true);
+        }
+        ~MeasurementScope() {
+            EnablePerformanceMeasurements(false);
+        }
+    } measurements;
+    const auto path = std::filesystem::path(__FILE__).parent_path() / "fixtures" / "hevc_main10_pq.mp4";
+    EditPlayerEngine engine(HardwareReadbackLayout::SemiPlanar, device.Get());
+    std::string error;
+    ASSERT_TRUE(engine.Open(path, error)) << error;
+    const auto transfers = ReadPerformanceMeasurement(PerformanceStage::DecodeReadback).calls;
+    const auto copies = ReadPerformanceMeasurement(PerformanceStage::DecodeGpuCopy).calls;
+    const auto first = engine.ReadFrameAtRaw(0, VideoReadMode::RandomAccess);
+    ASSERT_TRUE(first);
+    if (!first->gpu_planes && ReadPerformanceMeasurement(PerformanceStage::DecodeReadback).calls == transfers)
+        GTEST_SKIP() << "HEVC Main 10 hardware decode unavailable";
+    ASSERT_TRUE(first->gpu_planes);
+    EXPECT_EQ(first->format, DecodedPixelFormat::P010);
+    EXPECT_TRUE(first->is_pq_source);
+    EXPECT_EQ(first->y_plane, nullptr);
+    EXPECT_EQ(first->u_plane, nullptr);
+    const auto second = engine.ReadFrameAtRaw(150'000, VideoReadMode::RandomAccess);
+    ASSERT_TRUE(second && second->gpu_planes);
+    EXPECT_NE(first->gpu_planes->y, second->gpu_planes->y);
+    EXPECT_EQ(ReadPerformanceMeasurement(PerformanceStage::DecodeReadback).calls, transfers);
+    EXPECT_GT(ReadPerformanceMeasurement(PerformanceStage::DecodeGpuCopy).calls, copies);
+    const auto third = engine.ReadFrameAtRaw(250'000, VideoReadMode::RandomAccess);
+    ASSERT_TRUE(third);
+    EXPECT_FALSE(third->gpu_planes);
+    EXPECT_TRUE(third->y_plane);
+    EXPECT_GT(ReadPerformanceMeasurement(PerformanceStage::DecodeReadback).calls, transfers);
+    engine.Close();
+    Microsoft::WRL::ComPtr<ID3D11Device> owner;
+    first->gpu_planes->uv->GetDevice(owner.GetAddressOf());
+    EXPECT_EQ(owner.Get(), device.Get());
+
+    EditPlayerEngine reference(HardwareReadbackLayout::SemiPlanar);
+    ASSERT_TRUE(reference.Open(path, error)) << error;
+    const auto cpu = reference.ReadFrameAtRaw(0, VideoReadMode::RandomAccess);
+    ASSERT_TRUE(cpu && cpu->y_plane);
+
+    Microsoft::WRL::ComPtr<ID3D11DeviceContext> context;
+    device->GetImmediateContext(context.GetAddressOf());
+    EditFrameGpuConverter converter;
+    ASSERT_TRUE(converter.Init(device.Get(), context.Get(), error)) << error;
+    D3D11_TEXTURE2D_DESC desc{};
+    desc.Width = first->width;
+    desc.Height = first->height;
+    desc.ArraySize = desc.MipLevels = desc.SampleDesc.Count = 1;
+    desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    desc.BindFlags = D3D11_BIND_RENDER_TARGET;
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> target;
+    ASSERT_TRUE(SUCCEEDED(device->CreateTexture2D(&desc, nullptr, target.GetAddressOf())));
+    desc.Usage = D3D11_USAGE_STAGING;
+    desc.BindFlags = 0;
+    desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> staging;
+    ASSERT_TRUE(SUCCEEDED(device->CreateTexture2D(&desc, nullptr, staging.GetAddressOf())));
+    const auto render = [&](const RawDecodedVideoFrame& frame) {
+        std::vector<uint8_t> pixels;
+        if (!converter.Convert(frame, target.Get(), 12.5f, error)) {
+            ADD_FAILURE() << error;
+            return pixels;
+        }
+        context->CopyResource(staging.Get(), target.Get());
+        D3D11_MAPPED_SUBRESOURCE mapped{};
+        if (FAILED(context->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &mapped))) {
+            ADD_FAILURE() << "Cannot map converted test pixels";
+            return pixels;
+        }
+        const auto* row = static_cast<const uint8_t*>(mapped.pData);
+        const auto row_bytes = static_cast<size_t>(desc.Width) * 4;
+        for (UINT y = 0; y < desc.Height; ++y, row += mapped.RowPitch)
+            pixels.insert(pixels.end(), row, row + row_bytes);
+        context->Unmap(staging.Get(), 0);
+        return pixels;
+    };
+    const auto native_pixels = render(*first);
+    ASSERT_FALSE(native_pixels.empty());
+    EXPECT_EQ(native_pixels, render(*cpu));
 }
 
 // Sums the Y plane's first row. Not a meaningful image checksum by itself --

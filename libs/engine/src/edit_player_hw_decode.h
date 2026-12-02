@@ -1,22 +1,13 @@
 #pragma once
 
-// Hardware-decode readback support for EditPlayerEngine's D3D11VA path
-// (docs/architecture/edit-and-export.md).
-//
-// FFmpeg's D3D11VA hwaccel hands decoded frames back (after
-// av_hwframe_transfer_data copies them to system memory) as semi-planar
-// AV_PIX_FMT_NV12 (8-bit 4:2:0) or AV_PIX_FMT_P010LE (10-bit, samples
-// left-justified into the high 10 bits of each 16-bit word -- the transfer
-// does not undo this DXGI convention, and it applies to BOTH the luma and
-// chroma planes, not just chroma). This codebase's own DecodedPixelFormat
-// convention is fully planar YUV420P/YUV420P10LE, with 10-bit codes as PLAIN
-// values in [0, 1023] and no P010 left-justification (see
-// exosnap::engine::DecodedPixelFormat::Yuv420P10's own contract, and
-// EditFrameGpuConverter's SDR scale factors / hdr_pq.h's PQ dequant, which
-// both assume that range). A readback frame therefore needs both a
-// semi-planar-to-planar split AND, for 10-bit, a >>6 rescale before it can
-// flow through the existing WrapRawDecodedFrame/ConvertToDecodedFrame path
-// unchanged.
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+
+#include <array>
+#include <d3d11.h>
+#include <memory>
+#include <winrt/base.h>
 
 extern "C" {
 #include <libavutil/frame.h>
@@ -24,6 +15,30 @@ extern "C" {
 }
 
 namespace exosnap::engine {
+
+struct D3D11DecodedPlanes {
+    winrt::com_ptr<ID3D11Texture2D> texture;
+    winrt::com_ptr<ID3D11ShaderResourceView> y;
+    winrt::com_ptr<ID3D11ShaderResourceView> uv;
+    D3D11_TEXTURE2D_DESC desc{};
+};
+
+class D3D11FrameTransfer {
+  public:
+    explicit D3D11FrameTransfer(ID3D11Device* device);
+    [[nodiscard]] ID3D11Device* Device() const noexcept {
+        return device_.get();
+    }
+    [[nodiscard]] std::shared_ptr<D3D11DecodedPlanes> Copy(const AVFrame* frame);
+    void Clear();
+
+  private:
+    winrt::com_ptr<ID3D11Device> device_;
+    winrt::com_ptr<ID3D11DeviceContext> context_;
+    // The cursor can retain its current frame and one future frame while a caller holds the previous frame.
+    std::array<std::shared_ptr<D3D11DecodedPlanes>, 3> slots_;
+    bool unavailable_ = false;
+};
 
 // Selects D3D11 only for nominal formats whose hardware readback we can
 // normalize. Otherwise selects an offered software format, or NONE if absent.

@@ -76,7 +76,7 @@ struct TimelineAudioReadMeasurements {
 class EditTimelineReader {
   public:
     using VideoOpenAdmission = std::function<bool(const std::atomic<bool>&)>;
-    EditTimelineReader();
+    explicit EditTimelineReader(ID3D11Device* composition_device = nullptr);
     ~EditTimelineReader();
     bool Open(TimelineRenderSnapshot snapshot, const EditRenderPlan& plan, std::string& error,
               const std::atomic<bool>* cancelled = nullptr);

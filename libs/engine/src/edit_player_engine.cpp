@@ -1,9 +1,13 @@
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
 #include "exosnap/engine/edit_player_engine.h"
 #include <array>
 #include <capability/translatable.h>
 #include <cerrno>
 #include <cstdint>
 #include <cstdlib>
+#include <d3d11_4.h>
 #include <exosnap/engine/audio_limits.h>
 #include <exosnap/engine/audio_media_manifest.h>
 #include <exosnap/engine/edit_types.h>
@@ -19,6 +23,7 @@
 #include <string_view>
 #include <utility>
 #include <vector>
+#include <winrt/base.h>
 
 #include "audio_media_manifest_adapter.h"
 #include "edit_audio_mix.h"
@@ -49,6 +54,7 @@ extern "C" {
 #include <libavutil/error.h>
 #include <libavutil/frame.h>
 #include <libavutil/hwcontext.h>
+#include <libavutil/hwcontext_d3d11va.h>
 #include <libavutil/mathematics.h>
 #include <libavutil/pixfmt.h>
 #include <libavutil/rational.h>
@@ -525,19 +531,33 @@ enum AVPixelFormat SelectD3D11HwFormat(AVCodecContext* context, const enum AVPix
 }
 
 // Attempts to enable D3D11VA hardware decode for `vctx`, called immediately
-// before avcodec_open2 in Open() below. Creates a device-only (no shared
-// EditPlayerRenderer device -- see the design doc's "Why CPU-readback
-// interop") AV_HWDEVICE_TYPE_D3D11VA context and installs the get_format
-// callback above. Returns false, leaving vctx completely untouched, only
-// when no D3D11VA-capable adapter exists at all -- a true return says
-// nothing about whether THIS stream's profile/chroma/bit-depth will actually
-// be accepted; that negotiation happens lazily inside avcodec_open2/the
-// first avcodec_receive_frame, which is why Open() still checks
-// avcodec_open2's own return value afterwards and retries without hardware
-// on failure.
-bool TryAttachD3D11VA(AVCodecContext* vctx) {
+// before avcodec_open2. Device setup does not establish support for this
+// stream's codec and layout. The decoder negotiates those separately.
+bool TryAttachD3D11VA(AVCodecContext* vctx, ID3D11Device* composition_device) {
     AVBufferRef* device_ctx = nullptr;
-    if (av_hwdevice_ctx_create(&device_ctx, AV_HWDEVICE_TYPE_D3D11VA, nullptr, nullptr, 0) < 0)
+    if (composition_device) {
+        device_ctx = av_hwdevice_ctx_alloc(AV_HWDEVICE_TYPE_D3D11VA);
+        if (device_ctx) {
+            auto* context = reinterpret_cast<AVHWDeviceContext*>(device_ctx->data);
+            auto* d3d = static_cast<AVD3D11VADeviceContext*>(context->hwctx);
+            winrt::com_ptr<ID3D11DeviceContext> immediate;
+            composition_device->GetImmediateContext(immediate.put());
+            auto multithread = immediate.as<ID3D11Multithread>();
+            // FFmpeg locks the complete decode submission. Every decoder sharing
+            // the video context must share the same recursive lock.
+            d3d->lock = [](void* lock) { static_cast<ID3D11Multithread*>(lock)->Enter(); };
+            d3d->unlock = [](void* lock) { static_cast<ID3D11Multithread*>(lock)->Leave(); };
+            d3d->lock_ctx = context->user_opaque = multithread.detach();
+            context->free = [](AVHWDeviceContext* ctx) {
+                static_cast<ID3D11Multithread*>(ctx->user_opaque)->Release();
+            };
+            composition_device->AddRef();
+            d3d->device = composition_device;
+            if (av_hwdevice_ctx_init(device_ctx) < 0)
+                av_buffer_unref(&device_ctx);
+        }
+    }
+    if (!device_ctx && av_hwdevice_ctx_create(&device_ctx, AV_HWDEVICE_TYPE_D3D11VA, nullptr, nullptr, 0) < 0)
         return false;
     vctx->hw_device_ctx = device_ctx; // ownership transferred; avcodec_free_context releases it
     vctx->get_format = SelectD3D11HwFormat;
@@ -549,7 +569,12 @@ bool TryAttachD3D11VA(AVCodecContext* vctx) {
 } // namespace
 
 struct EditPlayerEngine::Impl {
-    HardwareReadbackLayout readback_layout = HardwareReadbackLayout::Planar;
+    Impl(HardwareReadbackLayout layout, ID3D11Device* composition_device)
+        : readback_layout(layout), gpu_transfer(composition_device) {
+    }
+
+    HardwareReadbackLayout readback_layout;
+    D3D11FrameTransfer gpu_transfer;
     std::filesystem::path source_path;
     uint64_t audio_seeks = 0;
     uint64_t audio_decoded_frames = 0;
@@ -689,8 +714,8 @@ struct EditPlayerEngine::Impl {
     }
 };
 
-EditPlayerEngine::EditPlayerEngine(HardwareReadbackLayout readback_layout) : impl_(std::make_unique<Impl>()) {
-    impl_->readback_layout = readback_layout;
+EditPlayerEngine::EditPlayerEngine(HardwareReadbackLayout readback_layout, ID3D11Device* composition_device)
+    : impl_(std::make_unique<Impl>(readback_layout, composition_device)) {
 }
 
 EditPlayerEngine::~EditPlayerEngine() {
@@ -834,7 +859,7 @@ bool EditPlayerEngine::OpenSource(const std::filesystem::path& path, std::string
             // already made before hardware decode existed.
             const char* software_decode = std::getenv("EXOSNAP_EDIT_SOFTWARE_DECODE");
             if (!software_decode || std::string_view(software_decode) != "1")
-                TryAttachD3D11VA(vctx);
+                TryAttachD3D11VA(vctx, impl_->gpu_transfer.Device());
             vctx_ready = avcodec_open2(vctx, vcodec, nullptr) >= 0;
             if (!vctx_ready && vctx->hw_device_ctx != nullptr) {
                 av_buffer_unref(&vctx->hw_device_ctx);
@@ -1036,6 +1061,7 @@ void EditPlayerEngine::Close() {
     impl_->cursor_frame.reset();
     impl_->cursor_lookahead.reset();
     impl_->video_read_measurements = {};
+    impl_->gpu_transfer.Clear();
     impl_->audio_tails.clear();
     impl_->audio_only = false;
     impl_->audio_cursor_valid = false;
@@ -1227,16 +1253,24 @@ DecodedVideoFrame ConvertToDecodedFrame(const AVFrame* frame, int64_t pts_us, Ma
 // lambda checks av_frame_ref's return before trusting the ref) rather than
 // dereferencing a possibly-null AVFrame*, which would crash inside libavutil.
 std::optional<RawDecodedVideoFrame> WrapRawDecodedFrame(AVFrame* frame, int64_t pts_us, MatrixCoefficients matrix,
-                                                        ColorRange range, bool pq_source) {
+                                                        ColorRange range, bool pq_source,
+                                                        std::shared_ptr<D3D11DecodedPlanes> gpu_planes) {
     RawDecodedVideoFrame out;
     out.pts_us = pts_us;
     out.width = static_cast<uint32_t>(frame->width);
     out.height = static_cast<uint32_t>(frame->height);
     out.matrix = matrix;
     out.range = range;
-    out.is_pq_source = pq_source && (frame->format == AV_PIX_FMT_YUV420P10LE || frame->format == AV_PIX_FMT_P010LE);
     out.primaries = static_cast<ColorPrimaries>(frame->color_primaries);
     out.transfer = static_cast<TransferCharacteristics>(frame->color_trc);
+    if (gpu_planes) {
+        out.format = gpu_planes->desc.Format == DXGI_FORMAT_P010 ? DecodedPixelFormat::P010 : DecodedPixelFormat::Nv12;
+        out.is_pq_source = pq_source && out.format == DecodedPixelFormat::P010;
+        out.gpu_planes = DecodedGpuPlanes{gpu_planes->y.get(), gpu_planes->uv.get()};
+        out.backing_frame = std::move(gpu_planes);
+        return out;
+    }
+    out.is_pq_source = pq_source && (frame->format == AV_PIX_FMT_YUV420P10LE || frame->format == AV_PIX_FMT_P010LE);
     switch (frame->format) {
     case AV_PIX_FMT_YUV444P:
         out.format = DecodedPixelFormat::Yuv444P8;
@@ -1368,7 +1402,7 @@ std::optional<DecodedVideoFrame> DecodeForwardToTarget(AVFormatContext* fmt_ctx,
 std::optional<RawDecodedVideoFrame>
 ReadForwardToTargetRaw(AVFormatContext* fmt_ctx, AVCodecContext* vctx, int video_stream_idx, int64_t target_us,
                        MatrixCoefficients matrix, ColorRange range, const P010PqMonitorConverter* pq,
-                       HardwareReadbackLayout readback_layout, bool& draining,
+                       HardwareReadbackLayout readback_layout, D3D11FrameTransfer& gpu_transfer, bool& draining,
                        std::optional<RawDecodedVideoFrame>& selected, std::optional<RawDecodedVideoFrame>& lookahead,
                        VideoReadMeasurements& measurements, const std::atomic<bool>* cancelled) {
     PacketGuard pkt(av_packet_alloc());
@@ -1380,9 +1414,10 @@ ReadForwardToTargetRaw(AVFormatContext* fmt_ctx, AVCodecContext* vctx, int video
     bool have_candidate = false;
     int64_t candidate_pts_us = 0;
     const auto own = [&](AVFrame* candidate, int64_t pts_us) -> std::optional<RawDecodedVideoFrame> {
-        if (!ReadbackHwFrame(candidate, readback_layout))
+        auto gpu_planes = gpu_transfer.Copy(candidate);
+        if (!gpu_planes && !ReadbackHwFrame(candidate, readback_layout))
             return std::nullopt;
-        return WrapRawDecodedFrame(candidate, pts_us, matrix, range, pq != nullptr);
+        return WrapRawDecodedFrame(candidate, pts_us, matrix, range, pq != nullptr, std::move(gpu_planes));
     };
     const auto finish = [&]() -> std::optional<RawDecodedVideoFrame> {
         if (have_candidate) {
@@ -1602,10 +1637,10 @@ std::optional<RawDecodedVideoFrame> EditPlayerEngine::ReadFrameAtRaw(int64_t tar
             return impl_->cursor_frame;
         }
     }
-    auto frame =
-        ReadForwardToTargetRaw(format, codec, impl_->video_stream_idx, select_us, impl_->matrix, impl_->range,
-                               impl_->pq_converter.get(), impl_->readback_layout, impl_->cursor_draining,
-                               impl_->cursor_frame, impl_->cursor_lookahead, impl_->video_read_measurements, cancelled);
+    auto frame = ReadForwardToTargetRaw(format, codec, impl_->video_stream_idx, select_us, impl_->matrix, impl_->range,
+                                        impl_->pq_converter.get(), impl_->readback_layout, impl_->gpu_transfer,
+                                        impl_->cursor_draining, impl_->cursor_frame, impl_->cursor_lookahead,
+                                        impl_->video_read_measurements, cancelled);
     if (frame)
         ++impl_->video_read_measurements.selected;
     else
@@ -2260,7 +2295,8 @@ void EditPlayerEngine::StartPlaybackDecode(int64_t start_us, VideoFrameCallback 
 
                         if (worth_converting &&
                             (frame.frame->format == AV_PIX_FMT_D3D11 || IsConvertibleFrame(frame.frame))) {
-                            if (!ReadbackHwFrame(frame.frame, impl->readback_layout)) {
+                            auto gpu_planes = impl->gpu_transfer.Copy(frame.frame);
+                            if (!gpu_planes && !ReadbackHwFrame(frame.frame, impl->readback_layout)) {
                                 decode_failed = true;
                                 break;
                             }
@@ -2273,8 +2309,9 @@ void EditPlayerEngine::StartPlaybackDecode(int64_t start_us, VideoFrameCallback 
                             // gives the result its own reference on the
                             // buffer, so unref-ing frame.frame right after
                             // does not invalidate it.
-                            std::optional<RawDecodedVideoFrame> out = WrapRawDecodedFrame(
-                                frame.frame, pts_us, impl->matrix, impl->range, impl->pq_converter != nullptr);
+                            std::optional<RawDecodedVideoFrame> out =
+                                WrapRawDecodedFrame(frame.frame, pts_us, impl->matrix, impl->range,
+                                                    impl->pq_converter != nullptr, std::move(gpu_planes));
                             av_frame_unref(frame.frame);
                             // nullopt only on an av_frame_alloc/av_frame_ref
                             // OOM failure inside WrapRawDecodedFrame -- this

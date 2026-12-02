@@ -1,16 +1,105 @@
 #include "edit_player_hw_decode.h"
+#include <exosnap/engine/gpu_surface_inventory.h>
 #include <exosnap/engine/performance_measurements.h>
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <d3d11_4.h>
+#include <memory>
+#include <utility>
+#include <winrt/base.h>
 extern "C" {
 #include <libavutil/frame.h>
+#include <libavutil/hwcontext.h>
 #include <libavutil/pixdesc.h>
 #include <libavutil/pixfmt.h>
 }
 
 namespace exosnap::engine {
+
+D3D11FrameTransfer::D3D11FrameTransfer(ID3D11Device* device) {
+    if (!device)
+        return;
+    device->GetImmediateContext(context_.put());
+    auto multithread = context_.try_as<ID3D11Multithread>();
+    if (!multithread)
+        return;
+    // FFmpeg and the compositor share this immediate context.
+    multithread->SetMultithreadProtected(TRUE);
+    device_.copy_from(device);
+}
+
+void D3D11FrameTransfer::Clear() {
+    slots_ = {};
+    unavailable_ = false;
+}
+
+std::shared_ptr<D3D11DecodedPlanes> D3D11FrameTransfer::Copy(const AVFrame* frame) {
+    if (!device_ || unavailable_ || frame->format != AV_PIX_FMT_D3D11 || !frame->hw_frames_ctx)
+        return {};
+    const auto format = reinterpret_cast<const AVHWFramesContext*>(frame->hw_frames_ctx->data)->sw_format;
+    if (!IsSupportedHwReadbackFormat(format))
+        return {};
+    const auto available =
+        std::find_if(slots_.begin(), slots_.end(), [](const auto& slot) { return !slot || slot.use_count() == 1; });
+    if (available == slots_.end())
+        return {};
+
+    auto* source = reinterpret_cast<ID3D11Texture2D*>(frame->data[0]);
+    if (!source)
+        return {};
+    winrt::com_ptr<ID3D11Device> source_device;
+    source->GetDevice(source_device.put());
+    if (source_device.get() != device_.get()) {
+        unavailable_ = true;
+        return {};
+    }
+    D3D11_TEXTURE2D_DESC desc{};
+    source->GetDesc(&desc);
+    const auto slice = reinterpret_cast<uintptr_t>(frame->data[1]);
+    const bool ten_bit = format == AV_PIX_FMT_P010LE;
+    if (slice >= desc.ArraySize || desc.MipLevels != 1 || desc.SampleDesc.Count != 1 || frame->width <= 0 ||
+        frame->height <= 0 || static_cast<UINT>(frame->width) > desc.Width ||
+        static_cast<UINT>(frame->height) > desc.Height ||
+        desc.Format != (ten_bit ? DXGI_FORMAT_P010 : DXGI_FORMAT_NV12))
+        return {};
+
+    auto& slot = *available;
+    if (!slot || slot->desc.Width != desc.Width || slot->desc.Height != desc.Height ||
+        slot->desc.Format != desc.Format) {
+        desc.ArraySize = 1;
+        desc.Usage = D3D11_USAGE_DEFAULT;
+        desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+        desc.CPUAccessFlags = 0;
+        desc.MiscFlags = 0;
+        auto planes = std::make_shared<D3D11DecodedPlanes>();
+        D3D11_SHADER_RESOURCE_VIEW_DESC view{};
+        view.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+        view.Texture2D.MipLevels = 1;
+        view.Format = ten_bit ? DXGI_FORMAT_R16_UINT : DXGI_FORMAT_R8_UINT;
+        const auto created =
+            CreateTrackedTexture2D(device_.get(), &desc, nullptr, planes->texture.put(), GpuSurfaceOwner::Editor);
+        if (FAILED(created) ||
+            FAILED(device_->CreateShaderResourceView(planes->texture.get(), &view, planes->y.put()))) {
+            unavailable_ = true;
+            return {};
+        }
+        view.Format = ten_bit ? DXGI_FORMAT_R16G16_UINT : DXGI_FORMAT_R8G8_UINT;
+        if (FAILED(device_->CreateShaderResourceView(planes->texture.get(), &view, planes->uv.put()))) {
+            unavailable_ = true;
+            return {};
+        }
+        planes->desc = desc;
+        slot = std::move(planes);
+    }
+
+    // Decoder-bound arrays cannot be used for shader views. Both the copy and later draws use this context.
+    ScopedPerformanceMeasurement measurement(PerformanceStage::DecodeGpuCopy);
+    context_->CopySubresourceRegion(slot->texture.get(), 0, 0, 0, 0, source, static_cast<UINT>(slice), nullptr);
+    return slot;
+}
 
 AVPixelFormat SelectSupportedDecodeFormat(AVPixelFormat software_format, const AVPixelFormat* offered,
                                           bool enable_hardware) noexcept {

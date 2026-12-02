@@ -297,7 +297,7 @@ RemuxResult RenderEditTimeline(const TimelineRenderSnapshot& snapshot, const Edi
             return false;
         }
         auto& audio_encoder = mix.encoder;
-        EditTimelineReader reader;
+        EditTimelineReader reader(gpu.device.get());
         if (!reader.Open(snapshot, plan, error))
             return false;
         std::vector<EncodedVideoPacket> packets;
