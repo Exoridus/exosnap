@@ -1,6 +1,7 @@
 if(WIN32)
     add_library(exosnap_msi_owner_probe SHARED
         DistributionOwnerProbe.cpp
+        ../../libs/update/src/msi_registration.cpp
         ../../libs/update/src/msi_registration_win.cpp
     )
     add_dependencies(exosnap exosnap_msi_owner_probe)

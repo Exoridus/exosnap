@@ -209,6 +209,7 @@ fn build_probe(root: &Path, scratch: &Path, registry_key: Option<&str>) -> std::
     }
     let output = command
         .arg(root.join("packaging/msi/DistributionOwnerProbe.cpp"))
+        .arg(root.join("libs/update/src/msi_registration.cpp"))
         .arg(root.join("libs/update/src/msi_registration_win.cpp"))
         .arg("/link")
         .args(["msi.lib", "advapi32.lib"])
