@@ -395,17 +395,17 @@ mod tests {
             .iter()
             .map(|&t| Event {
                 time_s: t,
-                sample_interval_s: 0.0,
+                uncertainty_s: 0.0,
             })
             .collect()
     }
 
-    fn events_with_interval(times: &[f64], interval: f64) -> Vec<Event> {
+    fn events_with_uncertainty(times: &[f64], uncertainty_s: f64) -> Vec<Event> {
         times
             .iter()
             .map(|&t| Event {
                 time_s: t,
-                sample_interval_s: interval,
+                uncertainty_s,
             })
             .collect()
     }
@@ -477,8 +477,8 @@ mod tests {
         // qualify_reference refuses a verdict (fewer than three markers):
         // a distinct code path from zero detected events above.
         let result = analyze(
-            &events_with_interval(&[10.030, 110.042], 0.016),
-            &events_with_interval(&[10.000, 110.000], 0.010),
+            &events_with_uncertainty(&[10.030, 110.042], 0.008),
+            &events_with_uncertainty(&[10.000, 110.000], 0.005),
             None,
             None,
             0.250,
@@ -500,8 +500,8 @@ mod tests {
     #[test]
     fn the_fit_and_the_endpoint_difference_disagree_on_a_nonlinear_run() {
         let result = analyze(
-            &events_with_interval(&[10.000, 60.060, 110.000], 0.016),
-            &events_with_interval(&[10.000, 60.000, 110.000], 0.010),
+            &events_with_uncertainty(&[10.000, 60.060, 110.000], 0.008),
+            &events_with_uncertainty(&[10.000, 60.000, 110.000], 0.005),
             Some(3),
             None,
             0.250,
@@ -516,8 +516,8 @@ mod tests {
     #[test]
     fn a_clean_run_carries_the_fitted_drift() {
         let result = analyze(
-            &events_with_interval(&[10.000, 60.010, 110.020], 0.002),
-            &events_with_interval(&[10.000, 60.000, 110.000], 0.002),
+            &events_with_uncertainty(&[10.000, 60.010, 110.020], 0.001),
+            &events_with_uncertainty(&[10.000, 60.000, 110.000], 0.001),
             Some(3),
             None,
             0.250,
@@ -689,10 +689,13 @@ mod tests {
             env!("CARGO_MANIFEST_DIR"),
             "/../../tests/samples/media/clapper-golden.mp4"
         ));
-        let result = measure(path, 0.7, 0.5, 25.0, Some(5), None, 0.250, 2.0);
+        // Five markers on the 60 Hz video and AAC grids need a wider
+        // reference budget than the longer hardware qualification.
+        let result = measure(path, 0.7, 0.5, 40.0, Some(5), None, 0.250, 2.0);
         assert!(result.measurable, "{:?}", result.error);
         assert_eq!(result.marker_count, 5);
         assert!(result.reference.as_ref().unwrap().qualified());
+        assert!(result.fitted_drift_uncertainty_ms.unwrap() > 20.0 / 3.0);
         assert!(result.fitted_drift_ms.unwrap().abs() < 25.0);
     }
 

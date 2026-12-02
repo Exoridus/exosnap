@@ -246,8 +246,13 @@ void WgcCaptureHubService::WorkerProc(std::stop_token stop_token) {
                 current_key = desired.key;
                 sink = std::move(desired.sink);
                 frame_sink = std::move(desired.frame_sink);
-                subscription = registry.Subscribe(
-                    current_key, [&publish](const HubFrame& frame, exosnap::engine::HubFrameKind) { publish(frame); });
+                // A failed replacement can leave no device. Keep this request
+                // admitted for recovery without opening a producer on null.
+                if (device) {
+                    subscription =
+                        registry.Subscribe(current_key, [&publish](const HubFrame& frame,
+                                                                   exosnap::engine::HubFrameKind) { publish(frame); });
+                }
             }
             if (action.acknowledge_release) {
                 // Published only now: after this point the gate refuses to open
@@ -262,9 +267,11 @@ void WgcCaptureHubService::WorkerProc(std::stop_token stop_token) {
         // (a) The device died under a live subscription. The hub gave up on the
         // source (its producer reported Fatal) and will not retry, because the
         // producer it holds is built on a device that is gone -- only the owner of
-        // that device can replace it. Without this the preview held its last frame
-        // for the rest of the session with nothing saying why.
-        if (subscription && subscription.SourceLost()) {
+        // that device can replace it. A failed replacement leaves no subscription
+        // to report SourceLost(), so the absent device must also keep retries
+        // eligible. The service gate prevents recovery from reopening capture
+        // during an engine lease or after the consumer unsubscribes.
+        if (CaptureHubNeedsDeviceRecovery(gate, static_cast<bool>(device), subscription && subscription.SourceLost())) {
             const auto now = std::chrono::steady_clock::now();
             const uint64_t since_last =
                 rebuild_attempts == 0

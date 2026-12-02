@@ -103,6 +103,9 @@ class EditSessionAdapterTestPeer {
         QCoreApplication::processEvents();
         return true;
     }
+    static QThreadPool& projectPool(EditSessionAdapter& adapter) {
+        return adapter.project_pool_;
+    }
     static QThreadPool& metadataPool(EditSessionAdapter& adapter) {
         return adapter.metadata_pool_;
     }
@@ -334,6 +337,83 @@ TEST(EditProjectSession, SaveOpenOfflineUndoAndExternalConflictUseTheLiveWorkspa
     EXPECT_EQ(clips, session.workspace().clips());
 }
 
+TEST(EditProjectSession, ClosingASavedEmptyProjectResetsAuthorshipAndHistory) {
+    EnsureApplication();
+    QTemporaryDir temp;
+    ASSERT_TRUE(temp.isValid());
+    EditSessionAdapter session;
+    EditSessionAdapterTestPeer::initializeRecovery(session, temp.path());
+    const auto original_tracks = session.workspace().tracks();
+    const auto audio = original_tracks.back().id;
+    ASSERT_TRUE(session.setTrackGain(audio, -6.0));
+    ASSERT_TRUE(session.setTrackName(audio, QStringLiteral("Commentary")));
+    ASSERT_TRUE(session.setTrackLocked(audio, true));
+    EditSessionAdapterTestPeer::replaceMarkers(session, {{100, RecordingMarkerType::Highlight, "start"}});
+    session.setAutoCrossfade(false);
+    const auto url = QUrl::fromLocalFile(temp.filePath(QStringLiteral("empty.exoproj")));
+    session.saveProject(url);
+    ASSERT_TRUE(EditSessionAdapterTestPeer::finishProjectIo(session));
+    ASSERT_FALSE(session.projectDirty());
+    ASSERT_TRUE(session.workspace().assets().empty());
+    ASSERT_TRUE(session.workspace().clips().empty());
+    ASSERT_TRUE(session.canUndo());
+
+    session.close();
+    EXPECT_EQ(session.workspace().tracks(), original_tracks);
+    EXPECT_FALSE(session.trackLocked(audio));
+    EXPECT_TRUE(session.markers().empty());
+    EXPECT_TRUE(session.autoCrossfadeEnabled());
+    EXPECT_FALSE(session.canUndo());
+    EXPECT_FALSE(session.canRedo());
+    EXPECT_FALSE(session.projectDirty());
+    EXPECT_TRUE(session.projectPath().isEmpty());
+
+    session.openProject(url);
+    ASSERT_TRUE(EditSessionAdapterTestPeer::finishProjectIo(session));
+    EXPECT_EQ(session.workspace().tracks().back().gain_db, -6.0);
+    EXPECT_EQ(session.workspace().tracks().back().name, "Commentary");
+    EXPECT_TRUE(session.trackLocked(audio));
+    EXPECT_EQ(session.markers().size(), 1U);
+    EXPECT_FALSE(session.canUndo());
+}
+
+TEST(EditProjectSession, EditingDuringSaveKeepsTheLaterRevisionDirtyAndUndoReturnsToTheSavedContent) {
+    EnsureApplication();
+    QTemporaryDir temp;
+    ASSERT_TRUE(temp.isValid());
+    QSemaphore entered;
+    auto release = std::make_shared<QSemaphore>();
+    EditSessionAdapter session;
+    EditSessionAdapterTestPeer::initializeRecovery(session, temp.path());
+    const auto audio = session.workspace().tracks().back().id;
+    ASSERT_TRUE(session.setTrackGain(audio, -6.0));
+    EditSessionAdapterTestPeer::projectPool(session).start([&entered, release] {
+        entered.release();
+        release->acquire();
+    });
+    auto unblock = qScopeGuard([release] { release->release(); });
+    ASSERT_TRUE(entered.tryAcquire(1, 5000));
+    const auto url = QUrl::fromLocalFile(temp.filePath(QStringLiteral("revision.exoproj")));
+    session.saveProject(url);
+    ASSERT_TRUE(session.projectBusy());
+    ASSERT_TRUE(session.setTrackGain(audio, -12.0));
+    release->release();
+    unblock.dismiss();
+    ASSERT_TRUE(EditSessionAdapterTestPeer::finishProjectIo(session));
+    EXPECT_EQ(session.projectPath(), url.toLocalFile());
+    EXPECT_EQ(session.workspace().tracks().back().gain_db, -12.0);
+    EXPECT_TRUE(session.projectDirty());
+    session.undo();
+    EXPECT_EQ(session.workspace().tracks().back().gain_db, -6.0);
+    EXPECT_FALSE(session.projectDirty());
+
+    EditSessionAdapter reader;
+    reader.openProject(url);
+    ASSERT_TRUE(EditSessionAdapterTestPeer::finishProjectIo(reader));
+    EXPECT_EQ(reader.workspace().tracks().back().gain_db, -6.0);
+    EXPECT_FALSE(reader.canUndo());
+}
+
 TEST(EditProjectSession, ActiveRecoveryIsExcludedAndOrphanRecoveryRequiresSaveAs) {
     EnsureApplication();
     QTemporaryDir temp;
@@ -362,6 +442,43 @@ TEST(EditProjectSession, ActiveRecoveryIsExcludedAndOrphanRecoveryRequiresSaveAs
     ASSERT_TRUE(EditSessionAdapterTestPeer::finishProjectIo(reader));
     EXPECT_FALSE(reader.projectDirty());
     EXPECT_FALSE(QFileInfo::exists(orphan));
+    EXPECT_TRUE(QFileInfo::exists(checkpoint));
+}
+
+TEST(EditProjectSession, TwoRecoveredCopiesCanSaveAfterTheSharedCheckpointIsRetired) {
+    EnsureApplication();
+    QTemporaryDir temp;
+    ASSERT_TRUE(temp.isValid());
+    EditSessionAdapter author;
+    EditSessionAdapterTestPeer::initializeRecovery(author, temp.path());
+    author.setAutoCrossfade(false);
+    const auto checkpoint = EditSessionAdapterTestPeer::checkpoint(author);
+    ASSERT_TRUE(EditSessionAdapterTestPeer::finishProjectIo(author));
+    const auto orphan = QFileInfo(checkpoint).absoluteDir().filePath(QStringLiteral("interrupted.exorecovery"));
+    ASSERT_TRUE(QFile::copy(checkpoint, orphan));
+    EditSessionAdapter first;
+    EditSessionAdapter second;
+    for (auto* reader : {&first, &second}) {
+        EditSessionAdapterTestPeer::initializeRecovery(*reader, temp.path());
+        reader->recoverProject(orphan);
+        ASSERT_TRUE(EditSessionAdapterTestPeer::finishProjectIo(*reader));
+        ASSERT_TRUE(reader->projectDirty());
+        ASSERT_FALSE(reader->autoCrossfadeEnabled());
+    }
+    first.saveProject(QUrl::fromLocalFile(temp.filePath(QStringLiteral("first.exoproj"))));
+    ASSERT_TRUE(EditSessionAdapterTestPeer::finishProjectIo(first));
+    ASSERT_FALSE(QFileInfo::exists(orphan));
+
+    QString error;
+    QObject::connect(&second, &EditSessionAdapter::projectError, &second,
+                     [&](const QString& reason) { error = reason; });
+    const auto output = QUrl::fromLocalFile(temp.filePath(QStringLiteral("second.exoproj")));
+    second.saveProject(output);
+    ASSERT_TRUE(EditSessionAdapterTestPeer::finishProjectIo(second));
+    EXPECT_TRUE(error.isEmpty()) << error.toStdString();
+    EXPECT_FALSE(second.projectDirty());
+    EXPECT_EQ(second.projectPath(), output.toLocalFile());
+    EXPECT_TRUE(QFileInfo::exists(output.toLocalFile()));
     EXPECT_TRUE(QFileInfo::exists(checkpoint));
 }
 
@@ -5078,6 +5195,32 @@ TEST(EditSessionAdapterClose, ClosingAnEmptySessionOnlyDismissesTheSurface) {
     EXPECT_EQ(trace.close_requested, 1);
 }
 
+TEST(EditSessionAdapterClose, ClosingACleanUntitledSessionClearsRedoHistory) {
+    EnsureApplication();
+    EditSessionAdapter session;
+    const auto original_tracks = session.workspace().tracks();
+    ASSERT_TRUE(session.setTrackGain(original_tracks.back().id, -6.0));
+    session.undo();
+    ASSERT_EQ(session.workspace().tracks(), original_tracks);
+    ASSERT_TRUE(session.projectPath().isEmpty());
+    ASSERT_FALSE(session.hasUnsavedEdits());
+    ASSERT_FALSE(session.canUndo());
+    ASSERT_TRUE(session.canRedo());
+
+    CloseTrace trace;
+    TraceClose(session, trace);
+    session.close();
+    EXPECT_FALSE(session.canUndo());
+    EXPECT_FALSE(session.canRedo());
+    session.redo();
+    EXPECT_EQ(session.workspace().tracks(), original_tracks);
+    EXPECT_FALSE(session.hasUnsavedEdits());
+
+    session.close();
+    EXPECT_EQ(trace.clip_closed, 1);
+    EXPECT_EQ(trace.close_requested, 2);
+}
+
 TEST(EditSessionAdapterClose, ANewSessionAfterACloseOpensNormally) {
     EnsureApplication();
     EditSessionAdapter session;
@@ -6529,6 +6672,142 @@ bool WaitForMediaCondition(const std::function<bool()>& done) {
         QThread::msleep(1);
     }
     return done();
+}
+
+TEST(EditProjectSession, ReopeningRequiresOriginalBytesAndSupportsExplicitRelink) {
+    EnsureApplication();
+    QTemporaryDir directory;
+    ASSERT_TRUE(directory.isValid());
+    const auto original = directory.filePath(QStringLiteral("original.mkv"));
+    const auto source = directory.filePath(QStringLiteral("recording.mkv"));
+    const auto second_source = directory.filePath(QStringLiteral("second-recording.mkv"));
+    const auto project = QUrl::fromLocalFile(directory.filePath(QStringLiteral("edited.exoproj")));
+    std::string error;
+    ASSERT_TRUE(visual_tests::WriteEditVisualAudioFixture(std::filesystem::path(original.toStdWString()), 17, error))
+        << error;
+    ASSERT_TRUE(
+        visual_tests::WriteEditVisualAudioFixture(std::filesystem::path(second_source.toStdWString()), 18, error))
+        << error;
+    ASSERT_TRUE(QFile::copy(original, source));
+    edit::Id asset = 0;
+    edit::Id second_asset = 0;
+    std::map<edit::Id, std::array<uint8_t, 32>> identities;
+    std::vector<edit::Clip> clips;
+    {
+        EditSessionAdapter session;
+        EditSessionAdapterTestPeer::initializeRecovery(session, directory.path());
+        session.importMediaBatch({QUrl::fromLocalFile(source), QUrl::fromLocalFile(second_source)}, true);
+        ASSERT_TRUE(WaitForMediaCondition([&] { return !session.importPending(); }));
+        ASSERT_EQ(session.workspace().assets().size(), 2U);
+        asset = session.workspace().assets().front().id;
+        second_asset = session.workspace().assets().back().id;
+        ASSERT_EQ(session.workspace().asset(asset)->path, source.toStdWString());
+        ASSERT_EQ(session.workspace().asset(second_asset)->path, second_source.toStdWString());
+        ASSERT_TRUE(
+            WaitForMediaCondition([&] { return session.sourceProof(asset) && session.sourceProof(second_asset); }));
+        for (const auto id : {asset, second_asset})
+            identities.emplace(id, session.sourceProof(id)->Identity().sha256);
+        clips = session.workspace().clips();
+        ASSERT_EQ(clips.size(), 4U);
+        for (const auto id : {asset, second_asset})
+            ASSERT_EQ(std::count_if(clips.begin(), clips.end(), [&](const auto& clip) { return clip.asset == id; }), 2);
+        session.saveProject(project);
+        ASSERT_TRUE(EditSessionAdapterTestPeer::finishProjectIo(session));
+        ASSERT_EQ(session.projectPath(), project.toLocalFile());
+        ASSERT_FALSE(session.projectDirty());
+    }
+    {
+        EditSessionAdapter session;
+        EditSessionAdapterTestPeer::initializeRecovery(session, directory.path());
+        session.openProject(project);
+        ASSERT_TRUE(EditSessionAdapterTestPeer::finishProjectIo(session));
+        ASSERT_EQ(session.projectPath(), project.toLocalFile());
+        EXPECT_FALSE(session.projectBusy());
+        EXPECT_FALSE(session.projectDirty());
+        EXPECT_EQ(session.workspace().clips(), clips);
+        for (const auto& [id, identity] : identities) {
+            ASSERT_NE(session.workspace().asset(id), nullptr);
+            EXPECT_EQ(session.workspace().asset(id)->state, edit::AssetState::Available);
+            ASSERT_TRUE(session.sourceProof(id));
+            EXPECT_EQ(session.sourceProof(id)->Identity().sha256, identity);
+            EXPECT_TRUE(session.sourceAccess(id));
+            EXPECT_TRUE(session.sourceMetadata(id));
+        }
+    }
+
+    // Both sessions must release their read capabilities before replacing bytes.
+    ASSERT_TRUE(QFile::remove(source));
+    ASSERT_TRUE(visual_tests::WriteEditVisualAudioFixture(std::filesystem::path(source.toStdWString()), 19, error))
+        << error;
+    EditSessionAdapter session;
+    EditSessionAdapterTestPeer::initializeRecovery(session, directory.path());
+    session.openProject(project);
+    ASSERT_TRUE(EditSessionAdapterTestPeer::finishProjectIo(session));
+    ASSERT_EQ(session.projectPath(), project.toLocalFile());
+    EXPECT_FALSE(session.projectBusy());
+    EXPECT_FALSE(session.projectDirty());
+    EXPECT_EQ(session.workspace().clips(), clips);
+    ASSERT_NE(session.workspace().asset(asset), nullptr);
+    EXPECT_EQ(session.workspace().asset(asset)->state, edit::AssetState::Missing);
+    EXPECT_FALSE(session.sourceProof(asset));
+    EXPECT_FALSE(session.sourceAccess(asset));
+    EXPECT_FALSE(session.sourceMetadata(asset));
+    ASSERT_NE(session.workspace().asset(second_asset), nullptr);
+    EXPECT_EQ(session.workspace().asset(second_asset)->state, edit::AssetState::Available);
+    ASSERT_TRUE(session.sourceProof(second_asset));
+    EXPECT_EQ(session.sourceProof(second_asset)->Identity().sha256, identities.at(second_asset));
+    const auto second_proof = session.sourceProof(second_asset);
+    const auto second_access = session.sourceAccess(second_asset);
+    const auto second_metadata = session.sourceMetadata(second_asset);
+    ASSERT_TRUE(second_access);
+    ASSERT_TRUE(second_metadata);
+    const auto revision = session.workspace().revision();
+    session.beginSourceReplacement(asset, QUrl::fromLocalFile(original));
+    ASSERT_TRUE(WaitForMediaCondition([&] {
+        return session.sourceReplacement().value(QStringLiteral("canApply")).toBool();
+    })) << session.sourceReplacement().value(QStringLiteral("reason")).toString().toStdString();
+    EXPECT_FALSE(session.sourceReplacement().value(QStringLiteral("adoptChangedBytes")).toBool());
+    EXPECT_EQ(session.workspace().revision(), revision);
+    EXPECT_EQ(session.workspace().clips(), clips);
+    EXPECT_EQ(session.workspace().asset(asset)->path, source.toStdWString());
+    EXPECT_FALSE(session.sourceProof(asset));
+    EXPECT_FALSE(session.sourceAccess(asset));
+    EXPECT_FALSE(session.projectDirty());
+    ASSERT_TRUE(session.applySourceReplacement());
+    ASSERT_TRUE(WaitForMediaCondition([&] {
+        return !session.sourceReplacement().value(QStringLiteral("active")).toBool();
+    })) << session.sourceReplacement().value(QStringLiteral("reason")).toString().toStdString();
+    EXPECT_EQ(session.workspace().revision(), revision + 1);
+    ASSERT_NE(session.workspace().asset(asset), nullptr);
+    EXPECT_EQ(session.workspace().asset(asset)->path, original.toStdWString());
+    EXPECT_EQ(session.workspace().asset(asset)->state, edit::AssetState::Available);
+    ASSERT_TRUE(session.sourceProof(asset));
+    EXPECT_EQ(session.sourceProof(asset)->Identity().sha256, identities.at(asset));
+    EXPECT_TRUE(session.sourceAccess(asset));
+    const auto metadata = session.sourceMetadata(asset);
+    ASSERT_TRUE(metadata);
+    EXPECT_EQ(session.sourceProof(second_asset), second_proof);
+    EXPECT_EQ(session.sourceAccess(second_asset), second_access);
+    EXPECT_EQ(session.sourceMetadata(second_asset), second_metadata);
+    ASSERT_NE(session.workspace().asset(second_asset), nullptr);
+    EXPECT_EQ(session.workspace().asset(second_asset)->path, second_source.toStdWString());
+    EXPECT_EQ(session.workspace().asset(second_asset)->state, edit::AssetState::Available);
+    auto relinked = session.workspace().clips();
+    ASSERT_EQ(relinked.size(), clips.size());
+    for (size_t i = 0; i < clips.size(); ++i)
+        if (relinked[i].asset == asset) {
+            ASSERT_TRUE(relinked[i].stream && clips[i].stream);
+            EXPECT_TRUE(std::any_of(metadata->audio_metadata.actual_tracks.begin(),
+                                    metadata->audio_metadata.actual_tracks.end(), [&](const auto& track) {
+                                        return track.track_id == relinked[i].stream->stream_identity &&
+                                               track.stream_index.value == relinked[i].stream->container_index;
+                                    }));
+            // Relinking may rebind the probed stream UUID, but no authored clip data.
+            relinked[i].stream->stream_identity = clips[i].stream->stream_identity;
+        }
+    EXPECT_EQ(relinked, clips);
+    EXPECT_TRUE(session.projectDirty());
+    EXPECT_TRUE(session.canUndo());
 }
 
 TEST(EditSourceReplacementAdapter, IdenticalBytesRelinkWithoutAdoptionAndSpecialPathsStayExact) {

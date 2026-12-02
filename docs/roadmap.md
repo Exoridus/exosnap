@@ -8,7 +8,7 @@ Broaden real-hardware coverage of capture transitions, HDR, high-refresh recordi
 
 Complete candidate-bound verification where a scenario still cannot prove which installed bytes it exercised. Continue hardening disposable-environment provisioning, interactive-console execution, clean installation, upgrade and restoration. A gate body existing is not evidence that its preconditions can be satisfied or that a release passed it.
 
-Strengthen display restoration against identity ambiguity. The current matcher prefers an exact connector path before panel metadata; it cannot guarantee that a different physical panel on that connector will be rejected. Any stronger promise needs matcher changes and regression tests, not just different wording.
+Broaden native display-restoration qualification after panel replacement, cable swaps and temporary enumeration failures. The matcher checks saved panel facts at the connector and refuses ambiguous identities or a downgrade from a known serial. Serial-less replacements and degraded saved identities still cannot establish a universal physical-panel identity guarantee. Runtime hotplug and retained monitor-handle lifetime require their own qualification.
 
 Maintain repeatable privacy review and symbol delivery for official crash reports. Authenticode signing and its operational integration remain release work; signed update manifests are not a substitute for executable publisher signing. Keep signing status explicit in release documentation.
 

@@ -15,7 +15,7 @@
 #include <vector>
 
 #include "RecordingMarker.h"
-#include <exosnap/engine/recorder_session.h>
+#include <exosnap/engine/codec_types.h>
 
 namespace exosnap {
 

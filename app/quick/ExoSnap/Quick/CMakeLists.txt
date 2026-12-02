@@ -563,6 +563,7 @@ target_sources(exosnap
         ${PROJECT_SOURCE_DIR}/app/extensions/VisualSourceManager.cpp
         ${PROJECT_SOURCE_DIR}/app/services/RecordingCoordinator.cpp
         ${PROJECT_SOURCE_DIR}/app/services/RecordingCoordinatorClips.cpp
+        ${PROJECT_SOURCE_DIR}/app/services/RecordingSegmentPublication.cpp
         ${PROJECT_SOURCE_DIR}/app/services/RecordingClipJobs.cpp
         ${PROJECT_SOURCE_DIR}/app/services/RecordingArtifactRegistry.cpp
         ${PROJECT_SOURCE_DIR}/app/services/RecordingAdmission.cpp

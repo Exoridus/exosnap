@@ -185,7 +185,7 @@ impl RealExecutor {
         Ok(held)
     }
 
-    /// `exo-verify.exe` built from the current tree, so a step that needs its
+    /// The host `exo-verify` built from the current tree, so a step that needs its
     /// checks calls the real binary instead of restating their logic here. A
     /// binary found lying in the target directory could be stale or absent on
     /// a fresh runner, so it is always built first (a no-op when current).
@@ -213,7 +213,9 @@ impl RealExecutor {
         if outcome.status != Status::Pass {
             return Err(outcome);
         }
-        Ok(tools.join("target/debug/exo-verify.exe"))
+        Ok(tools
+            .join("target/debug")
+            .join(format!("exo-verify{}", std::env::consts::EXE_SUFFIX)))
     }
 
     fn rust(&self) -> Outcome {
@@ -868,7 +870,8 @@ impl RealExecutor {
             }
             StepId::AvSyncGolden => self.native("av-sync-golden", || {
                 let path = ctx.repo_root.join("tests/samples/media/clapper-golden.mp4");
-                let result = crate::av_sync::measure(&path, 0.7, 0.5, 25.0, Some(5), None, 0.250, 2.0);
+                // The five-marker fixture needs room for its sampling uncertainty.
+                let result = crate::av_sync::measure(&path, 0.7, 0.5, 40.0, Some(5), None, 0.250, 2.0);
                 let opts = crate::av_sync::VerdictOptions {
                     unqualified_reference: false,
                     max_drift_ms: 25.0,
@@ -1061,6 +1064,60 @@ mod tests {
         assert_eq!(outcome.status, Status::Fail);
         assert!(outcome.detail.contains("could not persist"));
         assert!(!outcome.evidence.contains_key("log"));
+    }
+
+    #[test]
+    fn docs_check_runs_the_current_host_verifier_and_refuses_a_failed_rebuild() {
+        let repo = tempfile::tempdir().unwrap();
+        let tools = repo.path().join("tools");
+        std::fs::create_dir_all(tools.join("src")).unwrap();
+        std::fs::write(
+            tools.join("Cargo.toml"),
+            "[package]\nname = \"exo-verify\"\nversion = \"0.0.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            tools.join("Cargo.lock"),
+            "version = 4\n\n[[package]]\nname = \"exo-verify\"\nversion = \"0.0.0\"\n",
+        )
+        .unwrap();
+        std::fs::write(repo.path().join("verifier-fixture"), "").unwrap();
+        std::fs::write(
+            tools.join("src/main.rs"),
+            r#"fn main() {
+                let args: Vec<_> = std::env::args().skip(1).collect();
+                assert_eq!(args.len(), 4);
+                assert_eq!(&args[..3], ["docs", "check", "--repo-root"]);
+                assert!(std::path::Path::new(&args[3]).join("verifier-fixture").is_file());
+                println!("current host verifier executed");
+            }"#,
+        )
+        .unwrap();
+        let mut executor = executor(&repo.path().join("logs"));
+        executor.ctx.repo_root = repo.path().to_path_buf();
+        executor.ctx.runner.env.push((
+            "CARGO_TARGET_DIR".into(),
+            tools.join("target").into_os_string(),
+        ));
+        let scope = Scope::everything();
+        let plan = plan::build(&plan::tests::input(Profile::PrePush, &scope));
+        let check = plan.check(StepId::DocsSuperpowersRemoved).unwrap();
+
+        let outcome = executor.execute(check);
+        assert_eq!(outcome.status, Status::Pass, "{}", outcome.detail);
+        let log = std::fs::read_to_string(outcome.evidence["log"].as_str().unwrap()).unwrap();
+        assert!(log.contains("current host verifier executed"), "{log}");
+
+        // A previously built executable must not conceal a current-source failure.
+        std::fs::write(
+            tools.join("src/main.rs"),
+            "compile_error!(\"current verifier source rejected\");\nfn main() {}\n",
+        )
+        .unwrap();
+        let outcome = executor.execute(check);
+        assert_eq!(outcome.status, Status::Fail, "{}", outcome.detail);
+        let log = std::fs::read_to_string(outcome.evidence["log"].as_str().unwrap()).unwrap();
+        assert!(log.contains("current verifier source rejected"), "{log}");
     }
 
     fn executor(log_dir: &Path) -> RealExecutor {

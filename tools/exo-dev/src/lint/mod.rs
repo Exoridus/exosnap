@@ -25,7 +25,7 @@ pub mod quality;
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
-/// Finds the first of `names` (without the `.exe` suffix) as a real, runnable
+/// Finds the first of `names` (without an executable suffix) as a real, runnable
 /// binary. See the module documentation for the search order and what counts
 /// as a match.
 pub fn find_tool(names: &[&str]) -> Option<PathBuf> {
@@ -113,7 +113,7 @@ fn collect_named_executables(dir: &Path, names: &[&str], found: &mut Vec<PathBuf
     }
 }
 
-/// The first `{name}.exe` PATH resolves to, per `names` in order. Only the
+/// The first host executable PATH resolves to, per `names` in order. Only the
 /// first PATH hit for a name is considered, matching `Get-Command`: a shim
 /// that fails validation is not found, PATH is not searched further for that
 /// name.
@@ -124,7 +124,7 @@ fn find_on_path(
 ) -> Option<PathBuf> {
     for name in names {
         let candidate = std::env::split_paths(path_var)
-            .map(|dir| dir.join(format!("{name}.exe")))
+            .map(|dir| dir.join(format!("{name}{}", std::env::consts::EXE_SUFFIX)))
             .find(|candidate| candidate.is_file());
         if let Some(candidate) = candidate
             && probe(&candidate)
@@ -235,6 +235,15 @@ mod tests {
         dest
     }
 
+    /// PATH uses the current host's executable suffix; installation tiers
+    /// still model Windows directories with `place_as`.
+    fn place_on_path(name: &str, dir: &Path) -> PathBuf {
+        std::fs::create_dir_all(dir).unwrap();
+        let dest = dir.join(format!("{name}{}", std::env::consts::EXE_SUFFIX));
+        std::fs::write(&dest, b"stub").unwrap();
+        dest
+    }
+
     /// A real, small executable that answers `--version` with exit 0.
     /// `rustc` is guaranteed to be on PATH wherever `cargo test` runs, and,
     /// unlike a Git-for-Windows `git.exe` shim, running a copy of it from a
@@ -267,7 +276,7 @@ mod tests {
         place_as("clang-format", &standalone_dir.path().join("bin"));
 
         let path_dir = tempfile::tempdir().unwrap();
-        place_as("clang-format", path_dir.path());
+        place_on_path("clang-format", path_dir.path());
 
         let found = find_tool_in(
             &["clang-format"],
@@ -286,7 +295,7 @@ mod tests {
         place_as("clang-format", &vs_dir.path().join("VC/Tools/Other"));
 
         let path_dir = tempfile::tempdir().unwrap();
-        let path_tool = place_as("clang-format", path_dir.path());
+        let path_tool = place_on_path("clang-format", path_dir.path());
 
         let found = find_tool_in(
             &["clang-format"],
@@ -309,7 +318,7 @@ mod tests {
         let standalone_tool = place_as("clang-format", &standalone_dir.path().join("bin"));
 
         let path_dir = tempfile::tempdir().unwrap();
-        place_as("clang-format", path_dir.path());
+        place_on_path("clang-format", path_dir.path());
 
         let found = find_tool_in(
             &["clang-format"],
@@ -327,7 +336,7 @@ mod tests {
         let standalone_tool = place_as("clang-format", &standalone_dir.path().join("bin"));
 
         let path_dir = tempfile::tempdir().unwrap();
-        place_as("clang-format", path_dir.path());
+        place_on_path("clang-format", path_dir.path());
 
         let found = find_tool_in(
             &["clang-format"],
@@ -342,7 +351,7 @@ mod tests {
     #[test]
     fn path_is_used_when_no_llvm_install_has_the_tool() {
         let path_dir = tempfile::tempdir().unwrap();
-        let path_tool = place_as("clang-format", path_dir.path());
+        let path_tool = place_on_path("clang-format", path_dir.path());
 
         let found = find_tool_in(
             &["clang-format"],
@@ -352,6 +361,48 @@ mod tests {
             &probe_any_file,
         );
         assert_eq!(found, Some(path_tool));
+    }
+
+    #[test]
+    fn path_lookup_uses_the_host_suffix_and_keeps_failed_probes_closed() {
+        let valid = tempfile::tempdir().unwrap();
+        let source = probeable_exe();
+        let dest = valid.path().join(source.file_name().unwrap());
+        std::fs::copy(&source, &dest).unwrap();
+        let probe = |path: &Path| is_usable_tool(path, None);
+
+        assert_eq!(
+            find_tool_in(&["rustc"], None, None, &path_var(&[valid.path()]), &probe),
+            Some(dest.clone())
+        );
+        assert_eq!(
+            find_tool_in(
+                &["missing-tool"],
+                None,
+                None,
+                &path_var(&[valid.path()]),
+                &probe
+            ),
+            None
+        );
+
+        let invalid = tempfile::tempdir().unwrap();
+        std::fs::write(
+            invalid.path().join(dest.file_name().unwrap()),
+            b"not an executable",
+        )
+        .unwrap();
+        // A failed first PATH hit must not fall through to a later working binary.
+        assert_eq!(
+            find_tool_in(
+                &["rustc"],
+                None,
+                None,
+                &path_var(&[invalid.path(), valid.path()]),
+                &probe
+            ),
+            None
+        );
     }
 
     #[test]
@@ -377,7 +428,7 @@ mod tests {
         // must be enough to reject it, matching the WinGet App Execution
         // Alias exception.
         std::fs::create_dir_all(&links).unwrap();
-        std::fs::write(links.join("clang-format.exe"), b"").unwrap();
+        place_on_path("clang-format", &links);
 
         let local_app_data = local_app_data.path().as_os_str();
         let found = find_tool_in(
@@ -397,7 +448,7 @@ mod tests {
         // content: the `--version` probe must fail closed, not be skipped.
         // Garbage bytes always fail to run, on any machine, so this needs no
         // real tool and stays deterministic.
-        std::fs::write(path_dir.path().join("clang-format.exe"), b"not a real exe").unwrap();
+        place_on_path("clang-format", path_dir.path());
 
         let found = find_tool_in(
             &["clang-format"],
@@ -476,8 +527,8 @@ mod tests {
     #[test]
     fn the_first_matching_name_is_preferred() {
         let path_dir = tempfile::tempdir().unwrap();
-        let first = place_as("clang-format", path_dir.path());
-        place_as("clang-format-alt", path_dir.path());
+        let first = place_on_path("clang-format", path_dir.path());
+        place_on_path("clang-format-alt", path_dir.path());
 
         let found = find_tool_in(
             &["clang-format", "clang-format-alt"],

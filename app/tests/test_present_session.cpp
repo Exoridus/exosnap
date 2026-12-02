@@ -164,8 +164,8 @@ TracePresentEvent Present(unsigned long pid, uint64_t qpc, int mode_code, bool d
     return event;
 }
 
-// A process this test owns and can kill on demand. `cmd /c pause` blocks on stdin,
-// which is closed here, so it exits on its own even if a test aborts before killing it.
+// A suspended process stays alive until this owner terminates it, without depending
+// on an inherited console or stdin. Assertion exits still run the destructor.
 class ChildProcess {
   public:
     ChildProcess() {
@@ -173,8 +173,8 @@ class ChildProcess {
         startup.cb = sizeof(startup);
         PROCESS_INFORMATION info{};
         std::wstring command = L"cmd.exe /c pause";
-        if (::CreateProcessW(nullptr, command.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr,
-                             &startup, &info) != 0) {
+        if (::CreateProcessW(nullptr, command.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW | CREATE_SUSPENDED,
+                             nullptr, nullptr, &startup, &info) != 0) {
             handle_ = info.hProcess;
             ::CloseHandle(info.hThread);
             pid_ = info.dwProcessId;
@@ -596,6 +596,61 @@ TEST(PresentSession, AnAttributedProcessThatExitsEndsTheWindowRatherThanFreezing
     // The TRACE is still fine -- only the attribution ended. Collapsing the two would
     // report a healthy ETW session as broken.
     EXPECT_TRUE(session.IsOpen());
+    session.Stop();
+}
+
+TEST(PresentSession, ExitedTargetStillDrainsCompletedAndLostPresents) {
+    ChildProcess child;
+    ASSERT_TRUE(child.Started());
+
+    auto backend = std::make_shared<FakeTraceBackend>();
+    PresentMonEtwSession session(FactoryFor(backend));
+    ASSERT_TRUE(session.Start());
+    ASSERT_TRUE(WaitUntil([&] { return session.IsOpen(); }));
+    session.SetTargetProcessId(child.Pid());
+    backend->Publish(Present(child.Pid(), 1'000'000, kModeHardwareIndependentFlip));
+    ASSERT_TRUE(session.Latest().available);
+    child.Kill();
+
+    for (int batch = 0; batch < 3; ++batch) {
+        backend->Publish(Present(child.Pid(), 2'000'000 + batch, kModeHardwareIndependentFlip));
+        backend->Publish(Present(::GetCurrentProcessId(), 2'000'000 + batch, kModeComposedFlip));
+        backend->LosePresents(7);
+
+        const auto sample = session.Latest();
+        EXPECT_FALSE(sample.available);
+        EXPECT_EQ(sample.mode, PresentMode::Unknown);
+        EXPECT_EQ(sample.present_count, 0u);
+        EXPECT_FALSE(sample.trace_lost_present_count.has_value());
+        EXPECT_TRUE(backend->Drain().empty()) << "a healthy system-wide trace must keep being drained";
+        EXPECT_EQ(backend->DrainLostPresentCount(), 0u);
+        EXPECT_TRUE(session.IsOpen());
+    }
+    EXPECT_EQ(session.AccumulatorForTest().present_count, 1u);
+    session.Stop();
+}
+
+TEST(PresentSession, ReattributionDoesNotInheritLossesFromExitedTarget) {
+    ChildProcess child;
+    ASSERT_TRUE(child.Started());
+
+    auto backend = std::make_shared<FakeTraceBackend>();
+    PresentMonEtwSession session(FactoryFor(backend));
+    ASSERT_TRUE(session.Start());
+    ASSERT_TRUE(WaitUntil([&] { return session.IsOpen(); }));
+    session.SetTargetProcessId(child.Pid());
+    child.Kill();
+
+    backend->LosePresents(7);
+    EXPECT_FALSE(session.Latest().available);
+
+    const auto pid = ::GetCurrentProcessId();
+    session.SetTargetProcessId(pid);
+    backend->Publish(Present(pid, 3'000'000, kModeComposedFlip));
+    const auto sample = session.Latest();
+    EXPECT_TRUE(sample.available);
+    EXPECT_EQ(sample.present_count, 1u);
+    EXPECT_EQ(sample.trace_lost_present_count, 0u);
     session.Stop();
 }
 

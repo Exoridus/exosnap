@@ -64,19 +64,20 @@ struct DisplayMatch {
 // ---------------------------------------------------------------------------
 // ResolveStableDisplay
 //
-// Pure ranked matcher. An exact device path wins before panel facts are checked.
-// Model-only fallback refuses multiple candidates. A connector match therefore
-// does not prove that the same physical panel is attached. An empty saved ID
-// returns nullopt; the caller treats that as no stored preference.
+// Pure ranked matcher. Saved panel facts must agree, and ambiguous candidates
+// remain unresolved. A known serial never downgrades to a model/GDI match.
+// Serial-less and degraded records cannot guarantee physical-panel identity.
+// An empty saved ID returns nullopt; the caller treats it as no preference.
 //
-// Ranking (first hit wins):
-//   1. device_path exact                         -> DevicePath
+// Ranking (each accepted identity must be unambiguous):
+//   1. unique device_path with matching saved panel facts and no indistinguishable
+//      model/serial peers                        -> DevicePath
 //   2. {edid_vendor, edid_product, serial} exact, serial non-empty
 //                                                 -> Serial
-//   3. {edid_vendor, edid_product} matches exactly one enumerated display AND
+//   3. no saved serial; {edid_vendor, edid_product} matches exactly one display AND
 //      friendly_name matches (when saved)         -> FriendlyName
 //      (two or more displays of the same model without a serial -> no match)
-//   4. gdi_name exact, ONLY when the saved id never carried a device_path
+//   4. unique gdi_name, ONLY without saved connector, vendor, product or serial
 //      (a degraded save)                         -> GdiName
 // ---------------------------------------------------------------------------
 [[nodiscard]] std::optional<DisplayMatch>
