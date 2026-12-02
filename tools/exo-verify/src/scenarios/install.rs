@@ -1838,7 +1838,18 @@ mod tests {
                     && !reg_key_exists(r"HKCU\SOFTWARE\Codexo\ExoSnap")?
             );
             anyhow::ensure!(exosnap_arp_rows()?.is_empty());
-            anyhow::ensure!(!default.exists() && !shortcut.exists() && !config.exists());
+            for (kind, path) in [
+                ("default installation", &default),
+                ("Start menu shortcut", &shortcut),
+                ("user configuration", &config),
+            ] {
+                anyhow::ensure!(
+                    !path.try_exists()?,
+                    "{} lifecycle requires an absent {kind}: {}",
+                    scope.name(),
+                    path.display()
+                );
+            }
             let custom = out.join(format!("{} custom", scope.name())).join("ExoSnap");
             let folder = format!("INSTALLFOLDER={}", custom.display());
             let log = |stage: &str| format!("{}-{stage}", scope.name());
