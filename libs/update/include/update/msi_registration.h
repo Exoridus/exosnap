@@ -32,6 +32,8 @@ struct MsiRegistrationMatch {
 // Only known product families in the machine or current user's MSI contexts
 // participate. Advertisements do not establish an installed product.
 [[nodiscard]] MsiRegistrationSnapshot ReadMsiRegistrations();
+// The caller supplies an installed product confirmed by Windows Installer.
+[[nodiscard]] bool IsHiddenMsiRegistration(const MsiProductRegistration& product);
 [[nodiscard]] MsiRegistrationMatch MatchMsiRegistration(const MsiRegistrationSnapshot& snapshot,
                                                         const std::wstring& directory);
 [[nodiscard]] bool SameMsiRegistration(const MsiProductRegistration& first, const MsiProductRegistration& second);

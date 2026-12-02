@@ -2033,7 +2033,17 @@ mod tests {
             assert_eq!(Path::new(&actual), default);
             assert!(launcher.is_file() && shortcut.is_file() && !reg_key_exists(other_key)?);
             let rows = exosnap_arp_rows()?;
-            assert!(rows.iter().any(|row| row.system_component));
+            let hidden = rows
+                .iter()
+                .find(|row| row.system_component && row.registry_key.ends_with(code))
+                .ok_or_else(|| anyhow::anyhow!("Setup did not hide its registered MSI: {code}"))?;
+            println!(
+                "{} Setup MSI ARP: {} version {}",
+                scope.name(),
+                hidden.registry_key,
+                hidden.display_version
+            );
+            assert_eq!(installed_contexts(code)?, expected);
             let visible: Vec<_> = rows.iter().filter(|row| !row.system_component).collect();
             assert_eq!(visible.len(), 1);
             let cached = quoted_exe(&visible[0].uninstall_string).unwrap();

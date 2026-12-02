@@ -93,17 +93,6 @@ InstallRecord ReadInstallRecord(HKEY root, const wchar_t* path) {
     return record;
 }
 
-bool IsHiddenMsi(const exosnap::update::MsiProductRegistration& product) {
-    const auto key = L"Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\" + product.product_code;
-    DWORD hidden = 0;
-    DWORD bytes = sizeof(hidden);
-    const auto hive =
-        product.scope == exosnap::update::MsiInstallScope::Machine ? HKEY_LOCAL_MACHINE : HKEY_CURRENT_USER;
-    return RegGetValueW(hive, key.c_str(), L"SystemComponent", RRF_RT_REG_DWORD | RRF_SUBKEY_WOW6464KEY, nullptr,
-                        &hidden, &bytes) == ERROR_SUCCESS &&
-           bytes == sizeof(hidden) && hidden == 1;
-}
-
 bool IsUnelevated() {
     HANDLE token = nullptr;
     if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token))
@@ -412,7 +401,7 @@ class Bootstrapper final : public CBalBaseBootstrapperApplication {
         LONGLONG bundleInstalled = 0;
         const bool ownBundle =
             SUCCEEDED(engine_->GetVariableNumeric(L"WixBundleInstalled", &bundleInstalled)) && bundleInstalled != 0;
-        if ((!ownBundle && !relatedSetup_) || !IsHiddenMsi(product))
+        if ((!ownBundle && !relatedSetup_) || !IsHiddenMsiRegistration(product))
             return {SetupInstallationKind::ExternalOwner, {}};
         return selected;
     }

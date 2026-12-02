@@ -11,6 +11,7 @@
 #include <array>
 #include <cwchar>
 #include <iterator>
+#include <optional>
 #include <update/update_types.h>
 
 namespace exosnap::update {
@@ -80,6 +81,44 @@ MsiRegistrationSnapshot ReadMsiRegistrations() {
         }
     }
     return result;
+}
+
+bool IsHiddenMsiRegistration(const MsiProductRegistration& product) {
+    const auto subkey = L"Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\" + product.product_code;
+    const auto read = [&](HKEY hive, bool require_location) -> std::optional<bool> {
+        HKEY key = nullptr;
+        const auto opened = RegOpenKeyExW(hive, subkey.c_str(), 0, KEY_QUERY_VALUE | KEY_WOW64_64KEY, &key);
+        if (opened == ERROR_FILE_NOT_FOUND || opened == ERROR_PATH_NOT_FOUND)
+            return std::nullopt;
+        if (opened != ERROR_SUCCESS)
+            return false;
+
+        DWORD hidden = 0;
+        DWORD bytes = sizeof(hidden);
+        bool matches = RegGetValueW(key, nullptr, L"SystemComponent", RRF_RT_REG_DWORD, nullptr, &hidden, &bytes) ==
+                           ERROR_SUCCESS &&
+                       bytes == sizeof(hidden) && hidden == 1;
+        if (matches && require_location) {
+            wchar_t location[32768]{};
+            bytes = sizeof(location);
+            matches = RegGetValueW(key, nullptr, L"InstallLocation", RRF_RT_REG_SZ, nullptr, location, &bytes) ==
+                          ERROR_SUCCESS &&
+                      bytes >= sizeof(wchar_t) && bytes % sizeof(wchar_t) == 0 &&
+                      SameMsiRegistration(product,
+                                          {product.scope, product.product_code,
+                                           std::wstring(location, bytes / sizeof(wchar_t) - 1), product.user_managed});
+        }
+        RegCloseKey(key);
+        return matches;
+    };
+
+    if (product.scope == MsiInstallScope::Machine)
+        return read(HKEY_LOCAL_MACHINE, false).value_or(false);
+    if (const auto user = read(HKEY_CURRENT_USER, false))
+        return *user;
+    // Windows Installer can publish a per-user product's ARP row in HKLM.
+    // A fallback row must still identify the same installed directory.
+    return read(HKEY_LOCAL_MACHINE, true).value_or(false);
 }
 
 } // namespace exosnap::update

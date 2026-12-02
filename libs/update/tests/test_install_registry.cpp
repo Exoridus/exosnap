@@ -8,6 +8,7 @@
 #include <system_error>
 #include <update/distribution_context.h>
 #include <update/install_mode_detector.h>
+#include <update/msi_registration.h>
 #include <update/update_types.h>
 
 #define WIN32_LEAN_AND_MEAN
@@ -89,6 +90,31 @@ class InstallRegistryTest : public testing::Test {
     bool machine_overridden_ = false;
     bool user_overridden_ = false;
 };
+
+TEST_F(InstallRegistryTest, HiddenUserMsiCanUseMatchingMachineArpRecord) {
+    const std::wstring code = L"{F2378194-0EF7-4124-A9A9-AEDB32330D6C}";
+    const auto key = L"Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\" + code;
+    const wchar_t location[] = L"C:\\UserPrograms\\ExoSnap\\";
+    const DWORD hidden = 1;
+    const DWORD visible = 0;
+    const MsiProductRegistration user{MsiInstallScope::User, code, L"c:/userprograms/exosnap"};
+    ASSERT_NO_FATAL_FAILURE(
+        WriteValue(HKEY_LOCAL_MACHINE, key.c_str(), L"SystemComponent", REG_DWORD, &hidden, sizeof(hidden)));
+    EXPECT_FALSE(IsHiddenMsiRegistration(user));
+    ASSERT_NO_FATAL_FAILURE(
+        WriteValue(HKEY_LOCAL_MACHINE, key.c_str(), L"InstallLocation", REG_SZ, location, sizeof(location)));
+    EXPECT_TRUE(IsHiddenMsiRegistration(user));
+    EXPECT_FALSE(IsHiddenMsiRegistration({MsiInstallScope::User, code, L"C:\\Other\\ExoSnap"}));
+    ASSERT_NO_FATAL_FAILURE(
+        WriteValue(HKEY_CURRENT_USER, key.c_str(), L"DisplayName", REG_SZ, location, sizeof(location)));
+    EXPECT_FALSE(IsHiddenMsiRegistration(user));
+    ASSERT_NO_FATAL_FAILURE(
+        WriteValue(HKEY_CURRENT_USER, key.c_str(), L"SystemComponent", REG_DWORD, &visible, sizeof(visible)));
+    EXPECT_FALSE(IsHiddenMsiRegistration(user));
+    ASSERT_NO_FATAL_FAILURE(
+        WriteValue(HKEY_CURRENT_USER, key.c_str(), L"SystemComponent", REG_DWORD, &hidden, sizeof(hidden)));
+    EXPECT_TRUE(IsHiddenMsiRegistration(user));
+}
 
 TEST_F(InstallRegistryTest, UnrelatedMachineRecordDoesNotHideMatchingUserOwnerOrPath) {
     ASSERT_NO_FATAL_FAILURE(
