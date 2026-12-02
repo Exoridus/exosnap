@@ -1756,6 +1756,8 @@ fn launch_smoke(staging: &Path) -> Result<()> {
         .current_dir(&temp)
         .env("PATH", path)
         .env("EXOSNAP_CONFIG_DIR", &config)
+        // Qt's automatic shader caches use a separate path in the real user profile.
+        .env("QT_DISABLE_SHADER_DISK_CACHE", "1")
         .env("TEMP", &temp)
         .env("TMP", &temp);
     for name in [
