@@ -1,6 +1,7 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -8,12 +9,12 @@
 // ---------------------------------------------------------------------------
 // The single overlay shader used by every consumer that draws a webcam PiP or a
 // cursor sprite over a captured frame:
-//   * the recording compositor (exosnap::engine::GpuCompositor),
-//   * the DXGI live preview (app/services/DxgiPreviewRenderer).
+//   * the recording compositor (exosnap::engine::GpuCompositor), which the
+//     idle Quick preview and the Ready screenshot drive as well.
 //
-// Both compile the same HLSL and fill the same constant buffer, so the chroma
-// key, the mirror and the opacity a user sees in the preview are the exact ones
-// the encoder writes.  Do NOT re-derive the key mathematics in UI code or add a
+// Every consumer compiles the same HLSL and fills the same constant buffer, so
+// the chroma key, the mirror and the opacity a user sees in the preview are the
+// exact ones the encoder writes.  Do NOT re-derive the key mathematics in UI code or add a
 // second pixel shader — extend this one.
 //
 // D3D-free and header-only on purpose: the constant layout is plain floats, so
@@ -68,25 +69,37 @@ enum class MaskCursorComposition {
 }
 
 // Mirrors `cbuffer DrawConstants` in kOverlayPixelShaderSrc, register b0.
-// Three float4 rows; HLSL constant buffers round up to 16-byte rows, so the
+// HLSL constant buffers round up to 16-byte rows, so the
 // static_asserts below are the contract between C++ and the shader.
+struct OverlayMaskConstants {
+    float uv_rect[4];
+    // Composite pixel coordinates: x, y, width, height. Zero width disables it.
+    float destination[4];
+};
 struct OverlayPixelConstants {
     float key_color[4]; // r, g, b (0-1) + tolerance
     // x=mirror, y=mode(0=cursor/1=chroma/2=opaque), z=spillReduction, w=softness
     float params[4];
-    // x=hdrLinear (0/1), y=refWhiteScale, z=opacity, w=reserved
+    // x=hdrLinear (0/1), y=refWhiteScale, z=opacity, w=premultiplied input
     float params2[4];
+    // u0, v0, u1, v1: the part of the texture the destination rectangle shows.
+    float uv_rect[4];
+    std::array<OverlayMaskConstants, 2> masks;
 };
 
-static_assert(sizeof(OverlayPixelConstants) == 48, "DrawConstants is three float4 rows");
+static_assert(sizeof(OverlayPixelConstants) == 128, "DrawConstants is eight float4 rows");
 static_assert(sizeof(OverlayPixelConstants) % 16 == 0, "D3D11 constant buffers require 16-byte rows");
 static_assert(offsetof(OverlayPixelConstants, params) == 16, "params must start at row 1");
 static_assert(offsetof(OverlayPixelConstants, params2) == 32, "params2 must start at row 2");
+static_assert(offsetof(OverlayPixelConstants, uv_rect) == 48, "uv_rect must start at row 3");
+static_assert(offsetof(OverlayPixelConstants, masks) == 64, "masks must start at row 4");
+static_assert(sizeof(OverlayMaskConstants) == 32, "Each mask occupies two float4 rows");
 
 // ref_white_scale: linear-light scale applied to sRGB-decoded sprites on the FP16
 // native-HDR path (overlay reference white / scRGB reference white). Ignored when
 // hdr_linear is false; pass 1.0f there.
 // opacity: uniform overlay opacity, clamped to [0,1]; non-finite falls back to 1.
+// The whole texture is sampled; set uv_rect afterwards to draw a sub-rectangle.
 [[nodiscard]] inline OverlayPixelConstants MakeOverlayPixelConstants(const ChromaKeyParams& chroma, bool mirror,
                                                                      bool force_opaque, float opacity, bool hdr_linear,
                                                                      float ref_white_scale) noexcept {
@@ -105,6 +118,8 @@ static_assert(offsetof(OverlayPixelConstants, params2) == 32, "params2 must star
     pc.params2[0] = hdr_linear ? 1.0f : 0.0f;
     pc.params2[1] = ref_white_scale;
     pc.params2[2] = safe_opacity;
+    pc.uv_rect[2] = 1.0f;
+    pc.uv_rect[3] = 1.0f;
     return pc;
 }
 
@@ -136,10 +151,17 @@ inline constexpr char kOverlayPixelShaderSrc[] = R"(
 Texture2D frameTex : register(t0);
 SamplerState frameSamp : register(s0);
 
+struct MaskConstants {
+    float4 uvRect;
+    float4 destination;
+};
+
 cbuffer DrawConstants : register(b0) {
     float4 keyColor; // r, g, b, tolerance
     float4 params;   // x=mirror, y=mode(0=cursor/1=chroma/2=opaque), z=spillReduction, w=softness
-    float4 params2;  // x=hdrLinear, y=refWhiteScale, z=opacity, w=reserved
+    float4 params2;  // x=hdrLinear, y=refWhiteScale, z=opacity, w=premultiplied input
+    float4 uvRect;   // u0, v0, u1, v1
+    MaskConstants masks[2];
 };
 
 // BT.601 RGB->CbCr. Output range [0,1] with neutral at 0.5.
@@ -160,8 +182,12 @@ float4 main(float4 position : SV_POSITION, float2 texcoord : TEXCOORD0) : SV_TAR
     float2 uv = texcoord;
     if (params.x > 0.5f)
         uv.x = 1.0f - uv.x;
+    uv = lerp(uvRect.xy, uvRect.zw, uv);
 
     float4 color = frameTex.Sample(frameSamp, uv);
+    // Decode the straight color before HDR transfer; alpha is applied once by blending.
+    if (params2.w > 0.5f)
+        color.rgb = color.a > 0.0f ? color.rgb / color.a : float3(0.0f, 0.0f, 0.0f);
     const float mode = params.y;
 
     if (mode > 1.5f) {
@@ -214,6 +240,16 @@ float4 main(float4 position : SV_POSITION, float2 texcoord : TEXCOORD0) : SV_TAR
     // opacity is a caller-supplied uniform blend factor applied to alpha.
     if (params2.x > 0.5f) {
         color.rgb = SrgbToLinear(color.rgb) * params2.y;
+    }
+    [unroll]
+    for (int i = 0; i < 2; ++i) {
+        if (masks[i].destination.z > 0.0f && masks[i].destination.w > 0.0f) {
+            const float2 maskPosition = (position.xy - masks[i].destination.xy) / masks[i].destination.zw;
+            if (all(maskPosition >= 0.0f) && all(maskPosition < 1.0f)) {
+                const float2 maskUv = lerp(masks[i].uvRect.xy, masks[i].uvRect.zw, maskPosition);
+                color.a *= 1.0f - frameTex.SampleLevel(frameSamp, maskUv, 0).a;
+            }
+        }
     }
     color.a *= params2.z;
 

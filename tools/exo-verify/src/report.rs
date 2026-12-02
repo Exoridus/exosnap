@@ -746,6 +746,48 @@ mod tests {
     }
 
     #[test]
+    fn clip_refusal_is_required_and_historical_creation_cannot_stand_in() {
+        let mut plan = plan();
+        plan.scenarios = crate::scenarios::clips::scenarios()
+            .iter()
+            .map(|s| PlannedScenario {
+                id: s.id.into(),
+                scenario_revision: s.revision,
+                lane: s.lane.name().into(),
+                tier: s.tier,
+                title: s.title.into(),
+            })
+            .collect();
+        assert_eq!(plan.scenarios.len(), 1);
+        assert_eq!(plan.scenarios[0].id, "clip.creation-unavailable");
+        let missing = merge(&plan, &[], None).unwrap();
+        assert!(!missing.ready_for_approval);
+        assert_eq!(
+            missing.blocking,
+            vec!["clip.creation-unavailable (not run)"]
+        );
+        let planned = plan.scenarios[0].clone();
+        for verdict in [Verdict::Pass, Verdict::Fail, Verdict::Unavailable] {
+            let mut result = lane(Some(SHA), &[("clip.creation-unavailable", verdict)]);
+            result.lane = planned.lane.clone();
+            result.scenarios[0].scenario_revision = planned.scenario_revision;
+            let results = [result];
+            let report = merge(&plan, &results, None).unwrap();
+            assert_eq!(report.ready_for_approval, verdict == Verdict::Pass);
+            assert_eq!(report.scenarios[0].tier, Tier::Required);
+            verify(&report, &plan, &results, None).unwrap();
+        }
+        let mut historical = lane(Some(SHA), &[("clip.recording-live", Verdict::Pass)]);
+        historical.lane = crate::scenario::Lane::Gpu.name().into();
+        historical.scenarios[0].scenario_revision = 4;
+        assert!(
+            !merge(&plan, &[historical], None)
+                .unwrap()
+                .ready_for_approval
+        );
+    }
+
+    #[test]
     fn absent_external_lane_is_explicitly_pending() {
         let mut plan = plan();
         plan.scenarios[0].lane = "release-gpu".into();

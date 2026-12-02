@@ -303,6 +303,14 @@ TEST(SessionReport, CarriesVideoPacing) {
     EXPECT_EQ(counters[QStringLiteral("frames_dropped")].toObject()[QStringLiteral("processing_failure")].toInt(), 7);
 }
 
+TEST(SessionReport, VfrEncoderHeartbeatsStaySeparateFromCfrDuplicates) {
+    auto inputs = MakeInputs();
+    inputs.snapshot.capture.vfr_encoder_heartbeats = 72;
+    const auto counters = Parse(BuildSessionReportJson(inputs))[QStringLiteral("counters")].toObject();
+    EXPECT_EQ(counters[QStringLiteral("frames_duplicated")].toInt(), 5);
+    EXPECT_EQ(counters[QStringLiteral("vfr_encoder_heartbeats")].toInt(), 72);
+}
+
 TEST(SessionReport, KeyframePredictionMismatchesAreReported) {
     // Warn-only during the recording, so the end-of-session total is the only
     // place a soak run can see the enforced keyframe cadence diverged at all.
@@ -354,7 +362,7 @@ TEST(SessionReport, SegmentsAndErrorPhase) {
     in.result.succeeded = false;
     in.result.error_phase = L"VideoEncode";
     in.result.hresult_text = L"0x80004005";
-    in.result.error_detail = L"NVENC configure failed";
+    in.result.error_detail = L"Output open failed: \"D:/Private Folder/\u00e9tude.mkv\"";
     CompletedRecordingSegment seg;
     seg.index = 0;
     seg.duration_seconds = 30.0;
@@ -370,7 +378,8 @@ TEST(SessionReport, SegmentsAndErrorPhase) {
 
     const QJsonObject err = o[QStringLiteral("error")].toObject();
     EXPECT_EQ(err[QStringLiteral("phase")].toString(), QStringLiteral("VideoEncode"));
-    EXPECT_EQ(err[QStringLiteral("detail")].toString(), QStringLiteral("NVENC configure failed"));
+    EXPECT_EQ(err[QStringLiteral("hresult")].toString(), QStringLiteral("0x80004005"));
+    EXPECT_FALSE(err.contains(QStringLiteral("detail")));
 }
 
 TEST(SessionReport, DeterministicForFixedInputs) {

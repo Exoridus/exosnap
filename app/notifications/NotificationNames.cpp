@@ -17,7 +17,6 @@ constexpr std::array<std::pair<NotificationType, const char*>, 20> kTypeNames{{
     {NotificationType::FramesDropped, "framesDropped"},
     {NotificationType::SettingsRepaired, "settingsRepaired"},
     {NotificationType::PresetSwitched, "presetSwitched"},
-    {NotificationType::OverlayOmitted, "overlayOmitted"},
     {NotificationType::HotkeyConflict, "hotkeyConflict"},
     {NotificationType::SettingsSaveFailed, "settingsSaveFailed"},
     {NotificationType::AudioDefaultDeviceChanged, "audioDefaultDeviceChanged"},
@@ -31,7 +30,7 @@ constexpr std::array<std::pair<NotificationType, const char*>, 20> kTypeNames{{
     {NotificationType::ElevationRequired, "elevationRequired"},
 }};
 
-constexpr std::array<std::pair<NotificationAction, const char*>, 13> kActionNames{{
+constexpr std::array<std::pair<NotificationAction, const char*>, 12> kActionNames{{
     {NotificationAction::None, "none"},
     {NotificationAction::OpenFolder, "openFolder"},
     {NotificationAction::OpenRecovery, "openRecovery"},
@@ -40,7 +39,6 @@ constexpr std::array<std::pair<NotificationAction, const char*>, 13> kActionName
     {NotificationAction::Discard, "discard"},
     {NotificationAction::OpenUpdate, "openUpdate"},
     {NotificationAction::Edit, "edit"},
-    {NotificationAction::RelaunchElevated, "relaunchElevated"},
     {NotificationAction::OpenDiagnostics, "openDiagnostics"},
     {NotificationAction::UndoPresetSwitch, "undoPresetSwitch"},
     {NotificationAction::OpenHotkeys, "openHotkeys"},

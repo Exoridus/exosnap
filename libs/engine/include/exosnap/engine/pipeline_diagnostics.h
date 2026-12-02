@@ -1,6 +1,9 @@
 #pragma once
 
-// Live recording-pipeline diagnostics (DIAGNOSTICS-LIVE-PIPELINE-R1).
+#include <exosnap/engine/audio_limits.h>
+#include <exosnap/engine/visual_diagnostics.h>
+
+// Live recording-pipeline diagnostics.
 //
 // Immutable, UI-free typed telemetry snapshot for the active recording pipeline.
 // Produced by SessionStatsCollector on a worker thread from the per-session
@@ -8,14 +11,14 @@
 // is sourced from the subsystem that owns it; metrics that cannot be measured are
 // marked Unavailable rather than reported as a fake zero.
 //
-// This header intentionally depends only on codec_types.h so that recorder_session.h
-// can include it to declare SetDiagnosticsCallback without creating an include cycle.
+// Transport declarations contain no UI or provider ownership.
 
 #include "codec_types.h"
 
 #include <array>
 #include <cstdint>
 #include <functional>
+#include <optional>
 #include <string>
 #include <string_view>
 
@@ -146,6 +149,7 @@ struct CaptureDiagnostics {
     uint64_t frames_dropped_processing_failure = 0; // a frame was available and its conversion failed
     uint64_t frames_dropped_ring_eviction = 0;      // a captured, never-emitted frame was overwritten in the ring
     uint64_t frames_duplicated = 0;                 // CFR hold of the last real frame
+    uint64_t vfr_encoder_heartbeats = 0;            // cached pictures submitted to drain a buffered VFR encoder
     double frame_interval_ms = 0.0;
     MetricAvailability interval_observed = MetricAvailability::Unavailable; // true only on VFR
     CaptureSourceType source_type = CaptureSourceType::Unknown;
@@ -214,13 +218,9 @@ struct CompositorDiagnostics {
     double average_ms = 0.0;
     double peak_ms = 0.0;
     uint64_t frames_composed = 0;
-    // Sum of the p99 GPU execution times of the recorder's own passes
-    // (composition, HDR tone-map, RGB->YUV) over the rolling window, from D3D11
-    // timestamp queries. The CPU submission times above say nothing about
-    // when the GPU actually ran them.
-    double gpu_exec_p99_ms = 0.0;
-    // CPU command-submission time, NOT GPU execution time. GPU execution timing is
-    // Unavailable (no timestamp-query infrastructure; no synchronous readback allowed).
+    MetricAvailability timing_availability = MetricAvailability::Unavailable;
+    // A combined GPU percentile requires measurements correlated by frame.
+    std::optional<double> gpu_exec_p99_ms;
 
     // VideoProcessorBlt (BGRA->NV12) CPU submission duration, folded into the Compositor
     // card. steady_clock bracket around VideoProcessorBlt; NOT GPU execution time.
@@ -228,11 +228,6 @@ struct CompositorDiagnostics {
     double vpblt_average_ms = 0.0;
     double vpblt_peak_ms = 0.0;
     MetricAvailability vpblt_availability = MetricAvailability::Unavailable;
-
-    // A requested webcam PiP / cursor overlay is not being recorded in the active
-    // mode (native HDR10 from an already-PQ 10-bit desktop composites nothing —
-    // the surface is non-linear). Calm notice, not a fault.
-    bool overlay_omitted = false;
 };
 
 struct EncoderDiagnostics {
@@ -245,6 +240,7 @@ struct EncoderDiagnostics {
     // deferred until the measurement campaign shows whether it is product-relevant).
     double p50_ms = 0.0;
     double p99_ms = 0.0;
+    MetricAvailability timing_availability = MetricAvailability::Unavailable;
     double output_fps = 0.0; // encoded packets Δ / elapsed Δ
     uint64_t frames_submitted = 0;
     uint64_t frames_encoded = 0;
@@ -295,10 +291,14 @@ struct EncoderInitInfo {
     uint32_t max_bitrate_kbps = 0;    // maxBitRate
     uint32_t cq = 0;                  // constant-quality target (CQ mode)
     uint32_t gop_length = 0;          // frames between IDRs
-    uint32_t bframes = 0;             // B-frames per GOP (this pipeline: 0)
-    uint32_t lookahead_frames = 0;    // rate-control lookahead depth (this pipeline: 0)
+    uint32_t bframes = 0;             // maximum consecutive B-frames
+    uint32_t lookahead_frames = 0;    // resolved rate-control lookahead depth
     bool temporal_aq = false;
     bool spatial_aq = false;
+    std::string_view backend_b_ref_mode;
+    std::string_view backend_multipass;
+    uint32_t input_slots = 0;
+    uint32_t output_depth = 0;
     BitDepth bit_depth = BitDepth::Bit8;
     ChromaSubsampling chroma = ChromaSubsampling::Cs420;
     bool color_full_range = false;
@@ -361,17 +361,22 @@ struct AudioDiagnostics {
     // are meaningful only where resampler_drain_recorded is true — a track that
     // never reached its drain (failed session, join timeout, no resample context)
     // leaves them at 0, which is not a measurement.
-    std::array<bool, 3> resampler_drain_recorded{};
-    std::array<uint64_t, 3> resampler_drained_frames{};
-    std::array<uint64_t, 3> resampler_undrained_frames{};
+    std::array<bool, exosnap::engine::kMaxAudioTracks> resampler_drain_recorded{};
+    std::array<uint64_t, exosnap::engine::kMaxAudioTracks> resampler_drained_frames{};
+    std::array<uint64_t, exosnap::engine::kMaxAudioTracks> resampler_undrained_frames{};
 };
 
 struct QueueDiagnostics {
     TimingDistribution producer_wait;
     uint32_t current_depth = 0;
+    // For the mux queue, both peaks are exact per-recording high-water marks
+    // kept by the queue itself, not maxima of the sampled values.
     uint32_t peak_depth = 0;
-    uint32_t capacity = 0; // 0 == unbounded / not fixed
+    uint32_t capacity = 0; // packet admission threshold when bounded
     bool bounded = false;
+    std::optional<uint64_t> retained_bytes;
+    std::optional<uint64_t> peak_retained_bytes;
+    std::optional<uint64_t> byte_capacity;
     uint64_t dropped_items = 0;
     MetricAvailability availability = MetricAvailability::Available;
 };
@@ -417,7 +422,7 @@ struct DiskDiagnostics {
     double peak_write_ms = 0.0;
     std::string output_target; // drive / root only (privacy-safe)
     uint64_t write_failures = 0;
-    MetricAvailability latency_availability = MetricAvailability::Available;
+    MetricAvailability latency_availability = MetricAvailability::Unavailable;
 };
 
 struct SplitDiagnostics {
@@ -513,12 +518,18 @@ struct RecordingDiagnosticsSnapshot {
     EncoderDiagnostics video_encoder;
     VideoTimingDiagnostics video_timing;
     AudioDiagnostics audio;
-    QueueDiagnostics video_queue; // post-encode mux queue (unbounded by design)
+    QueueDiagnostics video_queue; // shared encoded audio/video mux queue
     QueueDiagnostics audio_queue; // audio premux (bounded)
     MuxDiagnostics mux;
     DiskDiagnostics disk;
     SplitDiagnostics split;
     PreviewTapDiagnostics preview_tap;
+
+    // Host totals are sampled at the existing diagnostics cadence, or at final
+    // freeze. Provider rows are copied separately on the app control thread.
+    std::optional<VisualRuntimeCounters> visual_runtime;
+    std::optional<VisualSamplerCounters> visual_sampler;
+    std::optional<std::vector<VisualSourceDiagnostics>> visual_sources;
 
     // Retained-frame reuse counters (spec section 13)
     uint64_t screen_generation_changes = 0;
@@ -540,7 +551,7 @@ struct RecordingDiagnosticsSnapshot {
     // merge mixes several device clocks and does not report. Deliberately NOT the
     // difference of the two pipelines' most recent output PTS — that only sees
     // encoder/queue latency. Division of labour: av_drift_ms / av_drift_raw_ms
-    // are the clocks; duration_skew_ms below is encoder starvation.
+    // describe clock timing. duration_skew_ms below compares mux progress.
     double av_drift_ms = 0.0;
     MetricAvailability av_drift_availability = MetricAvailability::Unavailable;
 
@@ -572,10 +583,9 @@ struct RecordingDiagnosticsSnapshot {
     // Encoder initialization parameters, captured once at configure time.
     EncoderInitInfo encoder_init;
 
-    // Total media-duration skew: |video media time - audio media time| (ms). Unlike
-    // av_drift_ms (an instantaneous PTS lead/lag), this is the accumulated difference
-    // in how much video vs audio the file holds — the signal that a starving encoder
-    // is compressing the video timeline. Unavailable until both streams have duration.
+    // Worst difference in mux progress between the video timeline and an aligned
+    // audio track (ms). Video progress includes committed static VFR holds.
+    // Unavailable until both video and at least one audio track have progressed.
     double duration_skew_ms = 0.0;
     MetricAvailability duration_skew_availability = MetricAvailability::Unavailable;
 

@@ -9,6 +9,7 @@ use crate::step::StepId;
 pub enum Profile {
     PreCommit,
     PrePush,
+    QmlSmoke,
     CiLint,
     CiGuardrails,
     PrPolicy,
@@ -35,7 +36,7 @@ pub struct ProfileSpec {
     pub steps: &'static [StepId],
     /// Narrowed by the change set. Only the pre-commit contract is.
     pub scoped: bool,
-    /// A CI job: requires `--event`, streams output, and decides per-event steps.
+    /// A CI job: requires `--event`, defaults to compact output, and selects per-event steps.
     pub ci: bool,
     pub preset: &'static str,
     pub config: &'static str,
@@ -68,12 +69,14 @@ impl ProfileSpec {
 // moved to PR CI (ci-build-debug, ci-build-release, ci-lint), which already
 // runs them before merge. Duplicating a several-minute build on every commit
 // and push bought no coverage the PR gate did not already have, and cost the
-// warm local targets from the developer-loop budget in section 6 of the
-// quality sweep. See docs/dev/build-and-test.md for the resulting tiers.
+// warm local targets from the developer-loop budget. The quick preflight uses
+// only direct changed sources and an existing database, without configuring or
+// building. See docs/dev/build-and-test.md for the resulting tiers.
 const LOCAL_STEPS: &[StepId] = &[
     StepId::Diff,
     StepId::Drift,
     StepId::SourceHygiene,
+    StepId::AutomationPolicy,
     StepId::DocsSuperpowersRemoved,
     StepId::CommitPolicy,
     StepId::LintCanaries,
@@ -82,8 +85,8 @@ const LOCAL_STEPS: &[StepId] = &[
     StepId::MsiHarvest,
     StepId::PrivacyAllowlist,
     StepId::NetworkEgress,
-    StepId::ScriptTests,
     StepId::Rust,
+    StepId::ClangTidyQuick,
 ];
 
 const DEBUG_PRESET: &str = "windows-x64-ninja-debug";
@@ -106,9 +109,10 @@ const BASE: ProfileSpec = ProfileSpec {
 };
 
 impl Profile {
-    pub const ALL: [Profile; 8] = [
+    pub const ALL: [Profile; 9] = [
         Profile::PreCommit,
         Profile::PrePush,
+        Profile::QmlSmoke,
         Profile::CiLint,
         Profile::CiGuardrails,
         Profile::PrPolicy,
@@ -143,6 +147,12 @@ impl Profile {
                 exclude_label: None,
                 ..BASE
             },
+            Profile::QmlSmoke => ProfileSpec {
+                name: "qml-smoke",
+                steps: &[StepId::Configure, StepId::QmlSmoke],
+                ci: false,
+                ..BASE
+            },
             Profile::CiLint => ProfileSpec {
                 name: "ci-lint",
                 steps: &[
@@ -164,6 +174,7 @@ impl Profile {
                 steps: &[
                     StepId::Drift,
                     StepId::SourceHygiene,
+                    StepId::AutomationPolicy,
                     StepId::CommitPolicy,
                     StepId::Actionlint,
                     StepId::Zizmor,
@@ -184,10 +195,11 @@ impl Profile {
                 name: "ci-build-debug",
                 steps: &[
                     StepId::Configure,
+                    StepId::QmlSmoke,
                     StepId::QmlLint,
                     StepId::Build,
-                    StepId::Tests,
                     StepId::ClangTidy,
+                    StepId::Tests,
                 ],
                 configure_args: SCCACHE,
                 ..BASE
@@ -215,6 +227,34 @@ mod tests {
     use super::*;
 
     const LINUX_PROFILES: [Profile; 2] = [Profile::CiGuardrails, Profile::PrPolicy];
+
+    #[test]
+    fn hosted_windows_ci_keeps_its_explicit_compiler_cache() {
+        // The local Ninja presets disable sccache for cross-worktree dependency
+        // correctness. CI has one checkout path per job and must keep restoring
+        // its compiler cache through an explicit argument rather than a preset.
+        for profile in [Profile::CiBuildDebug, Profile::CiBuildRelease] {
+            let spec = profile.spec();
+            assert!(
+                spec.configure_args
+                    .iter()
+                    .any(|arg| arg.contains("EXOSNAP_USE_SCCACHE=ON")),
+                "{} must configure its own sccache because the presets no longer enable it",
+                spec.name
+            );
+        }
+        for local in [Profile::PreCommit, Profile::PrePush] {
+            assert!(
+                local
+                    .spec()
+                    .configure_args
+                    .iter()
+                    .all(|arg| !arg.contains("EXOSNAP_USE_SCCACHE")),
+                "{} must keep the safe preset default",
+                local.spec().name
+            );
+        }
+    }
 
     #[test]
     fn every_blocking_ci_step_also_blocks_before_a_push_or_says_why_not() {

@@ -15,14 +15,20 @@
 // The output container is MP4 with +faststart (moov atom moved before mdat by
 // libavformat's two-pass mechanism).
 
+#include <exosnap/engine/background_io.h>
+
 #include <cstdint>
 #include <filesystem>
 #include <functional>
 #include <limits>
+#include <memory>
 #include <string>
 #include <vector>
 
 namespace exosnap::engine {
+
+class MediaReadCapability;
+class VerifiedMediaIdentity;
 
 // Result of a remux operation.
 //
@@ -33,6 +39,11 @@ namespace exosnap::engine {
 // causing libav error — none of them are downgraded to a "best effort"
 // success. Callers that delete the source input on completion (the MKV a
 // remux was produced from) must gate that deletion on success == true.
+struct RemuxIoControl {
+    BackgroundIoAdmission before_io;
+    const std::atomic<bool>* cancelled = nullptr;
+};
+
 struct RemuxIoFaults {
     bool fail_output_close = false;
 };
@@ -45,12 +56,16 @@ struct RemuxResult {
     int av_error_code = 0;
     std::string message;
 
+    // Newly created referenced files. Staging callers remove these on failed
+    // publication, preserving companions that existed before this operation.
+    std::vector<std::filesystem::path> created_metadata_companions;
+
     // Convenience factory methods.
     static RemuxResult Ok() {
-        return {true, 0, {}};
+        return {true, 0, {}, {}};
     }
     static RemuxResult Fail(int av_err, std::string msg) {
-        return {false, av_err, std::move(msg)};
+        return {false, av_err, std::move(msg), {}};
     }
 };
 
@@ -79,8 +94,9 @@ inline RemuxProgressCallback RemuxNoopCallback() {
 //
 // Trim is keyframe-accurate:
 //   - start snaps backward to the nearest keyframe at or before start_us.
-//   - all video packets with pts_us < end_us are copied (packets past end_us stop
-//     the copy loop); other streams follow the video boundary.
+//   - non-reordered video stops at end_us. Reordered video retains the complete
+//     dependency GOP through the next random-access boundary, which can extend
+//     the requested end. Other streams follow the video boundary.
 // ---------------------------------------------------------------------------
 struct TrimRange {
     static constexpr int64_t kNoTimestamp = std::numeric_limits<int64_t>::min();
@@ -96,21 +112,35 @@ struct TrimRange {
     }
 };
 
+// Reads only the held source object. The proof must belong to that exact capability.
+RemuxResult RemuxToProgressiveMp4(const std::shared_ptr<const MediaReadCapability>& input,
+                                  const std::shared_ptr<const VerifiedMediaIdentity>& proof,
+                                  const std::filesystem::path& output_path,
+                                  RemuxProgressCallback progress_cb = RemuxNoopCallback(), TrimRange tr = {});
+RemuxResult RemuxToMkv(const std::shared_ptr<const MediaReadCapability>& input,
+                       const std::shared_ptr<const VerifiedMediaIdentity>& proof,
+                       const std::filesystem::path& output_path,
+                       RemuxProgressCallback progress_cb = RemuxNoopCallback(), TrimRange tr = {});
+
 // Trimmed overloads: re-remux only the segment [tr.start_us, tr.end_us).
 // When tr.HasStart() and tr.HasEnd() are both false, behaviour is identical
 // to the no-TrimRange overloads below.
 RemuxResult RemuxToProgressiveMp4(const std::filesystem::path& input_path, const std::filesystem::path& output_path,
                                   RemuxProgressCallback progress_cb, TrimRange tr,
-                                  const RemuxIoFaults* faults = nullptr);
+                                  const RemuxIoFaults* faults = nullptr, const RemuxIoControl* io = nullptr);
 
 RemuxResult RemuxToMkv(const std::filesystem::path& input_path, const std::filesystem::path& output_path,
-                       RemuxProgressCallback progress_cb, TrimRange tr, const RemuxIoFaults* faults = nullptr);
+                       RemuxProgressCallback progress_cb, TrimRange tr, const RemuxIoFaults* faults = nullptr,
+                       const RemuxIoControl* io = nullptr);
 
-// Scan `input_path` for all video keyframe PTS values and return them sorted
-// in ascending order (microseconds at AV_TIME_BASE). The file is read without
-// decoding (av_read_frame + key-frame flag only). Returns an empty vector on
-// open failure or when the file has no video stream.
+// Returns sorted source-relative video keyframe times in microseconds from the
+// container index without decoding. Empty means no index, open failure or cancellation.
 std::vector<int64_t> ExtractKeyframeTimestamps(const std::filesystem::path& input_path);
+// Reads the admitted object with an independent cursor. Never hashes or reopens
+// the path. Admission and cancellation apply before each underlying read.
+std::vector<int64_t> ExtractKeyframeTimestamps(const std::shared_ptr<const MediaReadCapability>& source,
+                                               const BackgroundIoAdmission& before_io = {},
+                                               const std::atomic<bool>* cancelled = nullptr);
 
 // Remux `input_path` (any container readable by libavformat, e.g. MKV) to
 // `output_path` as a progressive MP4 with moov before mdat (+faststart).

@@ -11,6 +11,8 @@ use std::time::Duration;
 use crate::pattern::{self, Decoded, Luma};
 use crate::tools;
 
+pub mod integrity;
+
 pub fn probe(file: &Path) -> Result<Value> {
     let out = tools::run(
         Command::new(tools::require("ffprobe")?)
@@ -210,7 +212,9 @@ pub fn luma_frames(file: &Path, width: u32) -> Result<Vec<LumaFrame>> {
         .collect())
 }
 
-fn frame_pts(file: &Path) -> Result<Vec<f64>> {
+/// Decoded PTS of the first video stream. Missing or nonfinite timestamps
+/// cannot be silently omitted from a timing or decoded-frame comparison.
+pub fn frame_pts(file: &Path) -> Result<Vec<f64>> {
     let out = tools::run(
         Command::new(tools::require("ffprobe")?)
             .args([
@@ -219,7 +223,7 @@ fn frame_pts(file: &Path) -> Result<Vec<f64>> {
                 "-select_streams",
                 "v:0",
                 "-show_entries",
-                "frame=pts_time,best_effort_timestamp_time",
+                "frame=pts_time:frame_side_data=",
                 "-of",
                 "csv=p=0",
             ])
@@ -227,15 +231,26 @@ fn frame_pts(file: &Path) -> Result<Vec<f64>> {
         Duration::from_secs(600),
     )?;
     ensure!(
-        out.status.success(),
+        out.status.success() && out.stderr.trim().is_empty(),
         "ffprobe frames failed: {}",
         out.stderr.trim()
     );
-    Ok(out
-        .stdout
+    parse_frame_pts(&out.stdout)
+}
+
+fn parse_frame_pts(output: &str) -> Result<Vec<f64>> {
+    output
         .lines()
-        .filter_map(|l| l.split(',').find_map(|p| p.trim().parse::<f64>().ok()))
-        .collect())
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| {
+            let text = line.trim().trim_end_matches(',');
+            let pts: f64 = text
+                .parse()
+                .with_context(|| format!("invalid frame PTS: {text}"))?;
+            ensure!(pts.is_finite(), "nonfinite frame PTS: {text}");
+            Ok(pts)
+        })
+        .collect()
 }
 
 /// Decodes one audio stream to mono f32 at `rate` Hz.
@@ -366,7 +381,8 @@ pub fn tone_onsets(samples: &[f32], rate: u32, freq: f64, gap_s: f64) -> Vec<f64
     let k = 2.0 * (2.0 * std::f64::consts::PI * freq / rate as f64).cos();
     let mut onsets = Vec::new();
     let mut quiet_since = 0.0f64;
-    let mut active = false;
+    // Decoding can begin mid-tone. An onset requires observed silence first.
+    let mut active = true;
     for (i, chunk) in samples.chunks(window).enumerate() {
         let (mut s1, mut s2) = (0.0f64, 0.0f64);
         for &x in chunk {
@@ -377,7 +393,7 @@ pub fn tone_onsets(samples: &[f32], rate: u32, freq: f64, gap_s: f64) -> Vec<f64
         let power = (s1 * s1 + s2 * s2 - k * s1 * s2).max(0.0).sqrt() * 2.0 / chunk.len() as f64;
         let t = (i * window) as f64 / rate as f64;
         if power > 0.05 {
-            if !active && t - quiet_since >= gap_s {
+            if !active && (onsets.is_empty() || t - quiet_since >= gap_s) {
                 onsets.push(t);
             }
             active = true;
@@ -439,10 +455,92 @@ pub fn encode_fixture(
     Ok(())
 }
 
+/// Writes an editor source: `frames` frames of the verification pattern whose
+/// barcode counts up from `first_id`, and a stereo tone of `tone_hz` for the
+/// same duration. Tagged as BT.709 limited-range 4:2:0 SDR, the one colour
+/// path the editor renders, with a keyframe every half second so cuts land
+/// between keyframes as they do in real recordings.
+pub fn encode_edit_source(
+    first_id: u32,
+    frames: u32,
+    fps: u32,
+    tone_hz: u32,
+    out: &Path,
+) -> Result<()> {
+    const WIDTH: u32 = 640;
+    const HEIGHT: u32 = 360;
+    let layout = pattern::Layout::new(WIDTH, HEIGHT);
+    let duration = f64::from(frames) / f64::from(fps);
+    let mut child = Command::new(tools::require("ffmpeg")?)
+        .args([
+            "-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "bgra", "-s",
+        ])
+        .arg(format!("{WIDTH}x{HEIGHT}"))
+        .args(["-r", &fps.to_string(), "-i", "-", "-f", "lavfi", "-i"])
+        .arg(format!(
+            "sine=frequency={tone_hz}:sample_rate=48000:duration={duration}"
+        ))
+        .args([
+            "-map",
+            "0:v",
+            "-map",
+            "1:a",
+            "-vf",
+            "scale=out_color_matrix=bt709:out_range=tv",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "veryfast",
+            "-crf",
+            "12",
+            "-pix_fmt",
+            "yuv420p",
+            "-x264-params",
+        ])
+        .arg(format!(
+            "colorprim=bt709:transfer=bt709:colormatrix=bt709:fullrange=off:keyint={}",
+            (fps / 2).max(1)
+        ))
+        .args(["-c:a", "pcm_s16le", "-ac", "2", "-shortest"])
+        .arg(out)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .context("start ffmpeg")?;
+    {
+        let mut stdin = child.stdin.take().context("ffmpeg stdin")?;
+        for frame_id in first_id..first_id + frames {
+            let pixels = pattern::render(
+                &layout,
+                &pattern::FrameState {
+                    frame_id,
+                    ..Default::default()
+                },
+            );
+            std::io::Write::write_all(&mut stdin, &pixels)?;
+        }
+    }
+    let status = tools::wait(&mut child, Duration::from_secs(300))?;
+    ensure!(status.success(), "ffmpeg could not write {}", out.display());
+    Ok(())
+}
+
 #[cfg(test)]
 pub mod tests {
     use super::*;
     use crate::pattern::{FrameState, Layout, render};
+
+    #[test]
+    fn frame_timestamp_rows_do_not_discard_missing_or_nonfinite_values() {
+        for invalid in ["N/A", "NaN", "inf", "-inf", "broken"] {
+            assert!(
+                parse_frame_pts(&format!("0.0\n{invalid}\n0.02\n")).is_err(),
+                "accepted {invalid}"
+            );
+        }
+        assert_eq!(parse_frame_pts("0.0,\n0.02\n").unwrap(), vec![0.0, 0.02]);
+    }
 
     /// Oracle tests need real ffmpeg. They skip where it is absent unless
     /// EXO_VERIFY_REQUIRE_FFMPEG is set, which CI sets so a missing tool
@@ -538,6 +636,61 @@ pub mod tests {
         for (o, e) in onsets.iter().zip([0.5, 1.5, 2.5]) {
             assert!((o - e).abs() < 0.006, "{o} vs {e}");
         }
+    }
+
+    #[test]
+    fn tone_onsets_keep_first_early_beep_and_pair_every_one_hertz_marker() {
+        let rate = 48_000;
+        let mut samples = vec![0f32; rate as usize * 20];
+        let expected: Vec<_> = (0..20).map(|index| 0.44 + index as f64).collect();
+        for start in &expected {
+            let first = (start * rate as f64) as usize;
+            for index in 0..rate as usize / 20 {
+                samples[first + index] =
+                    0.5 * (2.0 * std::f32::consts::PI * 1000.0 * index as f32 / rate as f32).sin();
+            }
+        }
+        let onsets = tone_onsets(&samples, rate, 1000.0, 0.5);
+        assert_eq!(onsets.len(), 20, "{onsets:?}");
+        for (index, expected) in expected.iter().enumerate() {
+            assert!((onsets[index] - expected).abs() < 0.006);
+            let flash = expected + 0.00975;
+            let nearest = onsets
+                .iter()
+                .enumerate()
+                .min_by(|(_, a), (_, b)| (*a - flash).abs().total_cmp(&(*b - flash).abs()))
+                .unwrap()
+                .0;
+            assert_eq!(nearest, index, "a beep was reused for a different flash");
+        }
+    }
+
+    #[test]
+    fn tone_onsets_reject_a_sustained_tone_already_present_at_decode_start() {
+        let rate = 48_000;
+        let samples: Vec<_> = (0..rate * 3)
+            .map(|index| {
+                0.5 * (2.0 * std::f32::consts::PI * 1000.0 * index as f32 / rate as f32).sin()
+            })
+            .collect();
+        assert!(tone_onsets(&samples, rate, 1000.0, 0.5).is_empty());
+    }
+
+    #[test]
+    fn tone_onsets_preserve_refractory_silence_after_the_first_marker() {
+        let rate = 48_000;
+        let mut samples = vec![0f32; rate as usize * 2];
+        for start in [0.1, 0.2, 1.0] {
+            let first = (start * rate as f64) as usize;
+            for index in 0..rate as usize / 20 {
+                samples[first + index] =
+                    0.5 * (2.0 * std::f32::consts::PI * 1000.0 * index as f32 / rate as f32).sin();
+            }
+        }
+        let onsets = tone_onsets(&samples, rate, 1000.0, 0.5);
+        assert_eq!(onsets.len(), 2, "{onsets:?}");
+        assert!((onsets[0] - 0.1).abs() < 0.006);
+        assert!((onsets[1] - 1.0).abs() < 0.006);
     }
 
     #[test]

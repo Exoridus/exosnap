@@ -58,9 +58,9 @@ TEST(SavedRecordingBodyTest, ACleanRecordingIsJustItsName) {
 
 TEST(SavedRecordingBodyTest, ObservedProblemsAreCountedAndPluralized) {
     EXPECT_EQ(notifications::SavedRecordingBody(QStringLiteral("clip.mkv"), 1),
-              QString::fromUtf8("clip.mkv \xc2\xb7 1 problem observed"));
+              QString::fromUtf8("clip.mkv \xc2\xb7 Problems observed: 1"));
     EXPECT_EQ(notifications::SavedRecordingBody(QStringLiteral("clip.mkv"), 2),
-              QString::fromUtf8("clip.mkv \xc2\xb7 2 problems observed"));
+              QString::fromUtf8("clip.mkv \xc2\xb7 Problems observed: 2"));
 }
 
 TEST_F(ToastStackTest, StartsEmpty) {
@@ -171,7 +171,7 @@ TEST_F(ToastStackTest, AnActionTheEventDoesNotOfferIsIgnored) {
 
     QSignalSpy spy(&adapter_, &NotificationsAdapter::actionTriggered);
     // A stale delegate must not be able to replay an action this card never had.
-    adapter_.triggerToastAction(static_cast<qint64>(sequence), static_cast<int>(NotificationAction::RelaunchElevated));
+    adapter_.triggerToastAction(static_cast<qint64>(sequence), static_cast<int>(NotificationAction::OpenDiagnostics));
 
     EXPECT_EQ(spy.count(), 0);
     EXPECT_EQ(adapter_.toastModel()->rowCount(), 1);

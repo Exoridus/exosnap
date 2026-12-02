@@ -1,10 +1,13 @@
 #pragma once
+
 #include <array>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <exosnap/engine/audio_limits.h>
 #include <filesystem>
 #include <functional>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -30,6 +33,8 @@
 #include "../diagnostics/SessionLedger.h"
 #include "../diagnostics/SessionReport.h"
 #include "../diagnostics/WindowTargetFacts.h"
+#include "../extensions/WebcamModule.h"
+#include "../models/EditContext.h"
 #include "../models/FilenameBuilder.h"
 #include "../models/OutputPathValidator.h"
 #include "../models/OutputSettingsModel.h"
@@ -39,6 +44,8 @@
 #include "../settings/RecoveryManifestStore.h"
 #include "../viewmodels/RecordViewModel.h"
 #include "RecordingAdmission.h"
+#include "RecordingArtifactRegistry.h"
+#include "RecordingClipJobs.h"
 #include "StaticWebcamFrameSource.h"
 #include "WebcamService.h"
 
@@ -48,6 +55,9 @@ class LoopbackMeterService;
 } // namespace exosnap::engine
 
 namespace exosnap {
+exosnap::engine::AudioEnvironmentSnapshot
+ObserveRecordingAudioEnvironment(const exosnap::engine::CaptureTarget& target, uint32_t os_build,
+                                 const exosnap::engine::AudioIntent* intent = nullptr);
 
 // One recording's frozen session ledger, on its way from the Qt main thread that
 // closes it to the session report that carries it.
@@ -83,13 +93,14 @@ class SessionLedgerSink {
 //
 // `webcam.enabled` stays true throughout: the picture-in-picture is exactly what
 // is being measured. Only the device is left closed.
-[[nodiscard]] constexpr bool ShouldRunWebcamDevice(bool has_verification_source, bool webcam_enabled,
-                                                   bool has_device_id, bool recording, bool preparing,
-                                                   bool record_preview_active, bool settings_preview_active) noexcept {
-    if (has_verification_source)
-        return false;
-    return webcam_enabled && has_device_id &&
-           (recording || preparing || record_preview_active || settings_preview_active);
+// Whether the idle Record preview asks for the camera. Deliberately independent
+// of the webcam enable flag: ShouldRunWebcamDevice already applies it, and the
+// settings sync that follows every enable toggle re-evaluates the device. Folding
+// the flag in here froze the request at whatever it was when the page last
+// became visible, so enabling the camera from Record left the preview without it
+// until the next state change.
+[[nodiscard]] constexpr bool RecordPreviewWantsWebcam(bool record_page_visible, bool idle) noexcept {
+    return record_page_visible && idle;
 }
 
 class RecordingCoordinator {
@@ -98,11 +109,12 @@ class RecordingCoordinator {
     using StatsUpdatedCallback = std::function<void(const exosnap::engine::SessionStats&)>;
     using DiagnosticsUpdatedCallback = std::function<void(const exosnap::engine::RecordingDiagnosticsSnapshot&)>;
     using ResultReadyCallback = std::function<void(const UiRecordingResult&)>;
+    using EditMasterReadyCallback = std::function<void(const EditContext&)>;
     using MicMeterUpdatedCallback = std::function<void(float rms_linear)>;
     using SysMeterUpdatedCallback = std::function<void(float rms_linear)>;
     using AppMeterUpdatedCallback = std::function<void(float rms_linear)>;
     // Fired at ~30 Hz during recording; per-track RMS indexed by AudioThread track_id.
-    using RecordingMeterCallback = std::function<void(const std::array<float, 3>&)>;
+    using RecordingMeterCallback = std::function<void(const std::array<float, exosnap::engine::kMaxAudioTracks>&)>;
     // Capture frame result: (success, saved_path_or_empty, error_message_or_empty)
     using FrameCapturedCallback = std::function<void(bool success, const QString& path, const QString& error)>;
     // Transient split feedback for the UI: (accepted, message). On accept the
@@ -115,13 +127,18 @@ class RecordingCoordinator {
 
     RecordingCoordinator();
     ~RecordingCoordinator();
+    engine::BackgroundIoAdmission backgroundIoAdmission() const {
+        return [storage = background_storage_](uint64_t bytes, const std::atomic<bool>* cancelled) {
+            return storage->Acquire(bytes, cancelled);
+        };
+    }
 
     RecordingCoordinator(const RecordingCoordinator&) = delete;
     RecordingCoordinator& operator=(const RecordingCoordinator&) = delete;
 
-    // Inject the recovery manifest store. Must be called before StartRecording.
-    // The store must outlive this object. When nullptr the manifest integration
-    // is silently disabled (tests that do not care about recovery can omit this).
+    // Set before StartRecording. The coordinator retains a copy of the store handle
+    // so an admitted completion can finish its recovery transaction during teardown.
+    // A null store disables manifest integration.
     void SetRecoveryManifestStore(RecoveryManifestStore* store);
     [[nodiscard]] RecoveryManifestStore* GetRecoveryManifestStore() const noexcept;
 
@@ -245,13 +262,18 @@ class RecordingCoordinator {
     std::vector<exosnap::engine::CaptureTarget> EnumerateTargets();
     bool StartRecording(const exosnap::engine::CaptureTarget& target, const capability::AudioUiState& audio_ui_state,
                         std::optional<exosnap::engine::CaptureRegion> crop_region = std::nullopt,
-                        exosnap::engine::CaptureBackend capture_backend = exosnap::engine::CaptureBackend::Default);
+                        exosnap::engine::CaptureBackend capture_backend = exosnap::engine::CaptureBackend::Default,
+                        std::optional<exosnap::engine::AudioIntent> audio_intent = std::nullopt,
+                        exosnap::engine::ConfigRevision audio_revision = {});
 
     // Webcam overlay
     // Mute or unmute one audio source kind while a recording runs. No-op when
     // no session is in flight: between recordings the source rows are the truth
     // and a new session starts from them.
     void SetAudioSourceMuted(exosnap::engine::AudioSourceKind kind, bool muted);
+    bool SetAudioSourceMuted(exosnap::engine::AudioSourceId id, bool muted);
+    exosnap::engine::MeterSnapshot LatestAudioRoutingMeters() const;
+    std::optional<exosnap::engine::ResolvedAudioPlan> ActiveAudioPlan() const;
 
     // Returns what a live session put into effect, or nothing when no recording
     // was running to apply it to. The live overlay fields are the only part of
@@ -273,8 +295,22 @@ class RecordingCoordinator {
     // Which source the next recording will composite from, for the evidence
     // record. Empty when the real camera is in use.
     [[nodiscard]] QString VerificationWebcamSourceName() const;
+    // The receiver and coordinator outlive the manager and its queued control work.
+    WebcamControlHooks
+    CreateWebcamControlHooks(QObject* receiver,
+                             std::function<engine::Outcome<WebcamSettings>(const toml::table&)> project_settings,
+                             std::function<void()> on_control_settled);
     void SetWebcamFrameCallback(WebcamService::FrameCallback cb);
     void SetWebcamFrameCallback(QObject* receiver, WebcamService::FrameCallback cb);
+    // The camera's latest frame, as the recording would composite it. Null before
+    // the first frame. Any thread.
+    [[nodiscard]] std::shared_ptr<const exosnap::engine::WebcamFrameSnapshot> WebcamSnapshot();
+    void SetVisualRuntime(std::shared_ptr<engine::VisualSceneRuntime>, std::function<void(uint8_t)> on_demand_changed);
+    [[nodiscard]] bool VisualSessionOwnsDevice() const noexcept;
+    void WaitForVisualControl();
+    void SetVisualOverlayAcknowledgement(std::function<std::optional<engine::AppliedWebcamOverlay>()> callback) {
+        visual_overlay_acknowledgement_ = std::move(callback);
+    }
     // Receiver-scoped open-reader status transitions (see WebcamService::
     // SetStatusCallback): forwarded verbatim so the Record dock can flag a webcam
     // that cannot be opened. Dropped if the receiver dies.
@@ -303,11 +339,11 @@ class RecordingCoordinator {
     void PauseRecording();
     void ResumeRecording();
 
-    // Leaves a finished or failed run behind and returns the transport to its
-    // idle arrangement. Nothing is undone: the recording stays exactly where it
-    // was written, and the manifest and the result are untouched. Until this
-    // existed, the only way out of Completed was to start the next recording,
-    // which made "I am done looking at this" and "record again" the same button.
+    // Leaves a finished or failed run behind and returns to Ready (or Blocked
+    // when the loaded capabilities are invalid). Nothing is undone: the
+    // recording stays exactly where it was written, and the manifest and the
+    // result are untouched. The Record transport only asks for it after a
+    // failure; a successful Completed run is already presented as idle.
     //
     // A no-op in every other state, so a stray call can never interrupt a run.
     void DismissResult();
@@ -361,7 +397,8 @@ class RecordingCoordinator {
     // adapters present and the selected capture target. The frontend owns the
     // adapter scan, so it resolves and passes the answer here; the engine
     // verifies it again against the actual capture adapter at start.
-    void SetEncoderDeviceResolution(const exosnap::engine::ResolvedEncoderDevice& resolved);
+    void SetEncoderDeviceResolution(const exosnap::engine::ResolvedEncoderDevice& resolved,
+                                    const capability::CapabilitySet* capabilities = nullptr);
     void SetOutputTargetContext(const FilenameTargetContext& context);
 
     // Returns the recording output directory in effect at the moment of the call.
@@ -369,6 +406,9 @@ class RecordingCoordinator {
     // output_settings_.output_folder without modifying persisted settings (tooling /
     // CI isolation; mirrors EXOSNAP_CONFIG_DIR in ConfigPaths.h).
     [[nodiscard]] std::filesystem::path EffectiveOutputFolder() const;
+    // The same resolution for a configured folder that is not this
+    // coordinator's, such as an edit export's default destination.
+    [[nodiscard]] static std::filesystem::path EffectiveOutputFolderFor(const OutputSettingsModel& settings);
 
     void SetStateChangedCallback(StateChangedCallback cb);
     void SetStatsUpdatedCallback(StatsUpdatedCallback cb);
@@ -402,15 +442,27 @@ class RecordingCoordinator {
     void SetFrameCapturedCallback(FrameCapturedCallback cb);
     void SetSplitFeedbackCallback(SplitFeedbackCallback cb);
     void SetRemuxProgressCallback(RemuxProgressCallback cb);
+    void SetEditMasterReadyCallback(EditMasterReadyCallback cb) {
+        on_edit_master_ready_ = std::move(cb);
+    }
+    std::optional<RecordingArtifactRegistry::SourceLease> AcquireEditMasterLease(const std::filesystem::path& path);
+    using ClipJobsChangedCallback = std::function<void()>;
+    void SetClipJobsChangedCallback(ClipJobsChangedCallback callback);
+    [[nodiscard]] bool CanRequestRecordingClip() const;
+    [[nodiscard]] engine::Outcome<engine::JobId> RequestRecordingClip(int64_t duration_seconds);
+    [[nodiscard]] bool ConfirmRecordingClip(engine::JobId job_id, uint64_t generation);
+    [[nodiscard]] bool CancelRecordingClip(engine::JobId job_id, uint64_t generation);
+    [[nodiscard]] std::vector<RecordingClipJobSnapshot> RecordingClipSnapshots() const;
+    // Disk floor plus the current recording/remux allowance, excluding clip staging.
+    [[nodiscard]] uint64_t RecordingStorageReserveBytes() const noexcept;
 
     // Register a callback fired (from the engine's video thread) once the shared
     // WYSIWYG preview texture is ready. nt_handle is a Windows HANDLE passed as
     // void*; ownership transfers to the callee (open then CloseHandle). `tap`
     // names the display transform the consumer must apply before drawing
     // (recorder_core/preview_tap.h — a native HDR10 session shares FP16 scRGB,
-    // which the preview tone-maps). Fires for every session except the
-    // already-PQ 10-bit native sub-path, and only when the callback is set before
-    // StartRecording. The callback must return fast and must not make D3D calls
+    // which the preview tone-maps). Fires for every session when the callback is set
+    // before StartRecording. The callback must return fast and must not make D3D calls
     // on the calling thread.
     using PreviewSharedHandleReadyCallback =
         std::function<void(void* nt_handle, uint32_t width, uint32_t height, exosnap::engine::PreviewTapDesc tap)>;
@@ -470,7 +522,7 @@ class RecordingCoordinator {
     void ScheduleSegmentRemuxForTest(std::filesystem::path transient_mkv, std::filesystem::path output_mp4,
                                      QString manifest_id, std::function<bool()> work);
     [[nodiscard]] size_t SegmentRemuxJobCountForTest() const;
-    [[nodiscard]] uint64_t PendingRemuxReserveBytesForTest() const;
+    [[nodiscard]] uint64_t RemuxReserveBytesForTest() const;
     void ReapFinishedSegmentRemuxJobsForTest();
     bool DrainSegmentRemuxJobsForTest(bool cancel);
 
@@ -487,22 +539,25 @@ class RecordingCoordinator {
     void PostResultForTest(UiRecordingResult result);
 
   private:
+    friend class RecordingCoordinatorTestPeer;
+    struct WorkerCallbackOwner {
+        explicit WorkerCallbackOwner(RecordingCoordinator& coordinator) : coordinator(&coordinator) {
+        }
+        void Retire();
+        [[nodiscard]] bool IsActive();
+        // Only nonblocking coordinator operations are allowed while holding this mutex.
+        std::mutex mutex;
+        RecordingCoordinator* coordinator;
+    };
+
     // Shared tail of CaptureFrame()'s Recording/Paused and Ready paths: converts
     // a raw BGRA readback (or a failure) into a saved PNG + FrameCapturedCallback
-    // notification. Static and parameter-only (no captured `this`) so it stays
-    // safe to invoke from a background-thread-fired snapshot callback — matches
-    // this class's existing convention of never capturing `this` into a callback
-    // that fires off a worker thread it does not own the lifetime of.
-    // `pool` is the only exception to that rule and is passed explicitly rather
-    // than reached through `this`: the PNG encode must not run on the caller's
-    // thread (VideoThread / the DXGI preview render thread would drop frames),
-    // and it must have an owner that waits for it — see snapshot_pool_.
-    // log_context_suffix distinguishes the two call sites in the app log only
-    // (e.g. " (Ready)").
-    static void WriteSnapshotAndNotify(QThreadPool& pool, FrameCapturedCallback cb, const std::wstring& folder,
-                                       bool has_target_context, const FilenameTargetContext& target_context,
-                                       const QString& log_context_suffix, bool ok, uint32_t width, uint32_t height,
-                                       std::vector<uint8_t> bgra, const QString& error);
+    // notification. The guard protects admission to the coordinator-owned pool.
+    static void WriteSnapshotAndNotify(const std::shared_ptr<WorkerCallbackOwner>& owner, FrameCapturedCallback cb,
+                                       const std::wstring& folder, bool has_target_context,
+                                       const FilenameTargetContext& target_context, const QString& log_context_suffix,
+                                       bool ok, uint32_t width, uint32_t height, std::vector<uint8_t> bgra,
+                                       const QString& error);
 
     // Immutable snapshot of every input and config model StartRecording's device
     // work reads, copied by value on the UI thread before the preparation worker
@@ -513,17 +568,20 @@ class RecordingCoordinator {
     struct PrepareContext {
         exosnap::engine::CaptureTarget target;
         capability::AudioUiState audio_ui_state;
+        std::optional<exosnap::engine::AudioIntent> audio_intent;
+        exosnap::engine::ConfigRevision audio_revision;
         std::optional<exosnap::engine::CaptureRegion> crop_region;
         exosnap::engine::CaptureBackend capture_backend = exosnap::engine::CaptureBackend::Default;
         OutputSettingsModel output_settings;
         exosnap::engine::RecordingSplitSettings split_settings;
         VideoSettingsModel video_settings;
         exosnap::engine::ResolvedEncoderDevice resolved_encoder_device;
-        WebcamSettings webcam_settings;
+        std::shared_ptr<engine::VisualSceneRuntime> visual_scene;
         capability::UserRecorderConfig resolved_user_config;
         FilenameTargetContext output_target_context;
         bool has_output_target_context = false;
         capability::CapabilitySet caps;
+        std::optional<capability::CapabilitySet> encoder_caps;
         // Measured exclusive-fullscreen verdict for a window target, resolved on
         // the UI thread (the evidence producer is not worker-thread-safe) and
         // carried here for the worker's admission gate. None for monitor targets.
@@ -536,8 +594,11 @@ class RecordingCoordinator {
     // or the capture-lease handshake. Reads only from `ctx`.
     void PrepareAndRecordThreadProc(const PrepareContext& ctx);
     void RecordingThreadProc(const exosnap::engine::RecorderConfig& config, const std::filesystem::path& output_path);
-    // (Re)start or stop the shared webcam capture based on enabled/recording/preview state.
-    void SyncWebcamService(bool force_restart);
+    // Reconcile consumer demand on the control thread. Native work stays in provider hooks.
+    void SyncVisualDemand();
+    void QueueWebcamRequest(QObject*, engine::SourceToken, WebcamSettings, engine::VisualPublicationWriter,
+                            std::function<void(SourceStatus)>, bool restart, std::function<void()> on_control_settled);
+    void QueueWebcamOperation(QObject*, std::function<void()>, std::function<void()> on_control_settled);
     void PostStateChange(UiRecordingState new_state);
     // Stamp the configured container/codecs onto a result before posting it.
     // The error dialog shows this format context; a result that omits it falls
@@ -569,25 +630,21 @@ class RecordingCoordinator {
     void PostMicMeter(float rms_linear);
     void PostSysMeter(float rms_linear);
     void PostAppMeter(float rms_linear);
-    void PostRecordingMeter(std::array<float, 3> per_track_rms);
+    void PostRecordingMeter(std::array<float, exosnap::engine::kMaxAudioTracks> per_track_rms);
 
     // Builds the output path from the prepare snapshot (reads only from ctx). Runs
     // on the preparation worker thread.
     std::filesystem::path GenerateOutputPath(const PrepareContext& ctx) const;
-    // Apply the EXOSNAP_OUTPUT_DIR override to a configured output folder. The
-    // no-arg EffectiveOutputFolder() delegates here with output_settings_; the
-    // worker calls it with the snapshot's folder.
-    static std::filesystem::path EffectiveOutputFolderFor(const OutputSettingsModel& settings);
     void WriteMarkerSidecar();
     // Write a per-segment marker sidecar adjacent to `segment_media_path`,
     // containing only markers whose session time falls in this segment, rebased to
     // segment-local time. No sidecar is written when the segment has zero markers.
-    void WriteSegmentMarkerSidecar(const exosnap::engine::CompletedSegment& segment);
+    static void WriteSegmentMarkerSidecar(const exosnap::engine::CompletedSegment& segment,
+                                          const std::vector<RecordingMarker>& markers);
     static std::wstring FormatHResult(int32_t hr);
     static std::wstring FormatErrorPhase(exosnap::engine::ErrorPhase phase);
 
-    // Recovery manifest store (nullable — injected by MainWindow via SetRecoveryManifestStore).
-    RecoveryManifestStore* recovery_manifest_store_ = nullptr;
+    std::shared_ptr<RecoveryManifestStore> recovery_manifest_store_;
     // UUID of the manifest entry for the currently active or most recent recording.
     // Empty when no session is in flight.
     //
@@ -669,7 +726,6 @@ class RecordingCoordinator {
     // True when the active session targets MP4 (requires remux reserve in threshold).
     bool session_is_mp4_ = false;
     // Path of the transient MKV for the active MP4 session (used to size remux reserve).
-    std::filesystem::path session_transient_mkv_;
 
     // The monitor is bound to the recording it was started for: a verdict it
     // reaches after that recording ended (its query can outlast the session) is
@@ -693,10 +749,20 @@ class RecordingCoordinator {
     OutputSettingsModel output_settings_;
     VideoSettingsModel video_settings_;
     exosnap::engine::ResolvedEncoderDevice resolved_encoder_device_;
+    std::optional<capability::CapabilitySet> encoder_caps_;
     WebcamSettings webcam_settings_;
+    std::shared_ptr<engine::VisualSceneRuntime> visual_runtime_;
+    std::function<void(uint8_t)> on_visual_demand_changed_;
+    std::function<std::optional<engine::AppliedWebcamOverlay>()> visual_overlay_acknowledgement_;
     WebcamService webcam_service_;
-    // Owned rather than borrowed: it must outlive any session that composites
-    // from it, and the session holds a bare pointer.
+    // One running native operation and at most one superseding queued request.
+    QThreadPool webcam_control_pool_;
+    // Accessed only by the serial control worker. These are Start inputs, not negotiated hardware facts.
+    std::optional<WebcamSettings> webcam_started_mode_;
+    uint64_t webcam_requested_serial_ = 0;
+    std::atomic<uint64_t> webcam_completed_serial_{0};
+    std::function<void(SourceStatus)> webcam_source_status_;
+    // Immutable verification pixels are published into host storage on the control worker.
     std::unique_ptr<exosnap::StaticWebcamFrameSource> static_webcam_source_;
     // Record preview requested the idle webcam capture (Ready-state live PiP).
     bool webcam_preview_active_ = false;
@@ -715,9 +781,6 @@ class RecordingCoordinator {
     // engine opens). Set by the UI-thread gate in StartRecording via a
     // compare-exchange so two starts can never both win; cleared by the worker when
     // it fails, cancels, or commits to recording (is_recording_ then takes over).
-    // Also owns the shared webcam device across the prepare boundary (see
-    // SyncWebcamService) so a queued Preparing state-callback cannot Stop() the
-    // camera the worker is opening.
     std::atomic<bool> prepare_in_flight_{false};
     // Identifies the recording this coordinator is currently starting or running,
     // from the UI-thread gate in StartRecording until Record() returns. Every stop
@@ -726,6 +789,9 @@ class RecordingCoordinator {
     // engine only knew "some stop happened outside a recording window": the next
     // session began already stopped and reported no frames.
     std::atomic<exosnap::engine::RecordRequestId> record_request_{exosnap::engine::kUnscopedRecordRequest};
+    mutable std::mutex audio_routing_mutex_;
+    exosnap::engine::MeterSnapshot audio_routing_meters_;
+    std::optional<exosnap::engine::ResolvedAudioPlan> active_audio_plan_;
     // Cooperative cancel request for the Preparing phase; honored at the worker's
     // checkpoints (after disk/FS, after display facts, after webcam start, and
     // immediately before the recording commits).
@@ -759,9 +825,30 @@ class RecordingCoordinator {
     // Segments accumulated from the engine SegmentCallback (mux worker thread).
     mutable std::mutex segments_mutex_;
     std::vector<exosnap::engine::CompletedSegment> segments_;
+    std::shared_ptr<RecordingArtifactRegistry> recording_artifacts_ = std::make_shared<RecordingArtifactRegistry>();
+    std::atomic<std::shared_ptr<WorkerCallbackOwner>> recording_callback_owner_;
+    std::shared_ptr<WorkerCallbackOwner> idle_snapshot_owner_ = std::make_shared<WorkerCallbackOwner>(*this);
+    std::shared_ptr<BackgroundStorageBudget> background_storage_ = std::make_shared<BackgroundStorageBudget>();
+    std::unique_ptr<RecordingClipJobs> clip_jobs_;
+    struct ClipNotificationState;
+    static std::shared_ptr<ClipNotificationState> CreateClipNotificationState();
+    void CloseClipNotifications();
+    std::shared_ptr<ClipNotificationState> clip_notification_state_{CreateClipNotificationState()};
+    std::atomic<uint64_t> primary_clip_reserve_bytes_{0};
+    std::atomic<uint64_t> active_segment_remux_jobs_{0};
+    void PostClipJobsChanged();
+    [[nodiscard]] bool PauseClipBackground();
+    std::map<std::filesystem::path, std::filesystem::path> edit_master_paths_;
+    std::map<std::filesystem::path, std::filesystem::path> published_segment_paths_;
+    bool ApplyPublishedSegmentPaths(UiRecordingResult& result);
+    std::filesystem::path RetainEditMaster(const std::filesystem::path& source);
     SplitFeedbackCallback on_split_feedback_;
     void PostSplitFeedback(bool accepted, QString message);
-    void OnSegmentCompleted(const exosnap::engine::CompletedSegment& segment);
+    exosnap::engine::SegmentCallback MakeSegmentCallback(std::function<void()> before_manifest_io = {});
+    void RetireSegmentCallback();
+    static void OnSegmentCompleted(const std::shared_ptr<WorkerCallbackOwner>& owner,
+                                   const exosnap::engine::CompletedSegment& segment,
+                                   const std::function<void()>& before_manifest_io);
 
     // remux-on-stop state.
     std::jthread remux_thread_;
@@ -820,6 +907,8 @@ class RecordingCoordinator {
     // transaction between the same two threads, and splitting them across two
     // locks would let a job be queued against an id nobody owns yet.
     mutable std::mutex segment_remux_mutex_;
+    // Updated with the job queue so a reserve sample counts the handoff once.
+    std::filesystem::path active_remux_source_;
     std::vector<std::unique_ptr<SegmentRemuxJob>> segment_remux_jobs_;
     QThreadPool segment_remux_pool_;
     std::atomic<uint64_t> pending_segment_remux_jobs_{0};
@@ -845,13 +934,13 @@ class RecordingCoordinator {
     // The production remux body for one segment (remux → atomic move → transient
     // cleanup → manifest removal), as handed to QueueSegmentRemux.
     bool RunSegmentRemuxWork(const std::filesystem::path& transient_mkv, const std::filesystem::path& output_mp4,
-                             const QString& manifest_id);
+                             const QString& manifest_id, bool replace_existing);
 
     // Drop every completed job after acquiring its completion flag, latching any
     // failure into reaped_segment_remux_failed_. Opportunistic: it never waits on
     // a running job, so it is not a barrier at a split boundary. Called from
     // OnSegmentCompleted, which is the natural rhythm of a split session.
-    void ReapFinishedSegmentRemuxJobs();
+    size_t ReapFinishedSegmentRemuxJobs();
 
     // Wait for all segment remux jobs and return false if any failed (including the
     // ones already reaped). cancel=true requests cancellation of any running remux.
@@ -859,11 +948,8 @@ class RecordingCoordinator {
     // wait that guarantees no remux job outlives the session.
     bool DrainSegmentRemuxJobs(bool cancel);
 
-    // Total bytes across all transient MKV files whose remux job is pending or running.
-    // Used by the disk monitor for a conservative reserve. A finished job — success
-    // or failure — is not transient work and must not inflate the reserve.
-    // Thread-safe (acquires segment_remux_mutex_).
-    uint64_t PendingRemuxReserveBytes() const;
+    // Bytes needed for remux output of the active partial and unfinished jobs.
+    uint64_t RemuxReserveBytes() const;
 
     StateChangedCallback on_state_changed_;
     StatsUpdatedCallback on_stats_updated_;
@@ -885,6 +971,7 @@ class RecordingCoordinator {
     exosnap::engine::RecorderConfig last_committed_config_;
     bool has_last_committed_config_ = false;
     ResultReadyCallback on_result_ready_;
+    EditMasterReadyCallback on_edit_master_ready_;
     MicMeterUpdatedCallback on_mic_meter_updated_;
     SysMeterUpdatedCallback on_sys_meter_updated_;
     AppMeterUpdatedCallback on_app_meter_updated_;
@@ -899,27 +986,8 @@ class RecordingCoordinator {
     exosnap::engine::MicChannelMode mic_meter_channel_mode_ = exosnap::engine::MicChannelMode::Auto;
     bool mic_meter_config_valid_ = false;
 
-    // Runs the screenshot PNG encode + write off the thread that delivered the
-    // readback (VideoThread, or the DXGI preview render thread).
-    //
-    // Declared LAST so it is destroyed FIRST: members are destroyed in reverse
-    // declaration order, and the pool's destructor waits for the worker. This
-    // used to be a detached std::thread — nobody owned it, nobody waited, and
-    // its body touches QDateTime/QDir/QImage/QFile, a function-static
-    // QRegularExpression and QCoreApplication::instance(). At process teardown
-    // those Qt statics go away underneath it, which is a 0xC0000005 after the
-    // last test has already passed. The QCoreApplication::closingDown() check
-    // in the worker is a sampled race, not a barrier: it can be false at the
-    // check and true one instruction later.
-    //
-    // Single thread: only one snapshot is ever in flight per source (the engine
-    // ignores a second request while one is pending), and serialising the
-    // writes also removes the race between two workers running the same
-    // collision scan over the same output directory.
-    //
-    // ~RecordingCoordinator additionally calls waitForDone() explicitly, after
-    // the engine threads are joined — see the destructor for why the order
-    // matters.
+    // Admission closes before the destructor waits for queued writes. The single worker also
+    // serializes filename collision checks within the output directory.
     QThreadPool snapshot_pool_;
 };
 

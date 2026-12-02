@@ -1,19 +1,32 @@
 #include <gtest/gtest.h>
 
-#include "gpu_compositor.h"
+#include "exosnap/engine/color_metadata.h"
+#include "exosnap/engine/overlay_shader.h"
+#include "exosnap/engine/overlay_sprites.h"
+#include "exosnap/engine/recorder_session.h"
+#include "exosnap/engine/visual_frame.h"
+#include "exosnap/engine/visual_generations.h"
+#include "exosnap/engine/visual_scene.h"
+#include "exosnap/engine/visual_scene_runtime.h"
+#include "exosnap/engine/webcam_placement.h"
 #include "session_internal.h"
 #include "webcam_frame_observation.h"
 #include <exosnap/engine/dxgi_od_capture_src.h>
 #include <exosnap/engine/frame_pacing.h>
+#include <exosnap/engine/gpu_compositor.h>
 #include <exosnap/engine/gpu_surface_inventory.h>
 
+#include <cmath>
 #include <d3d11.h>
+#include <limits>
+#include <memory>
+#include <optional>
 #include <winrt/base.h>
 
-#include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <iterator>
+#include <string>
 #include <vector>
 
 namespace {
@@ -21,7 +34,6 @@ namespace {
 using exosnap::engine::GpuCompositor;
 using exosnap::engine::MaskCursorComposition;
 using exosnap::engine::SessionState;
-using exosnap::engine::WebcamOverlayLive;
 using exosnap::engine::WebcamPixelRect;
 
 struct D3DTestDevice {
@@ -514,7 +526,7 @@ TEST(GpuCompositorTest, InitRejectsUnsupportedRenderFormat) {
 
     GpuCompositor compositor;
     std::string err;
-    EXPECT_FALSE(compositor.Init(d3d.device.get(), d3d.context.get(), 2, 2, err, DXGI_FORMAT_R8G8B8A8_UNORM));
+    EXPECT_FALSE(compositor.Init(d3d.device.get(), d3d.context.get(), 2, 2, err, DXGI_FORMAT_R8G8_UNORM));
     EXPECT_FALSE(err.empty());
 }
 
@@ -654,49 +666,30 @@ TEST(GpuCompositorTest, OpacityCombinesWithChromaKey) {
     ExpectPixelNear(pixels, 2, 1, 0, 5, 10, 143, 255, 3); // 0.5*{0,0,255} + 0.5*{10,20,30}
 }
 
-TEST(SessionStateWebcamOverlayLiveTest, SeedUpdateAndSnapshotSanitizeLiveOverlay) {
+TEST(SessionStateVisualSceneTest, RetainsHostRuntimeWithoutTreatingPublicationAsComposition) {
+    using namespace exosnap::engine;
     SessionState state;
-    state.config.webcam.enabled = true;
-    state.config.webcam.overlay_x_norm = 0.90f;
-    state.config.webcam.overlay_y_norm = 0.25f;
-    state.config.webcam.overlay_w_norm = 0.50f;
-    state.config.webcam.overlay_h_norm = 0.25f;
-    state.config.webcam.mirror = true;
-    state.config.webcam.opacity = 0.4f;
-    state.SeedWebcamOverlayFromConfig();
+    auto runtime = std::make_shared<VisualSceneRuntime>(VisualBudgetPolicy{});
+    std::weak_ptr<VisualSceneRuntime> retained = runtime;
+    state.config.visual_scene = runtime;
+    runtime.reset();
+    ASSERT_FALSE(retained.expired());
 
-    WebcamOverlayLive seeded = state.SnapshotWebcamOverlay();
-    EXPECT_TRUE(seeded.enabled);
-    EXPECT_TRUE(seeded.mirror);
-    EXPECT_LE(seeded.overlay_x_norm + seeded.overlay_w_norm, 1.0f);
-    EXPECT_FLOAT_EQ(seeded.opacity, 0.4f);
+    PreparedSceneDescription scene;
+    scene.revision = ConfigRevision{7};
+    ASSERT_TRUE(state.config.visual_scene->PublishScene(scene).succeeded());
+    EXPECT_GT(state.config.visual_scene->PublishedSceneSequence(), 0u);
+    EXPECT_EQ(state.composited_visual_scene_sequence.load(), 0u);
+    EXPECT_EQ(state.composited_visual_scene_revision.load(), 0u);
 
-    WebcamOverlayLive live;
-    live.enabled = false;
-    live.overlay_x_norm = std::nanf("");
-    live.overlay_y_norm = -1.0f;
-    live.overlay_w_norm = 2.0f;
-    live.overlay_h_norm = 0.0f;
-    live.chroma_tolerance = std::nanf("");
-    live.chroma_softness = 2.0f;
-    live.opacity = 7.0f;
-    state.UpdateWebcamOverlay(live);
-
-    const WebcamOverlayLive updated = state.SnapshotWebcamOverlay();
-    EXPECT_FALSE(updated.enabled);
-    EXPECT_FLOAT_EQ(updated.overlay_x_norm, 0.0f);
-    EXPECT_FLOAT_EQ(updated.overlay_y_norm, 0.0f);
-    EXPECT_FLOAT_EQ(updated.overlay_w_norm, 1.0f);
-    EXPECT_FLOAT_EQ(updated.overlay_h_norm, exosnap::engine::WebcamPlacement::kMinSize);
-    EXPECT_FLOAT_EQ(updated.chroma_tolerance, 0.40f); // NaN → fallback default
-    EXPECT_FLOAT_EQ(updated.chroma_softness, 1.0f);   // 2.0 clamped to 1.0
-    EXPECT_FLOAT_EQ(updated.chroma_spill_reduction, 0.30f);
-    EXPECT_FLOAT_EQ(updated.opacity, 1.0f); // 7.0 clamped to 1.0
-
-    live.opacity = std::nanf("");
-    state.UpdateWebcamOverlay(live);
-    const WebcamOverlayLive nanUpdated = state.SnapshotWebcamOverlay();
-    EXPECT_FLOAT_EQ(nanUpdated.opacity, 1.0f); // NaN → fallback default
+    state.composited_visual_scene_sequence.store(state.config.visual_scene->PublishedSceneSequence());
+    state.composited_visual_scene_revision.store(scene.revision.value);
+    state.ResetForNewRecording();
+    EXPECT_EQ(state.composited_visual_scene_sequence.load(), 0u);
+    EXPECT_EQ(state.composited_visual_scene_revision.load(), 0u);
+    EXPECT_FALSE(retained.expired());
+    state.config.visual_scene.reset();
+    EXPECT_TRUE(retained.expired());
 }
 
 } // namespace
@@ -770,8 +763,8 @@ TEST(GpuCompositorTest, StaticBackgroundWithCameraRatesAndDelayedRecoveryHasFres
                 if (exosnap::engine::ShouldRecompositeHeldScreen(false, false, changed, true)) {
                     ASSERT_TRUE(compositor.BeginFrame(background.get(), error));
                     if (const auto& frame = observation.Frame()) {
-                        ASSERT_TRUE(compositor.DrawWebcam(frame->bgra.data(), 1, 1, WebcamPixelRect{1, 1, 2, 2}, false,
-                                                          {}, error, 1.0f, frame->generation));
+                        ASSERT_TRUE(compositor.DrawWebcam(frame->pixels.data(), 1, 1, WebcamPixelRect{1, 1, 2, 2},
+                                                          false, {}, error, 1.0f, frame->generation));
                         if (generation != previousGeneration)
                             ++changes;
                         previousGeneration = generation;
@@ -808,4 +801,449 @@ TEST(GpuSurfaceInventory, TracksResourceLifetimeIncludingExternalReferences) {
     held = nullptr;
     EXPECT_EQ(ReadGpuSurfaceUsage(GpuSurfaceOwner::PacingRing).bytes, before.bytes);
     EXPECT_EQ(ReadGpuSurfaceUsage(GpuSurfaceOwner::PacingRing).surfaces, before.surfaces);
+}
+
+namespace {
+
+using exosnap::engine::ColorRange;
+using exosnap::engine::MatrixCoefficients;
+using exosnap::engine::WebcamFrameSnapshot;
+using exosnap::engine::WebcamPixelFormat;
+
+WebcamFrameSnapshot Nv12Frame(uint8_t y, uint8_t cb, uint8_t cr, uint64_t generation = 1,
+                              MatrixCoefficients matrix = MatrixCoefficients::Bt601,
+                              ColorRange range = ColorRange::Limited) {
+    WebcamFrameSnapshot frame;
+    frame.width = 2;
+    frame.height = 2;
+    frame.generation = generation;
+    frame.format = WebcamPixelFormat::Nv12;
+    frame.matrix = matrix;
+    frame.range = range;
+    frame.pixels = {y, y, y, y, cb, cr};
+    return frame;
+}
+
+std::vector<uint8_t> ComposeOnBlack(const WebcamFrameSnapshot& frame) {
+    auto d3d = CreateWarpDevice();
+    EXPECT_TRUE(d3d.device);
+    GpuCompositor compositor;
+    std::string err;
+    EXPECT_TRUE(compositor.Init(d3d.device.get(), d3d.context.get(), static_cast<UINT>(frame.width),
+                                static_cast<UINT>(frame.height), err))
+        << err;
+    auto background =
+        CreateTexture(d3d.device.get(), frame.width, frame.height, SolidBgra(frame.width, frame.height, 0, 0, 0));
+    EXPECT_TRUE(compositor.BeginFrame(background.get(), err)) << err;
+    EXPECT_TRUE(compositor.DrawWebcam(frame, WebcamPixelRect{0, 0, frame.width, frame.height}, false, {}, err)) << err;
+    return ReadTexture(d3d.device.get(), d3d.context.get(), compositor.Result());
+}
+
+} // namespace
+
+TEST(GpuCompositorWebcamYuv, Nv12LimitedRangeWhiteAndRedConvertOnTheGpu) {
+    ExpectPixelNear(ComposeOnBlack(Nv12Frame(235, 128, 128)), 2, 1, 1, 255, 255, 255, 255);
+    // BT.601 limited-range red.
+    ExpectPixelNear(ComposeOnBlack(Nv12Frame(81, 90, 240)), 2, 0, 0, 0, 0, 255, 255, 3);
+}
+
+TEST(GpuCompositorWebcamYuv, TheFramesMatrixAndRangeAreHonoured) {
+    // The same codes read as BT.709 keep a visible green component that BT.601 cancels.
+    ExpectPixelNear(ComposeOnBlack(Nv12Frame(81, 90, 240, 1, MatrixCoefficients::Bt709)), 2, 0, 0, 0, 24, 255, 255, 3);
+    // Full range takes the luma code at face value instead of expanding 16..235.
+    ExpectPixelNear(ComposeOnBlack(Nv12Frame(128, 128, 128, 1, MatrixCoefficients::Bt601, ColorRange::Full)), 2, 0, 0,
+                    128, 128, 128, 255);
+    ExpectPixelNear(ComposeOnBlack(Nv12Frame(128, 128, 128)), 2, 0, 0, 130, 130, 130, 255);
+}
+
+TEST(GpuCompositorWebcamYuv, Yuy2TakesEachPixelsOwnLumaFromThePair) {
+    WebcamFrameSnapshot frame;
+    frame.width = 2;
+    frame.height = 1;
+    frame.generation = 1;
+    frame.format = WebcamPixelFormat::Yuy2;
+    frame.pixels = {16, 128, 235, 128}; // Y0 Cb Y1 Cr: black, then white
+    const auto pixels = ComposeOnBlack(frame);
+    ExpectPixelNear(pixels, 2, 0, 0, 0, 0, 0, 255);
+    ExpectPixelNear(pixels, 2, 1, 0, 255, 255, 255, 255);
+}
+
+TEST(GpuCompositorWebcamYuv, AnUnchangedGenerationIsNotUploadedAgain) {
+    auto d3d = CreateWarpDevice();
+    ASSERT_TRUE(d3d.device);
+    GpuCompositor compositor;
+    std::string err;
+    ASSERT_TRUE(compositor.Init(d3d.device.get(), d3d.context.get(), 2, 2, err)) << err;
+    auto background = CreateTexture(d3d.device.get(), 2, 2, SolidBgra(2, 2, 0, 0, 0));
+    const WebcamFrameSnapshot first = Nv12Frame(235, 128, 128, 7);
+    for (int i = 0; i < 3; ++i) {
+        ASSERT_TRUE(compositor.BeginFrame(background.get(), err)) << err;
+        ASSERT_TRUE(compositor.DrawWebcam(first, WebcamPixelRect{0, 0, 2, 2}, false, {}, err)) << err;
+    }
+    EXPECT_EQ(compositor.WebcamUploadCount(), 1u);
+    ASSERT_TRUE(compositor.BeginFrame(background.get(), err)) << err;
+    ASSERT_TRUE(compositor.DrawWebcam(Nv12Frame(16, 128, 128, 8), WebcamPixelRect{0, 0, 2, 2}, false, {}, err)) << err;
+    EXPECT_EQ(compositor.WebcamUploadCount(), 2u);
+    ExpectPixelNear(ReadTexture(d3d.device.get(), d3d.context.get(), compositor.Result()), 2, 0, 0, 0, 0, 0, 255);
+}
+
+TEST(GpuCompositorWebcamYuv, AnIncompletePayloadDrawsNothing) {
+    WebcamFrameSnapshot truncated = Nv12Frame(235, 128, 128);
+    truncated.pixels.pop_back();
+    ExpectPixelNear(ComposeOnBlack(truncated), 2, 0, 0, 0, 0, 0, 255);
+}
+
+namespace {
+
+using exosnap::engine::SpriteAtlas;
+using exosnap::engine::SpriteLayerSnapshot;
+using exosnap::engine::SpriteQuad;
+
+// One-pixel atlas cells: red, green, half-transparent blue, white.
+std::shared_ptr<const SpriteAtlas> FourCellAtlas(uint64_t generation) {
+    auto atlas = std::make_shared<SpriteAtlas>();
+    atlas->width = 4;
+    atlas->height = 1;
+    atlas->generation = generation;
+    atlas->pixels = {0, 0, 255, 255, 0, 255, 0, 255, 255, 0, 0, 128, 255, 255, 255, 255};
+    return atlas;
+}
+
+std::shared_ptr<const SpriteAtlas> PaddedFourCellAtlas(uint64_t generation) {
+    const auto cells = FourCellAtlas(generation);
+    auto atlas = std::make_shared<SpriteAtlas>();
+    atlas->width = 12;
+    atlas->height = 3;
+    atlas->generation = generation;
+    for (int y = 0; y < 3; ++y) {
+        for (int x = 0; x < 12; ++x) {
+            const auto offset = static_cast<size_t>(x / 3) * 4;
+            atlas->pixels.insert(atlas->pixels.end(), cells->pixels.begin() + offset,
+                                 cells->pixels.begin() + offset + 4);
+        }
+    }
+    return atlas;
+}
+SpriteQuad CellQuad(int cell, float x, float y, float w, float h, float opacity = 1.0f) {
+    SpriteQuad quad;
+    quad.source = {cell, 0, 1, 1};
+    quad.destination = {x, y, w, h};
+    quad.opacity = opacity;
+    return quad;
+}
+
+} // namespace
+
+TEST(GpuCompositorSprites, QuadsSampleTheirAtlasCellWithStraightAlphaAndOpacity) {
+    auto d3d = CreateWarpDevice();
+    ASSERT_TRUE(d3d.device);
+    GpuCompositor compositor;
+    std::string err;
+    ASSERT_TRUE(compositor.Init(d3d.device.get(), d3d.context.get(), 4, 3, err)) << err;
+    auto background = CreateTexture(d3d.device.get(), 4, 3, SolidBgra(4, 3, 0, 0, 0));
+    ASSERT_TRUE(compositor.BeginFrame(background.get(), err)) << err;
+
+    // Content rect is the bottom 4x2 of the composite, as a crop would place it.
+    SpriteLayerSnapshot layer;
+    layer.atlas = FourCellAtlas(1);
+    layer.quads = {CellQuad(1, 0.0f, 0.0f, 0.25f, 0.5f), CellQuad(2, 0.25f, 0.0f, 0.25f, 0.5f),
+                   CellQuad(3, 0.5f, 0.5f, 0.25f, 0.5f, 0.5f)};
+    ASSERT_TRUE(compositor.DrawSpriteLayer(0, layer, WebcamPixelRect{0, 1, 4, 2}, err)) << err;
+
+    const auto pixels = ReadTexture(d3d.device.get(), d3d.context.get(), compositor.Result());
+    ExpectPixelNear(pixels, 4, 0, 0, 0, 0, 0, 255);
+    ExpectPixelNear(pixels, 4, 0, 1, 0, 255, 0, 255);
+    ExpectPixelNear(pixels, 4, 1, 1, 128, 0, 0, 255);
+    ExpectPixelNear(pixels, 4, 2, 2, 128, 128, 128, 255);
+    ExpectPixelNear(pixels, 4, 3, 1, 0, 0, 0, 255);
+    EXPECT_EQ(compositor.SpriteQuadDrawCount(), 3u);
+}
+
+TEST(GpuCompositorSprites, TwoMovingMasksPreserveBackgroundAndOtherQuadsWithoutUploads) {
+    auto d3d = CreateWarpDevice();
+    ASSERT_TRUE(d3d.device);
+    GpuCompositor compositor;
+    std::string err;
+    ASSERT_TRUE(compositor.Init(d3d.device.get(), d3d.context.get(), 4, 2, err)) << err;
+    auto background = CreateTexture(d3d.device.get(), 4, 2, SolidBgra(4, 2, 0, 0, 255));
+    SpriteLayerSnapshot layer;
+    layer.atlas = PaddedFourCellAtlas(17);
+    auto body = CellQuad(3, 0, 0, 1, 1);
+    body.masks[0] = {{10, 1, 1, 1}, {0, 0, 0.25F, 1}};
+    body.masks[1] = {{10, 1, 1, 1}, {0.5F, 0, 0.25F, 1}};
+    body.source = {10, 1, 1, 1};
+    auto cap = CellQuad(1, 0, 0, 0.25F, 0.5F);
+    cap.source = {4, 1, 1, 1};
+    layer.quads = {body, cap};
+    for (int step = 0; step < 2; ++step) {
+        ASSERT_TRUE(compositor.BeginFrame(background.get(), err)) << err;
+        ASSERT_TRUE(compositor.DrawSpriteLayer(0, layer, {0, 0, 4, 2}, err)) << err;
+        const auto pixels = ReadTexture(d3d.device.get(), d3d.context.get(), compositor.Result());
+        ExpectPixelNear(pixels, 4, 0, 0, 0, 255, 0, 255);
+        ExpectPixelNear(pixels, 4, step, 1, 0, 0, 255, 255);
+        ExpectPixelNear(pixels, 4, 2 + step, 1, 0, 0, 255, 255);
+        ExpectPixelNear(pixels, 4, 1 - step, 1, 255, 255, 255, 255);
+        layer.quads[0].masks[0].destination.x += 0.25F;
+        layer.quads[0].masks[1].destination.x += 0.25F;
+    }
+    EXPECT_EQ(compositor.SpriteAtlasUploadCount(), 1u);
+}
+
+TEST(GpuCompositorSprites, MaskCoverageMultipliesBeforeOpacityAndClipsWithContent) {
+    auto d3d = CreateWarpDevice();
+    ASSERT_TRUE(d3d.device);
+    GpuCompositor compositor;
+    std::string err;
+    ASSERT_TRUE(compositor.Init(d3d.device.get(), d3d.context.get(), 4, 2, err)) << err;
+    auto background = CreateTexture(d3d.device.get(), 4, 2, SolidBgra(4, 2, 0, 0, 0));
+    ASSERT_TRUE(compositor.BeginFrame(background.get(), err)) << err;
+    SpriteLayerSnapshot layer;
+    layer.atlas = PaddedFourCellAtlas(18);
+    auto body = CellQuad(3, -0.5F, 0, 1.5F, 1, 0.5F);
+    body.masks[0] = {{7, 1, 1, 1}, {-0.5F, 0, 1, 1}};
+    body.masks[1] = {{10, 1, 1, 1}, {0.5F, 0.5F, 0.5F, 0.5F}};
+    body.source = {10, 1, 1, 1};
+    layer.quads = {body};
+    ASSERT_TRUE(compositor.DrawSpriteLayer(0, layer, {1, 0, 2, 2}, err)) << err;
+    const auto pixels = ReadTexture(d3d.device.get(), d3d.context.get(), compositor.Result());
+    ExpectPixelNear(pixels, 4, 0, 0, 0, 0, 0, 255);
+    ExpectPixelNear(pixels, 4, 1, 0, 64, 64, 64, 255);
+    ExpectPixelNear(pixels, 4, 2, 0, 128, 128, 128, 255);
+    ExpectPixelNear(pixels, 4, 2, 1, 0, 0, 0, 255);
+}
+TEST(GpuCompositorSprites, InvalidMaskCannotSampleAnotherAtlasCell) {
+    auto d3d = CreateWarpDevice();
+    ASSERT_TRUE(d3d.device);
+    GpuCompositor compositor;
+    std::string err;
+    ASSERT_TRUE(compositor.Init(d3d.device.get(), d3d.context.get(), 1, 1, err)) << err;
+    auto background = CreateTexture(d3d.device.get(), 1, 1, SolidBgra(1, 1, 0, 0, 0));
+    ASSERT_TRUE(compositor.BeginFrame(background.get(), err)) << err;
+    SpriteLayerSnapshot layer;
+    layer.atlas = FourCellAtlas(19);
+    auto body = CellQuad(3, 0, 0, 1, 1);
+    body.masks[0] = {{4, 0, 1, 1}, {0, 0, 1, 1}};
+    body.masks[1] = {{3, 0, 1, 1}, {0, 0, std::numeric_limits<float>::quiet_NaN(), 1}};
+    layer.quads = {body};
+    ASSERT_TRUE(compositor.DrawSpriteLayer(0, layer, {0, 0, 1, 1}, err)) << err;
+    ExpectPixelNear(ReadTexture(d3d.device.get(), d3d.context.get(), compositor.Result()), 1, 0, 0, 255, 255, 255, 255);
+}
+TEST(GpuCompositorSprites, AnAtlasIsUploadedOncePerGenerationAndLayer) {
+    auto d3d = CreateWarpDevice();
+    ASSERT_TRUE(d3d.device);
+    GpuCompositor compositor;
+    std::string err;
+    ASSERT_TRUE(compositor.Init(d3d.device.get(), d3d.context.get(), 2, 2, err)) << err;
+    auto background = CreateTexture(d3d.device.get(), 2, 2, SolidBgra(2, 2, 0, 0, 0));
+    SpriteLayerSnapshot layer;
+    layer.atlas = FourCellAtlas(5);
+    layer.quads = {CellQuad(0, 0.0f, 0.0f, 0.5f, 0.5f)};
+    const WebcamPixelRect content{0, 0, 2, 2};
+    for (int i = 0; i < 3; ++i) {
+        ASSERT_TRUE(compositor.BeginFrame(background.get(), err)) << err;
+        ASSERT_TRUE(compositor.DrawSpriteLayer(0, layer, content, err)) << err;
+    }
+    EXPECT_EQ(compositor.SpriteAtlasUploadCount(), 1u);
+
+    ASSERT_TRUE(compositor.DrawSpriteLayer(1, layer, content, err)) << err;
+    EXPECT_EQ(compositor.SpriteAtlasUploadCount(), 2u);
+
+    layer.atlas = FourCellAtlas(6);
+    ASSERT_TRUE(compositor.DrawSpriteLayer(0, layer, content, err)) << err;
+    EXPECT_EQ(compositor.SpriteAtlasUploadCount(), 3u);
+
+    // No atlas payload: nothing drawn, nothing uploaded, not an error.
+    layer.atlas = std::make_shared<SpriteAtlas>();
+    ASSERT_TRUE(compositor.DrawSpriteLayer(0, layer, content, err)) << err;
+    EXPECT_EQ(compositor.SpriteAtlasUploadCount(), 3u);
+}
+
+TEST(GpuCompositorSprites, HdrLinearScalesSpritesToTheOverlayReferenceWhite) {
+    auto d3d = CreateWarpDevice();
+    ASSERT_TRUE(d3d.device);
+    GpuCompositor compositor;
+    std::string err;
+    ASSERT_TRUE(compositor.Init(d3d.device.get(), d3d.context.get(), 2, 1, err, DXGI_FORMAT_R16G16B16A16_FLOAT, 240.0f))
+        << err;
+
+    D3D11_TEXTURE2D_DESC bg_desc{};
+    bg_desc.Width = 2;
+    bg_desc.Height = 1;
+    bg_desc.MipLevels = 1;
+    bg_desc.ArraySize = 1;
+    bg_desc.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+    bg_desc.SampleDesc.Count = 1;
+    bg_desc.Usage = D3D11_USAGE_DEFAULT;
+    std::vector<uint16_t> zeros(8, 0);
+    D3D11_SUBRESOURCE_DATA init{};
+    init.pSysMem = zeros.data();
+    init.SysMemPitch = 16;
+    winrt::com_ptr<ID3D11Texture2D> background;
+    ASSERT_TRUE(SUCCEEDED(d3d.device->CreateTexture2D(&bg_desc, &init, background.put())));
+    ASSERT_TRUE(compositor.BeginFrame(background.get(), err)) << err;
+
+    // White cell on the right pixel only.
+    SpriteLayerSnapshot layer;
+    layer.atlas = FourCellAtlas(1);
+    layer.quads = {CellQuad(3, 0.5f, 0.0f, 0.5f, 1.0f)};
+    ASSERT_TRUE(compositor.DrawSpriteLayer(0, layer, WebcamPixelRect{0, 0, 2, 1}, err)) << err;
+
+    D3D11_TEXTURE2D_DESC desc{};
+    compositor.Result()->GetDesc(&desc);
+    desc.Usage = D3D11_USAGE_STAGING;
+    desc.BindFlags = 0;
+    desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    winrt::com_ptr<ID3D11Texture2D> staging;
+    ASSERT_TRUE(SUCCEEDED(d3d.device->CreateTexture2D(&desc, nullptr, staging.put())));
+    d3d.context->CopyResource(staging.get(), compositor.Result());
+    D3D11_MAPPED_SUBRESOURCE mapped{};
+    ASSERT_TRUE(SUCCEEDED(d3d.context->Map(staging.get(), 0, D3D11_MAP_READ, 0, &mapped)));
+    const auto* halfs = static_cast<const uint16_t*>(mapped.pData);
+    const float left_r = HalfToFloat(halfs[0]);
+    const float right_r = HalfToFloat(halfs[4]);
+    const float right_b = HalfToFloat(halfs[6]);
+    d3d.context->Unmap(staging.get(), 0);
+
+    // sRGB white at 240 nits on scRGB (1.0 = 80 nits).
+    EXPECT_NEAR(left_r, 0.0f, 0.001f);
+    EXPECT_NEAR(right_r, 3.0f, 0.03f);
+    EXPECT_NEAR(right_b, 3.0f, 0.03f);
+}
+
+TEST(GpuCompositorDemand, ScalesBackgroundAndKeepsLogicalOverlayPlacement) {
+    const auto d3d = CreateWarpDevice();
+    ASSERT_TRUE(d3d.device);
+    GpuCompositor compositor;
+    std::string error;
+    ASSERT_TRUE(
+        compositor.Init(d3d.device.get(), d3d.context.get(), 4, 2, error, DXGI_FORMAT_B8G8R8A8_UNORM, 203.0f, 8, 4))
+        << error;
+    auto background = CreateTexture(d3d.device.get(), 8, 4, SolidBgra(8, 4, 10, 20, 30));
+    ASSERT_TRUE(compositor.BeginFrame(background.get(), error)) << error;
+    auto overlay = SolidBgra(1, 1, 100, 110, 120);
+    ASSERT_TRUE(compositor.DrawCursor(overlay.data(), 1, 1, {4, 0, 4, 4}, error)) << error;
+    const auto pixels = ReadTexture(d3d.device.get(), d3d.context.get(), compositor.Result());
+    ExpectPixelNear(pixels, 4, 0, 0, 10, 20, 30, 255);
+    ExpectPixelNear(pixels, 4, 3, 1, 100, 110, 120, 255);
+    ASSERT_TRUE(compositor.BeginFrame(background.get(), error)) << error;
+    const auto translucent = SolidBgra(1, 1, 100, 120, 140, 128);
+    ASSERT_TRUE(compositor.DrawCursor(translucent.data(), 1, 1, {4, 0, 4, 4}, error)) << error;
+    const auto blended = ReadTexture(d3d.device.get(), d3d.context.get(), compositor.Result());
+    ExpectPixelNear(blended, 4, 3, 1, 55, 70, 85, 255);
+}
+
+TEST(GpuCompositorDemand, RejectsHdrAndDistortedLogicalGeometry) {
+    const auto d3d = CreateWarpDevice();
+    ASSERT_TRUE(d3d.device);
+    GpuCompositor compositor;
+    std::string error;
+    EXPECT_FALSE(compositor.Init(d3d.device.get(), d3d.context.get(), 4, 2, error, DXGI_FORMAT_R16G16B16A16_FLOAT,
+                                 203.0f, 8, 4));
+    EXPECT_FALSE(
+        compositor.Init(d3d.device.get(), d3d.context.get(), 4, 2, error, DXGI_FORMAT_B8G8R8A8_UNORM, 203.0f, 8, 8));
+}
+
+TEST(GpuCompositorDemand, PromotionRetainsAcceptedImageWithoutNewCpuPayload) {
+    using namespace exosnap::engine;
+    const auto d3d = CreateWarpDevice();
+    ASSERT_TRUE(d3d.device);
+    GpuCompositor reduced;
+    GpuCompositor full;
+    std::string error;
+    ASSERT_TRUE(
+        reduced.Init(d3d.device.get(), d3d.context.get(), 4, 2, error, DXGI_FORMAT_B8G8R8A8_UNORM, 203.0f, 8, 4));
+    ASSERT_TRUE(full.Init(d3d.device.get(), d3d.context.get(), 8, 4, error));
+    const SourceToken token{{VisualSourceId{{1}}, VisualRuntimeGeneration{1}}, SourceRequestRevision{1}};
+    const std::array addresses{token.address};
+    ASSERT_TRUE(reduced.PrepareVisualImages(addresses, error));
+    WebcamFrameSnapshot frame;
+    frame.width = frame.height = 1;
+    frame.generation = 1;
+    frame.pixels = SolidBgra(1, 1, 100, 110, 120);
+    auto background = CreateTexture(d3d.device.get(), 8, 4, SolidBgra(8, 4, 10, 20, 30));
+    ASSERT_TRUE(reduced.BeginFrame(background.get(), error));
+    ASSERT_TRUE(reduced.DrawVisualImage(token, 1, 1, &frame, {4, 0, 4, 4}, false, {}, error));
+    ASSERT_TRUE(full.TransferVisualCachesFrom(reduced));
+    ASSERT_TRUE(full.BeginFrame(background.get(), error));
+    ASSERT_TRUE(full.DrawVisualImage(token, 1, 1, nullptr, {4, 0, 4, 4}, false, {}, error));
+    const auto pixels = ReadTexture(d3d.device.get(), d3d.context.get(), full.Result());
+    ExpectPixelNear(pixels, 8, 7, 3, 100, 110, 120, 255);
+    EXPECT_EQ(full.WebcamUploadCount(), 0u);
+    EXPECT_EQ(reduced.WebcamUploadCount(), 1u);
+}
+
+TEST(GpuCompositorDemand, MaskDestinationsFollowPhysicalTargetPixels) {
+    const auto d3d = CreateWarpDevice();
+    ASSERT_TRUE(d3d.device);
+    GpuCompositor compositor;
+    std::string error;
+    ASSERT_TRUE(
+        compositor.Init(d3d.device.get(), d3d.context.get(), 4, 2, error, DXGI_FORMAT_B8G8R8A8_UNORM, 203.0f, 8, 4));
+    auto background = CreateTexture(d3d.device.get(), 8, 4, SolidBgra(8, 4, 0, 0, 255));
+    SpriteLayerSnapshot layer;
+    layer.atlas = PaddedFourCellAtlas(21);
+    auto body = CellQuad(3, 0, 0, 1, 1);
+    body.source = {10, 1, 1, 1};
+    body.masks[0] = {{10, 1, 1, 1}, {0, 0, 0.25F, 0.5F}};
+    body.masks[1] = {{10, 1, 1, 1}, {0.5F, 0.5F, 0.25F, 0.5F}};
+    layer.quads = {body};
+    ASSERT_TRUE(compositor.BeginFrame(background.get(), error));
+    ASSERT_TRUE(compositor.DrawSpriteLayer(0, layer, {0, 0, 8, 4}, error));
+    const auto pixels = ReadTexture(d3d.device.get(), d3d.context.get(), compositor.Result());
+    ExpectPixelNear(pixels, 4, 0, 0, 0, 0, 255, 255);
+    ExpectPixelNear(pixels, 4, 0, 1, 255, 255, 255, 255);
+    ExpectPixelNear(pixels, 4, 2, 1, 0, 0, 255, 255);
+    ExpectPixelNear(pixels, 4, 2, 0, 255, 255, 255, 255);
+}
+
+TEST(GpuCompositorSprites, NativeGpuEdgesDecodeStraightColorBeforeHdrBlend) {
+    auto d3d = CreateWarpDevice();
+    ASSERT_TRUE(d3d.device);
+    GpuCompositor compositor;
+    std::string err;
+    ASSERT_TRUE(compositor.Init(d3d.device.get(), d3d.context.get(), 2, 1, err, DXGI_FORMAT_R16G16B16A16_FLOAT, 240.0f))
+        << err;
+    D3D11_TEXTURE2D_DESC desc{};
+    desc.Width = 2;
+    desc.Height = 1;
+    desc.MipLevels = desc.ArraySize = 1;
+    desc.SampleDesc.Count = 1;
+    desc.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+    const uint16_t black[8]{};
+    const D3D11_SUBRESOURCE_DATA clear{black, sizeof(black), 0};
+    winrt::com_ptr<ID3D11Texture2D> background;
+    ASSERT_TRUE(SUCCEEDED(d3d.device->CreateTexture2D(&desc, &clear, background.put())));
+    ASSERT_TRUE(compositor.BeginFrame(background.get(), err)) << err;
+
+    desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+    const uint8_t pixels[]{64, 32, 0, 128, 255, 255, 255, 0};
+    const D3D11_SUBRESOURCE_DATA initial{pixels, sizeof(pixels), 0};
+    winrt::com_ptr<ID3D11Texture2D> texture;
+    winrt::com_ptr<ID3D11ShaderResourceView> view;
+    ASSERT_TRUE(SUCCEEDED(d3d.device->CreateTexture2D(&desc, &initial, texture.put())));
+    ASSERT_TRUE(SUCCEEDED(d3d.device->CreateShaderResourceView(texture.get(), nullptr, view.put())));
+    ASSERT_TRUE(compositor.DrawVisualGpu(view.get(), {0, 0, 2, 1}, true, err, 0.5f)) << err;
+
+    compositor.Result()->GetDesc(&desc);
+    desc.Usage = D3D11_USAGE_STAGING;
+    desc.BindFlags = 0;
+    desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    winrt::com_ptr<ID3D11Texture2D> staging;
+    ASSERT_TRUE(SUCCEEDED(d3d.device->CreateTexture2D(&desc, nullptr, staging.put())));
+    d3d.context->CopyResource(staging.get(), compositor.Result());
+    D3D11_MAPPED_SUBRESOURCE mapped{};
+    ASSERT_TRUE(SUCCEEDED(d3d.context->Map(staging.get(), 0, D3D11_MAP_READ, 0, &mapped)));
+    const auto* result = static_cast<const uint16_t*>(mapped.pData);
+    const float transparent_r = HalfToFloat(result[0]);
+    const float red = HalfToFloat(result[4]);
+    const float green = HalfToFloat(result[5]);
+    d3d.context->Unmap(staging.get(), 0);
+    const auto expected = [](float straight) {
+        return std::pow((straight + 0.055f) / 1.055f, 2.4f) * 3.0f * (128.0f / 255.0f) * 0.5f;
+    };
+    EXPECT_NEAR(transparent_r, 0.0f, 0.001f);
+    EXPECT_NEAR(red, expected(0.5f), 0.002f);
+    EXPECT_NEAR(green, expected(0.25f), 0.002f);
+    EXPECT_EQ(compositor.WebcamUploadCount(), 0u);
 }

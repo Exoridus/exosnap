@@ -1,6 +1,7 @@
 #pragma once
 
 #include "AboutViewModelAdapter.h"
+#include "AudioRoutingAdapter.h"
 #include "BlockingSurfaceArbiter.h"
 #include "CaptureTargetStillProvider.h"
 #include "CrashReportAdapter.h"
@@ -11,16 +12,19 @@
 #include "EditSessionAdapter.h"
 #include "EditTimelineAdapter.h"
 #include "EditTimelineModels.h"
+#include "GamepadOverlay.h"
 #include "LogsAdapter.h"
 #include "NotificationsAdapter.h"
 #include "OverlayAdapter.h"
+#include "OverlayTelemetryAdapter.h"
 #include "QuickThemeTokens.h"
 #include "QuickWindowChrome.h"
 #include "QuickWindowGeometry.h"
 #include "RecordPreviewAdapter.h"
 #include "RecordViewModelAdapter.h"
-#include "RecordWebcamFrameProvider.h"
+#include "RecordingClipAdapter.h"
 #include "RecordingErrorAdapter.h"
+#include "RecordingReviewAdapter.h"
 #include "RecoveryAdapter.h"
 #include "SettingsAdapter.h"
 #include "ShellAdapter.h"
@@ -28,12 +32,15 @@
 #include "ShellPresenceAdapter.h"
 #include "TaskbarPresence.h"
 #include "TrayAdapter.h"
+#include "WebcamPreviewFeed.h"
 #include "WhatsNewAdapter.h"
+#include "extensions/VisualSourceManager.h"
+#include "services/RecordingArtifactRegistry.h"
 
 #include "diagnostics/AudioSourceDegradation.h"
-#include "diagnostics/DpcLatencyProvider.h"
 #include "diagnostics/ElevationProvider.h"
 #include "diagnostics/PresentMonProvider.h"
+#include "diagnostics/PrivilegedDiagnosticsClient.h"
 #include "diagnostics/WindowCaptureStall.h"
 #include "models/RecordingPreset.h"
 #include "models/RecordingPresetRegistry.h"
@@ -57,9 +64,11 @@
 
 #include <QAbstractNativeEventFilter>
 #include <QElapsedTimer>
+#include <QHash>
 #include <QPointer>
 #include <QQmlApplicationEngine>
 #include <QStringList>
+#include <QTemporaryDir>
 #include <QThreadPool>
 #include <QTimer>
 
@@ -68,6 +77,7 @@ class QQuickWindow;
 #include <QJsonObject>
 #include <functional>
 #include <memory>
+#include <set>
 
 #include <optional>
 #include <string>
@@ -87,14 +97,24 @@ class QuickApplication {
     QuickApplication& operator=(const QuickApplication&) = delete;
 
     [[nodiscard]] bool load(bool no_activate = false);
+    // Applies a visual fixture after the deferred Edit page is ready.
+    bool applyEditVisualLayout();
+    [[nodiscard]] const QString& editVisualScenarioError() const noexcept {
+        return edit_visual_error_;
+    }
     [[nodiscard]] AboutViewModelAdapter* aboutViewModel() noexcept;
     [[nodiscard]] RecordPreviewAdapter* recordPreviewAdapter() noexcept;
     [[nodiscard]] RecordViewModelAdapter* recordViewModelAdapter() noexcept;
+    [[nodiscard]] OverlayTelemetryAdapter* overlayTelemetryAdapter() noexcept;
     [[nodiscard]] SettingsAdapter* settingsAdapter() noexcept;
+    [[nodiscard]] const GamepadOverlay* gamepadOverlay() const noexcept;
+    [[nodiscard]] AudioRoutingAdapter* audioRoutingAdapter() noexcept;
+    [[nodiscard]] RecordingClipAdapter* recordingClipAdapter() noexcept;
     [[nodiscard]] DeviceAdapter* deviceAdapter() noexcept;
     [[nodiscard]] DiagnosticsAdapter* diagnosticsAdapter() noexcept;
     [[nodiscard]] LogsAdapter* logsAdapter() noexcept;
     [[nodiscard]] EditSessionAdapter* editSessionAdapter() noexcept;
+    [[nodiscard]] RecordingReviewAdapter* recordingReviewAdapter() noexcept;
     [[nodiscard]] EditTimelineAdapter* editTimelineAdapter() noexcept;
     [[nodiscard]] EditPlayerAdapter* editPlayerAdapter() noexcept;
     [[nodiscard]] EditExportAdapter* editExportAdapter() noexcept;
@@ -110,16 +130,10 @@ class QuickApplication {
     // GUI-thread-only -- which every caller is, because the control channel
     // marshals its dispatch onto the GUI thread before touching this.
     [[nodiscard]] diagnostics::PresentMonProvider* presentProvider() noexcept;
-    // The in-depth diagnostics opt-in, which lives for this process only:
-    // the traces behind it need an elevated process, and an elevated process lasts
-    // one session, so there is nothing for a persisted answer to be true about at
-    // the next start.
+    // The session-only in-depth diagnostics opt-in.
     [[nodiscard]] bool inDepthDiagnosticsEnabled() const noexcept {
         return in_depth_diagnostics_;
     }
-    // Applies the opt-in for this session: starts or stops both traces, pushes the
-    // answer back to the Diagnostics switch, and -- when the process is not elevated
-    // and this is a fresh turn-on -- offers the restart that would let them run.
     void setInDepthDiagnostics(bool enabled);
     // Read-only view of the shared record state. The adapter above exposes what
     // QML binds to; the Live Verify result snapshot needs the typed result
@@ -141,7 +155,7 @@ class QuickApplication {
     // RecordPage::selectCaptureTargetForAutomation on the Widgets side, which is
     // what lets the frontend A/B benchmark put both frontends in the same state.
     [[nodiscard]] bool selectCaptureTargetForAutomation(exosnap::engine::CaptureTarget::Kind kind,
-                                                        const QString& title_filter);
+                                                        const QString& title_filter, quintptr hwnd = 0);
     // Automation only (Live Verify). Applies an exact physical-pixel region on
     // a monitor through the source picker's own mode switch and selectRegion()
     // path. `display_device` empty keeps the current monitor target; the rect is
@@ -159,7 +173,7 @@ class QuickApplication {
     // openEditorForCurrentRecording() the production completion path calls.
     // Explicit rather than relying on the open-editor-when-finished preference:
     // an automated gate must not silently pass or fail on a persisted user
-    // setting. Returns false when there is no completed recording to open.
+    // setting. Returns true if the completed recording opened or its import started.
     [[nodiscard]] bool openEditorForAutomation();
     // The gate openEditorForAutomation() applies, published so the control
     // channel's availableActions and its precondition read the same predicate
@@ -196,6 +210,7 @@ class QuickApplication {
         CountdownCancelled,
         RefusedByBlockingSurface,
         RefusedByState,
+        RefusedByConfiguration,
         RefusedNoTarget,
     };
     [[nodiscard]] StartAdmission lastStartAdmission() const noexcept {
@@ -223,18 +238,6 @@ class QuickApplication {
     // never touches the manifest, the crash sidecar or persisted settings.
     [[nodiscard]] bool applyOverlayVisualScenario(const QString& scenario);
 
-    // applies the handoff a prior elevated self-relaunch put in our own
-    // argv. Called by the entry point straight after construction, before the
-    // window loads, exactly as the Widgets frontend does — the page choice has to
-    // be in place before the shell picks its landing page.
-    void applyStartupRelaunchHandoff(const QString& page_name, bool arm_in_depth_diagnostics);
-    // The seam through which the "Restart as
-    // administrator" toast action reaches the bootstrap. The frontend builds the
-    // handoff (it is the only side that knows which page the user is on) and the
-    // entry point arms it, because the relaunch itself may only run once the
-    // event loop has ended and this object is gone. Without a handler installed
-    // the action is refused rather than silently ignored.
-    void setElevatedRelaunchHandler(std::function<void(const QStringList&)> handler);
     // armed from --verify-update-reinstall for this run only. Nothing is
     // persisted, so a plain restart drops back to normal update behaviour.
     void applyVerifyUpdateReinstallMode(bool enabled);
@@ -245,6 +248,8 @@ class QuickApplication {
     // on, which is what makes the QApplication + QSystemTrayIcon startup path
     // automatically covered instead of only provable by hand.
     void applyTraySuppression(bool suppressed);
+    // Before load: suppress capture preview, native hooks and audible edit playback.
+    void applyIsolatedEditHarness();
 
     // The dev feed override (--update-base-url) and, when this process is itself
     // under a control channel, the run id the updater child is to be given.
@@ -363,10 +368,8 @@ class QuickApplication {
     // Pushes `hide_window_from_capture` onto the shell window. Fail-open: a
     // refused platform call leaves the window visible and logs it.
     void applyWindowCaptureExclusion();
-    // Opens or closes the kernel DPC/ISR trace against the same gate the present
-    // provider evaluates (opt-in AND elevation). Graceful: an unelevated process or a
-    // refused session simply keeps measuring nothing, and nothing is then reported.
-    void applyDpcLatencyGate();
+    void setPrivilegedDiagnostics(bool enabled);
+    void refreshPrivilegedDiagnostics();
     void initializeRecordWorkflow();
     // Hardware capability query, off the GUI thread. Until it lands the
     // coordinator stays in LoadingCapabilities and the surfaces render against
@@ -514,12 +517,6 @@ class QuickApplication {
     // handoff, and the updater reports the honest appWontClose instead.
     void closeForUpdaterHandoff();
     void dispatchNotificationAction(notifications::NotificationAction action, const QString& payload);
-    // Restarts ExoSnap elevated by asking the shell to close, so the
-    // relaunch inherits every close guard: a running, preparing or finalizing
-    // recording refuses it, and nothing is armed in the bootstrap until the
-    // close has actually been allowed. The relaunch itself runs after the event
-    // loop ends -- see ProductionBootstrap::RunPendingElevatedRelaunch.
-    void requestElevatedRelaunch();
     // The one consent-and-send path. Every surface that offers a Send-report
     // control routes through it.
     void sendNonFatalReport(const QString& phase, const QString& detail);
@@ -534,11 +531,21 @@ class QuickApplication {
     // what makes the overlay appear.
     void openEditorForCurrentRecording();
     [[nodiscard]] bool canOpenEditorForCurrentRecording() const;
+    std::optional<EditContext> pending_edit_master_;
+    std::optional<RecordingArtifactRegistry::SourceLease> pending_master_editor_lease_;
     // Harness-only, env-configured (EXOSNAP_VISUAL_EDIT_SCENARIO): seeds a
     // deterministic Edit surface so a --visual-test capture never depends on
     // there being a real recording on this machine. Never creates or drives a
     // window, and never starts a real export.
     void applyEditVisualScenario();
+    std::unique_ptr<QTemporaryDir> edit_visual_directory_;
+    std::unique_ptr<QTemporaryDir> record_review_visual_directory_;
+    QVariantMap edit_visual_layout_;
+    bool edit_visual_layout_applied_ = false;
+    QString edit_visual_scenario_;
+    QString edit_visual_error_;
+    QString edit_visual_replacement_;
+    bool edit_visual_source_started_ = false;
     void wireSettingsCommands();
     // Mirrors a Settings edit into the live config, the recording side, and disk.
     void applySettingsConfigEdit();
@@ -558,10 +565,19 @@ class QuickApplication {
     bool persistAppSettings(SettingsWriteIntent intent);
     void applyPresetConfig(RecordingPresetConfig config);
     void refreshPresetState();
-    // live_config_.webcam with an unpinned device_id resolved to the first
-    // enumerated camera. Everything that opens a camera goes through this;
-    // live_config_ itself keeps the unpinned value.
+    // Native device/mode fallback is derived without writing it into scene intent.
+    [[nodiscard]] engine::Outcome<WebcamSettings> webcamSettingsForEdit() const;
+    bool commitRecordWebcamEdit(const WebcamSettings&);
+    void bindVisualSettingsTargets();
     [[nodiscard]] WebcamSettings webcamSettingsForCapture() const;
+    [[nodiscard]] WebcamSettings resolveVisualWebcam(WebcamSettings) const;
+    void initializeVisualSources();
+    void updateVisualSources(uint8_t demand);
+    void visualControlSettled();
+    void refreshVisualSettingsPreview(bool allow_busy_retry = true);
+    [[nodiscard]] std::optional<engine::AppliedWebcamOverlay> acceptedWebcamOverlay() const;
+    void refreshVisualGamepadChoices();
+    void enumerateWebcamFormats(const std::string& device_id);
     void applyThemeFromSettings();
     // The appearance the WINDOWS SHELL is drawing, for the two marks that are
     // composited onto it rather than onto an ExoSnap surface.
@@ -569,11 +585,15 @@ class QuickApplication {
     void refreshShellChromeAppearance();
     void initializeHotkeys();
     void refreshHotkeyRows();
+    // A shortcut another application took while ExoSnap's were released for
+    // capture cannot come back; it is dropped and shown as that row's error.
+    void reportResumedHotkeys(const std::vector<HotkeyAction>& failed);
     void triggerHotkeyAction(HotkeyAction action);
     void exportSelectedPreset(const QString& path);
     void importPresetsFromFile(const QString& path);
     void wireRecordCommands();
     void synchronizeRecordState();
+    void synchronizeOverlayTelemetry();
     void selectTarget(int target_index, CaptureMode mode);
     void selectRegion(const QRectF& normalized_rect);
     void startRequested();
@@ -612,10 +632,12 @@ class QuickApplication {
     // is verified again by the engine against the actual capture device.
     exosnap::engine::ResolvedEncoderDevice
     resolveEncoderDeviceFor(const std::optional<exosnap::engine::CaptureTarget>& target) const;
+    capability::CapabilitySet encoderCapabilitiesFor(const exosnap::engine::ResolvedEncoderDevice& device) const;
     // The deferred half of updateMeterServices(): opens the endpoints the current
     // state wants. Re-checks the stop condition, because it runs one debounce
     // interval after the decision that scheduled it.
     void startMeterServices();
+    void synchronizeWindowIdentities(const CaptureTargetSnapshot& snapshot);
     void refreshCaptureTargets(const CaptureTargetSnapshot& snapshot, DiscoveryReason reason);
     void updateOutputTargetContext(const exosnap::engine::CaptureTarget& target);
     void persistLiveConfig();
@@ -687,8 +709,10 @@ class QuickApplication {
 
     AppSettingsStore settings_store_;
     PersistedAppSettings settings_;
+    const exosnap::update::DistributionContext distribution_;
     RecordingPresetStore preset_store_;
     RecordingPresetConfig live_config_;
+    bool draft_changed_during_recording_ = false;
     // True until the first capability probe has had its say on a first start
     // (no persisted live config): the built-in default names a codec this GPU
     // may not have, and the probe is the first moment that can be known.
@@ -700,26 +724,22 @@ class QuickApplication {
     // Declared after the store it borrows: RecoveryService holds a reference.
     RecoveryService recovery_service_;
     AboutViewModelAdapter about_view_model_;
+    // SettingsAdapter borrows the sealed registry for its whole lifetime.
+    CapabilityRegistry visual_registry_;
     SettingsAdapter settings_adapter_;
+    AudioRoutingAdapter audio_routing_adapter_;
+    QTimer audio_routing_meter_timer_;
+    std::optional<engine::ConfigRevision> audio_routing_active_revision_;
     DeviceAdapter device_adapter_;
-    // DPC/ISR latency. Declared BEFORE the adapter that borrows it: the
-    // adapter samples it on every evaluation, so this member has to outlive it —
-    // members are destroyed in reverse declaration order. Owns a real kernel trace
-    // only while the same gate the present provider uses (opt-in AND elevation) is
-    // open, and nothing at all otherwise.
-    diagnostics::DpcLatencyProvider dpc_provider_;
+    // The adapter borrows the client, so the client must outlive it.
+    diagnostics::PrivilegedDiagnosticsClient privileged_diagnostics_;
+    QTimer privileged_diagnostics_timer_;
+    bool using_privileged_present_ = false;
     // Harness-only stand-in for the kernel trace, installed by a --visual-test
-    // scenario that photographs the in-depth tiles. Declared here for the same
-    // reason as dpc_provider_: the adapter borrows whichever one is installed.
+    // scenario that photographs the in-depth tiles.
     std::unique_ptr<diagnostics::IDpcLatencyProvider> visual_dpc_provider_;
     DiagnosticsAdapter diagnostics_adapter_;
-    // present diagnostics. Declared BEFORE the provider that borrows it:
-    // PresentMonProvider holds a reference to the elevation provider for its whole
-    // lifetime, so this member must outlive it.
     diagnostics::Win32ElevationProvider elevation_provider_;
-    // Null until initializeDiagnosticsArea() runs. Owns a real ETW session while the
-    // gate (opt-in AND elevation) is open and nothing at all otherwise -- an
-    // unelevated launch never opens a session and never prompts for one.
     std::unique_ptr<diagnostics::PresentMonProvider> present_provider_;
     // Session-scoped, never persisted, off at every start.
     bool in_depth_diagnostics_ = false;
@@ -732,6 +752,7 @@ class QuickApplication {
     EditSessionAdapter edit_session_adapter_;
     EditTimelineAdapter edit_timeline_adapter_;
     EditPlayerAdapter edit_player_adapter_;
+    RecordingReviewAdapter recording_review_adapter_;
     EditExportAdapter edit_export_adapter_;
     ShellAdapter shell_adapter_;
     NotificationsAdapter notifications_adapter_;
@@ -744,15 +765,48 @@ class QuickApplication {
     BlockingSurfaceArbiter surface_arbiter_;
     RecordViewModel record_view_model_;
     RecordViewModelAdapter record_view_model_adapter_;
+    RecordingClipAdapter recording_clip_adapter_;
+    std::set<engine::MediaId> published_clip_assets_;
     // After record_view_model_: it holds a pointer into it and is constructed
     // with that pointer.
     OverlayAdapter overlay_adapter_;
+    OverlayTelemetryAdapter overlay_telemetry_adapter_;
+    // Retain the host storage until the QML engine and all preview adapters have stopped.
+    std::shared_ptr<engine::VisualSceneRuntime> visual_runtime_;
     RecordPreviewAdapter record_preview_adapter_;
     // Declared BEFORE the coordinator so it is destroyed AFTER it: the coordinator
     // holds an evidence provider that reads this probe. Null until a window target
     // is selected for the first time.
     std::unique_ptr<WindowEvidenceProbe> window_evidence_probe_;
+    GamepadOverlay gamepad_overlay_;
     std::unique_ptr<RecordingCoordinator> recording_coordinator_;
+    std::unique_ptr<VisualSourceManager> visual_sources_;
+
+    std::optional<VisualSceneConfig> accepted_visual_scene_;
+    engine::ConfigRevision accepted_visual_revision_;
+    uint64_t accepted_visual_qpc_100ns_ = 0;
+    engine::ConfigRevision visual_revision_;
+    engine::VisualSourceId visual_camera_source_;
+    engine::SceneItemId visual_camera_item_;
+    engine::VisualSourceId visual_gamepad_source_;
+    engine::SceneItemId visual_gamepad_item_;
+    engine::VisualAddress settings_camera_target_;
+    engine::SceneItemId settings_camera_item_;
+    engine::VisualAddress settings_gamepad_target_;
+    engine::SceneItemId settings_gamepad_item_;
+    engine::VisualConsumerId settings_visual_consumer_ = 0;
+    std::optional<engine::VisualAddress> settings_visual_address_;
+    std::optional<WebcamSettings> admitted_visual_camera_mode_;
+    std::optional<WebcamSettings> visual_effective_camera_mode_;
+    ChoiceSnapshot visual_camera_choices_;
+    ChoiceSnapshot visual_gamepad_choices_;
+    ChoiceSnapshot visual_layout_choices_;
+    uint64_t settings_visual_generation_ = 0;
+    uint8_t visual_demand_ = 0;
+    bool updating_visual_sources_ = false;
+    bool shutting_down_visual_sources_ = false;
+    bool settings_visual_retry_queued_ = false;
+    bool visual_verification_source_ = false;
     CaptureTargetNotifier capture_target_notifier_;
     // Runs only while the source picker has cards on screen. Declared after the
     // notifier because it resolves the identities it is given against the target
@@ -765,6 +819,8 @@ class QuickApplication {
     // recording guard reads it. Owns its own worker pool and joins it on destroy.
     std::unique_ptr<UpdateService> update_service_;
     UpdateHandoffPhase update_handoff_phase_ = UpdateHandoffPhase::Idle;
+    // An automatic check that fell into a recording; it runs once the session ends.
+    bool update_check_deferred_ = false;
     QString last_available_version_;
     // The releases page URL from the last completed check. Empty until then, and
     // the "All releases" link falls back to the product's own address.
@@ -779,6 +835,7 @@ class QuickApplication {
     // Verification reinstall, argv-armed for this run only; never persisted.
     bool verify_update_reinstall_ = false;
     bool tray_suppressed_ = false;
+    bool isolated_edit_harness_ = false;
     // Harness only. Empty unless the corresponding CLI option was given.
     QString pending_record_visual_state_;
     QString pending_overlay_visual_state_;
@@ -793,16 +850,6 @@ class QuickApplication {
     // the surfaces this developer's real GPU a second or two into the capture.
     std::optional<capability::CapabilitySet> canonical_machine_;
     bool reapplying_visual_scenarios_ = false;
-    // The relaunch handoff is applied before load(), so the page is parked here
-    // and handed to the shell as its STARTING destination (`landingPage`) when
-    // the engine is loaded. Empty means "no handoff" — it used to be a -1
-    // sentinel in an int, which is exactly the bare-integer navigation QCR-716
-    // removed.
-    std::optional<ShellAdapter::Page> pending_landing_page_;
-    // Empty in every build that has no bootstrap to arm -- the tests
-    // and the harnesses -- which is why the toast action checks it instead of
-    // assuming a relaunch is reachable.
-    std::function<void(const QStringList&)> elevated_relaunch_handler_;
 #if defined(Q_OS_WIN)
     std::unique_ptr<Win32HotkeyRegistrar> hotkey_registrar_;
     std::unique_ptr<QAbstractNativeEventFilter> hotkey_event_filter_;
@@ -823,7 +870,6 @@ class QuickApplication {
     // poll runs at the same cadence, so a faster pull would only re-read a value
     // that cannot have changed.
     QTimer capture_evidence_timer_;
-    QTimer webcam_frame_delivery_timer_;
     QTimer webcam_overlay_persist_timer_;
     int countdown_remaining_ = 0;
     // Unrounded companion to countdown_remaining_, updated on the same 100 ms
@@ -842,16 +888,13 @@ class QuickApplication {
     bool microphone_available_ = true;
     bool webcam_available_ = true;
     QString webcam_error_;
-    RecordWebcamFrameProvider* webcam_frame_provider_ = nullptr;
-    // Engine-owned once registered, like the two providers below.
+    // Engine-owned once registered, like the tile provider below.
     CaptureTargetStillProvider* target_still_provider_ = nullptr;
     bool target_still_provider_registered_ = false;
     // Engine-owned once registered (addImageProvider takes ownership), same
-    // lifetime rule the webcam provider above follows.
+    // lifetime rule the still provider above follows.
     EditTimelineTileProvider* edit_tile_provider_ = nullptr;
     bool edit_tile_provider_registered_ = false;
-    quint64 webcam_frame_revision_ = 0;
-    bool webcam_provider_registered_ = false;
     bool capture_target_refresh_pending_ = false;
     // What the probe was last told. synchronizeRecordState() is the single edge
     // that re-evaluates this and runs at stats cadence during a recording, so the
@@ -906,6 +949,9 @@ class QuickApplication {
     // First camera reported by the last webcam enumeration, used to resolve an
     // unpinned webcam device. Empty when no camera is attached.
     std::string default_webcam_device_id_;
+    WebcamPreviewFeed webcam_preview_feed_;
+    // Capture modes per camera id, filled by enumerateWebcamFormats().
+    QHash<QString, std::vector<WebcamFormat>> webcam_formats_;
     // The dirty field named in the last [preset] log line. refreshPresetState()
     // runs on every config mirror sync, so without this the same line would be
     // written dozens of times per edit.

@@ -28,8 +28,8 @@
 //!   source-identity contradiction, or evidence that could not be secured.
 //! - Anything else: the build's or ctest's own exit code.
 
-use std::fs::File;
-use std::io::{BufRead, BufReader};
+use std::fs::{File, OpenOptions};
+use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
@@ -68,6 +68,11 @@ pub struct Options {
     /// Zero means the host job budget.
     pub jobs: usize,
     pub no_build: bool,
+    /// Explicit CMake targets. Empty builds the complete default tree.
+    /// `["auto"]` builds the executables of the selected tests instead.
+    pub build_targets: Vec<String>,
+    /// Named tests that must be selected and enabled.
+    pub required_tests: Vec<String>,
     pub allow_stale: bool,
     /// Applied to every child before anything this run sets, e.g. an MSVC
     /// environment the caller already imported.
@@ -85,6 +90,8 @@ impl Options {
             phase: None,
             jobs: 0,
             no_build: false,
+            build_targets: Vec::new(),
+            required_tests: Vec::new(),
             allow_stale: false,
             child_env: Vec::new(),
         }
@@ -106,6 +113,257 @@ pub struct RunResult {
 }
 
 const SEPARATOR: &str = "------------------------------------------------------------";
+
+/// The `--build-target` value that derives the build targets from the selected
+/// tests instead of naming them. Only a direct build-tree executable can prove
+/// that its dependencies are in the graph, so anything else falls back to a
+/// complete build rather than guessing.
+pub const AUTO_BUILD_TARGETS: &str = "auto";
+
+/// Refuses a local Windows Ninja tree whose compiler cache is shared with other
+/// build trees. A shared cache may replay another checkout's `/showIncludes`
+/// paths, which no amount of care in this tree can detect from its own state.
+fn shared_cache_reason(cache: &Path, config: &str) -> Option<&'static str> {
+    let enabled = freshness::cache_value(cache, "EXOSNAP_USE_SCCACHE").is_some_and(|value| {
+        ["ON", "TRUE", "YES", "1"]
+            .iter()
+            .any(|on| value.eq_ignore_ascii_case(on))
+    });
+    let uses_sccache = |name| {
+        freshness::cache_value(cache, name)
+            .is_some_and(|value| value.to_ascii_lowercase().contains("sccache"))
+    };
+    if uses_sccache("CMAKE_C_COMPILER_LAUNCHER")
+        || (!protected_cache_configuration(cache, config)
+            && (enabled
+                || uses_sccache("EXOSNAP_COMPILER_LAUNCHER")
+                || uses_sccache("CMAKE_CXX_COMPILER_LAUNCHER")))
+    {
+        return Some(concat!(
+            "unsafe local sccache in this Ninja build tree: foreign /showIncludes ",
+            "paths can hide header edits. Clear any launcher override, reconfigure ",
+            "with the current project and EXOSNAP_USE_SCCACHE=ON or OFF, and ",
+            "recompile in a fresh isolated build tree before trusting test results"
+        ));
+    }
+    None
+}
+
+/// A managed launcher with scoped keys or the earlier dedicated cache/server.
+/// The dependency audit still checks recorded paths after either configuration.
+fn protected_cache_configuration(cache: &Path, config: &str) -> bool {
+    let on = |name| {
+        freshness::cache_value(cache, name).is_some_and(|value| value.eq_ignore_ascii_case("ON"))
+    };
+    let overridden = freshness::cache_value(cache, "EXOSNAP_COMPILER_LAUNCHER")
+        .is_some_and(|value| !value.trim().is_empty());
+    let scoped = on("EXOSNAP_SCCACHE_SCOPED");
+    let isolated = on("EXOSNAP_SCCACHE_ISOLATED");
+    if overridden || (!scoped && !isolated) {
+        return false;
+    }
+    // Regenerating with an older checkout can leave the cache marker behind
+    // while replacing the actual Ninja launcher with bare sccache.
+    let Some(build) = cache.parent() else {
+        return false;
+    };
+    let has_protected_launcher = |file: PathBuf| {
+        File::open(file).is_ok_and(|file| {
+            BufReader::new(file)
+                .lines()
+                .map_while(Result::ok)
+                .any(|line| {
+                    let line = line.trim_start();
+                    (line.starts_with("command = ") || line.starts_with("LAUNCHER = "))
+                        && ((scoped
+                            && line
+                                .contains("SCCACHE_C_CUSTOM_CACHE_BUSTER=exosnap-msvc-ninja-v1-"))
+                            || (isolated
+                                && line.contains("SCCACHE_DIR=")
+                                && line.contains("SCCACHE_SERVER_PORT=")))
+                })
+        })
+    };
+    let manifest = if freshness::cache_value(cache, "CMAKE_GENERATOR").as_deref()
+        == Some("Ninja Multi-Config")
+    {
+        build.join(format!("CMakeFiles/impl-{config}.ninja"))
+    } else {
+        build.join("build.ninja")
+    };
+    // CMake can expand the launcher in the rule or put it on the object edge.
+    [manifest, build.join("CMakeFiles/rules.ninja")]
+        .into_iter()
+        .any(has_protected_launcher)
+}
+
+/// CMake retains find_program results when their option is turned off.
+fn configured_with_sccache_before(cache: &Path) -> bool {
+    let executable = freshness::cache_value(cache, "EXOSNAP_SCCACHE_EXE").is_some_and(|value| {
+        let value = value.trim();
+        !value.is_empty() && !value.ends_with("-NOTFOUND")
+    });
+    // A tree built through EXOSNAP_COMPILER_LAUNCHER never runs find_program, so
+    // the executable entry is absent. CMake records the history marker once and
+    // keeps it after the option or the launcher is cleared.
+    let history = freshness::cache_value(cache, "EXOSNAP_SCCACHE_HISTORY")
+        .is_some_and(|value| !value.trim().is_empty());
+    executable || history
+}
+
+/// Folds `.` and `..` without touching the filesystem, so a recorded relative
+/// dependency can be compared against the checkout it really names.
+fn normalize_lexically(path: &Path) -> PathBuf {
+    let mut normalized = PathBuf::new();
+    for component in path.components() {
+        match component {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                if !normalized.pop() {
+                    normalized.push("..");
+                }
+            }
+            other => normalized.push(other.as_os_str()),
+        }
+    }
+    normalized
+}
+
+fn path_is_inside(path: &Path, root: &Path) -> bool {
+    let path = path
+        .to_string_lossy()
+        .replace('\\', "/")
+        .to_ascii_lowercase();
+    let root = root
+        .to_string_lossy()
+        .replace('\\', "/")
+        .to_ascii_lowercase();
+    let root = root.trim_end_matches('/');
+    path == root || path.starts_with(&format!("{root}/"))
+}
+
+/// Whether an ancestor of `path` is a checkout root (it has a `.git` entry, a
+/// directory for a clone or a file for a linked worktree).
+fn belongs_to_a_checkout(path: &Path) -> bool {
+    // A producer's header can sit many directories below its `.git` (build
+    // trees, extracted dependencies), so the walk has to reach the filesystem
+    // root. It stops at the first `.git`, and the cost is one metadata read per
+    // ancestor of an outside path, which is a handful per build.
+    let mut current = path.parent();
+    while let Some(directory) = current {
+        if directory.join(".git").exists() {
+            return true;
+        }
+        current = directory.parent();
+    }
+    false
+}
+
+/// One recorded dependency that cannot belong to this checkout: it resolves
+/// outside the source root and either sits in another checkout or no longer
+/// exists. Both are what a cache entry from another worktree looks like.
+fn dependency_leaves_the_checkout(dep: &str, build_dir: &Path, repo_root: &Path) -> bool {
+    let recorded = PathBuf::from(dep);
+    let absolute = if recorded.is_absolute() {
+        recorded
+    } else {
+        build_dir.join(&recorded)
+    };
+    let normalized = normalize_lexically(&absolute);
+    if path_is_inside(&normalized, repo_root) {
+        // The primary checkout contains the linked worktree directory, even
+        // when a replayed dependency's producer no longer exists.
+        return path_is_inside(&normalized, &repo_root.join(".worktrees"));
+    }
+    // A toolchain header outside the checkout is normal; another checkout is
+    // not, and a path that no longer exists is the retired producer.
+    !normalized.exists() || belongs_to_a_checkout(&normalized)
+}
+
+/// Dependency lines of `ninja -t deps` that leave this checkout.
+fn foreign_dependencies(text: &str, build_dir: &Path, repo_root: &Path) -> Vec<String> {
+    let mut dependencies: Vec<&str> = text
+        .lines()
+        .filter(|line| line.starts_with(char::is_whitespace))
+        .map(str::trim)
+        .filter(|dep| !dep.is_empty())
+        .collect();
+    dependencies.sort_unstable();
+    dependencies.dedup();
+    dependencies
+        .into_iter()
+        .filter(|dep| dependency_leaves_the_checkout(dep, build_dir, repo_root))
+        .map(str::to_string)
+        .collect()
+}
+/// Build-tree executable paths, or explicitly registered CMake target names
+/// for binaries not yet built. Scripts and unknown wrappers remain unprovable
+/// and require a complete build.
+fn direct_build_targets(
+    build_dir: &Path,
+    tests: &[catalog::CatalogTest],
+) -> Result<Vec<String>, String> {
+    // Canonicalized once so the comparison survives different drive or segment
+    // casing. An executable that has not been built yet is resolved through its
+    // parent directory, which does exist in a configured tree.
+    let root = std::fs::canonicalize(build_dir).unwrap_or_else(|_| build_dir.to_path_buf());
+    let mut targets = Vec::new();
+    for test in tests.iter().filter(|test| !test.disabled) {
+        let Some(executable) = test.command.first() else {
+            // CTest omits the command before the executable exists, but
+            // preserves a direct test registration's CMake target property.
+            // Scripts and unknown wrappers still require a complete build.
+            if let Some(target) = test.build_target.as_deref().filter(|target| {
+                !target.is_empty()
+                    && target
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '+'))
+            }) {
+                targets.push(target.to_string());
+                continue;
+            }
+            return Err(format!("selected test {} has no executable yet", test.name));
+        };
+        let path = PathBuf::from(executable);
+        if !path.is_absolute() {
+            return Err(format!(
+                "test {} does not run an absolute build-tree executable",
+                test.name
+            ));
+        }
+        let resolved = match std::fs::canonicalize(&path) {
+            Ok(path) => path,
+            Err(_) => match path
+                .parent()
+                .and_then(|parent| std::fs::canonicalize(parent).ok())
+            {
+                Some(parent) => parent.join(path.file_name().unwrap_or_default()),
+                None => path,
+            },
+        };
+        let relative = resolved
+            .strip_prefix(&root)
+            .map_err(|_| format!("test {} does not run a build-tree executable", test.name))?;
+        targets.push(relative.to_string_lossy().replace('\\', "/"));
+    }
+    targets.sort();
+    targets.dedup();
+    Ok(targets)
+}
+
+/// Whether a tree still registers the same tests after a build. A command that
+/// appears for the first time is not a change: CTest omits it until the
+/// executable exists, and building that executable is what the run just did.
+fn same_registered_selection(
+    before: &[catalog::CatalogTest],
+    after: &[catalog::CatalogTest],
+) -> bool {
+    before.len() == after.len()
+        && before
+            .iter()
+            .zip(after)
+            .all(|(before, after)| before.name == after.name && before.disabled == after.disabled)
+}
 
 /// Builds, runs and judges one tree. Never returns an error: every failure is
 /// an exit code, a stated reason and, once the tree lock was held, a receipt.
@@ -155,6 +413,9 @@ pub fn run(options: &Options, host: &dyn Host, console: &mut Console) -> RunResu
         freshness_detail: "the run did not get far enough to judge the tree".into(),
         allow_stale: options.allow_stale,
         no_build: options.no_build,
+        build_targets: options.build_targets.clone(),
+        resolved_test_targets: Vec::new(),
+        failure_classification: None,
         build_status: if options.no_build {
             "skipped"
         } else {
@@ -203,6 +464,8 @@ pub fn run(options: &Options, host: &dyn Host, console: &mut Console) -> RunResu
         config_dir: None,
         keep_config_dir: false,
         tree_mark: None,
+        targets: options.build_targets.clone(),
+        auto_resolved: false,
         receipt,
         completed: false,
         published: false,
@@ -238,6 +501,10 @@ struct Run<'a> {
     /// secured: the original is then the only copy and must survive.
     keep_config_dir: bool,
     tree_mark: Option<(String, String)>,
+    /// The build targets this run asked for, after `auto` resolution.
+    targets: Vec<String>,
+    /// True when `targets` came from the selected tests rather than the caller.
+    auto_resolved: bool,
     receipt: Receipt,
     completed: bool,
     published: bool,
@@ -353,6 +620,47 @@ impl Run<'_> {
         let generator = freshness::cache_value(&cache, "CMAKE_GENERATOR").unwrap_or_default();
         self.receipt.generator = generator.clone();
         let ninja = generator.to_ascii_lowercase().contains("ninja");
+        let hosted_ci = std::env::var("GITHUB_ACTIONS").is_ok_and(|value| value == "true");
+        let local_windows_ninja = cfg!(windows) && ninja && !hosted_ci;
+        let cache_history = local_windows_ninja && configured_with_sccache_before(&cache);
+
+        // Do not publish apparently passing local tests against a Ninja graph
+        // that can silently omit this worktree's changed headers on a cache hit.
+        // Hosted CI keeps its explicit cache configuration and fixed checkout.
+        if local_windows_ninja {
+            let reason = shared_cache_reason(&cache, &self.options.config).or_else(|| {
+                (cache_history
+                    && !protected_cache_configuration(&cache, &self.options.config)
+                    && self.build_dir.join(".ninja_deps").is_file())
+                .then_some(concat!(
+                    "this Ninja build tree was configured with a shared sccache before: its ",
+                    "recorded include paths may still name another checkout, and turning the ",
+                    "cache off does not rewrite them. Build in a fresh build directory before ",
+                    "trusting test results"
+                ))
+            });
+            if let Some(reason) = reason {
+                self.console.line(reason);
+                self.invalid(reason);
+                return Ok(EXIT_INVALID_RUN);
+            }
+        }
+
+        // The same selection the suite uses, read before the build so an
+        // `auto` target request can be resolved from it.
+        let pattern = catalog::exclude_pattern(&self.options.exclude_label);
+        self.receipt.exclude_pattern = pattern.clone();
+        let mut selection: Vec<String> = Vec::new();
+        if !self.options.filter.is_empty() {
+            selection.extend(["-R".into(), self.options.filter.clone()]);
+        }
+        if !pattern.is_empty() {
+            selection.extend(["-LE".into(), pattern]);
+        }
+        if let Some(phase) = self.options.phase {
+            selection.extend(["-L".into(), format!("^phase\\.{}$", phase.name())]);
+        }
+        self.resolve_auto_targets(ninja, &selection);
 
         // Build by default, so the run is its own evidence: a build that fails
         // leaves the previous binaries in place, and a suite run against those
@@ -362,11 +670,16 @@ impl Run<'_> {
                 self.enter_msvc()?;
             }
             self.console.line(format!(
-                "Building all targets in {} ({})...",
+                "Building {} in {} ({})...",
+                if self.targets.is_empty() {
+                    "all targets".to_string()
+                } else {
+                    format!("targets [{}]", self.targets.join(", "))
+                },
                 self.build_dir.display(),
                 self.options.config
             ));
-            let code = self.build()?;
+            let code = self.build(&self.targets.clone())?;
             self.receipt.build_exit_code = Some(code);
             if code != 0 {
                 self.receipt.build_status = "failed";
@@ -416,18 +729,27 @@ impl Run<'_> {
             }
         }
 
-        let pattern = catalog::exclude_pattern(&self.options.exclude_label);
-        self.receipt.exclude_pattern = pattern.clone();
-        let mut selection: Vec<String> = Vec::new();
-        if !self.options.filter.is_empty() {
-            selection.extend(["-R".into(), self.options.filter.clone()]);
+        // A tree that once compiled with a compiler cache may hold objects whose
+        // recorded includes belong to another checkout. The dependency database
+        // is the proof either way: configuration says nothing about the objects
+        // that already exist, so verdicts depend on the record, not on the option.
+        if local_windows_ninja {
+            let reason = shared_cache_reason(&cache, &self.options.config)
+                .map(str::to_string)
+                .or_else(|| {
+                    if cache_history || configured_with_sccache_before(&cache) {
+                        self.unproven_dependencies(&cache).err()
+                    } else {
+                        None
+                    }
+                });
+            if let Some(reason) = reason {
+                self.console.line(&reason);
+                self.invalid(reason);
+                return Ok(EXIT_INVALID_RUN);
+            }
         }
-        if !pattern.is_empty() {
-            selection.extend(["-LE".into(), pattern]);
-        }
-        if let Some(phase) = self.options.phase {
-            selection.extend(["-L".into(), format!("^phase\\.{}$", phase.name())]);
-        }
+
         let mut ctest_args: Vec<String> = vec![
             "--test-dir".into(),
             build_dir.clone(),
@@ -511,6 +833,92 @@ impl Run<'_> {
             }
         };
         self.receipt.tests_selected = selected.len();
+        if !self.targets.is_empty() {
+            let binaries = match direct_build_targets(&self.build_dir, &selected) {
+                Ok(binaries) => binaries,
+                Err(detail) => {
+                    let detail = format!(
+                        "{detail}; cannot prove the selected test outputs, use a full build"
+                    );
+                    self.receipt.freshness = Freshness::Unknown;
+                    self.receipt.freshness_detail = detail.clone();
+                    self.console.line(&detail);
+                    self.invalid(detail);
+                    return Ok(3);
+                }
+            };
+            if !binaries.is_empty() {
+                self.receipt.resolved_test_targets = binaries.clone();
+                if self.options.no_build {
+                    let (freshness, detail) = self.ninja_freshness(&cache, &binaries)?;
+                    self.receipt.freshness = freshness;
+                    self.receipt.freshness_detail = format!("selected test executables: {detail}");
+                    if freshness != Freshness::Fresh && !self.options.allow_stale {
+                        self.invalid(format!(
+                            "selected test executables are not current: {detail}"
+                        ));
+                        return Ok(3);
+                    }
+                } else {
+                    // An auto run already built these outputs. If a
+                    // regeneration changed the selection in between, build
+                    // the current list rather than assume the old one.
+                    if !self.auto_resolved || binaries != self.targets {
+                        self.console.line(format!(
+                            "Building selected test outputs [{}]...",
+                            binaries.join(", ")
+                        ));
+                        let code = self.build(&binaries)?;
+                        self.receipt.build_exit_code = Some(code);
+                        if code != 0 {
+                            self.receipt.build_status = "failed";
+                            return Ok(code);
+                        }
+                    }
+                    let current =
+                        catalog::query(&self.build_dir, &self.options.config, &selection, &env)
+                            .map_err(anyhow::Error::msg)?;
+                    // A test that had no executable before this build now has
+                    // one, so its command is filled in for the first time.
+                    // That is the expected result of the build, not a changed
+                    // selection; only the registered set may decide that.
+                    if !same_registered_selection(&selected, &current) {
+                        self.invalid(
+                            "test selection changed while building its executable outputs",
+                        );
+                        return Ok(EXIT_INVALID_RUN);
+                    }
+                    // Now that the executables exist, record the outputs that
+                    // were actually built rather than the pre-build targets.
+                    if let Ok(built) = direct_build_targets(&self.build_dir, &current) {
+                        self.receipt.resolved_test_targets = built;
+                    }
+                    self.receipt.freshness = Freshness::Fresh;
+                    self.receipt.freshness_detail =
+                        "selected test outputs built by this invocation".into();
+                }
+            }
+        }
+        let missing: Vec<_> = self
+            .options
+            .required_tests
+            .iter()
+            .filter(|name| {
+                !selected
+                    .iter()
+                    .any(|test| test.name == **name && !test.disabled)
+            })
+            .cloned()
+            .collect();
+        if !missing.is_empty() {
+            let reason = format!(
+                "required tests are absent, excluded or disabled: {}",
+                missing.join(", ")
+            );
+            self.console.line(&reason);
+            self.invalid(reason);
+            return Ok(EXIT_INVALID_RUN);
+        }
         // ctest leaves a disabled test out of the summary it prints, so what
         // has to be accounted for is the selection without them.
         let expected = selected.iter().filter(|t| !t.disabled).count();
@@ -542,12 +950,74 @@ impl Run<'_> {
         // error with the suite already run and its logs already written: that
         // is the run whose logs are worth the most. No verdict counts as "not
         // evaluated", never as a pass.
+        let qt_logs = self.quicktest_logs(&selected)?;
+        for (_, path) in &qt_logs {
+            if path.exists() {
+                std::fs::remove_file(path)
+                    .with_context(|| format!("cannot clear QtTest log {}", path.display()))?;
+            }
+        }
         let suite = self.suite(&ctest_args);
         self.save_evidence(suite.as_ref().ok().copied());
         let ctest_exit = suite?;
         self.receipt.ctest_exit_code = Some(ctest_exit);
+        for (name, path) in &qt_logs {
+            match std::fs::read_to_string(path) {
+                Ok(text) if !text.trim().is_empty() => {
+                    let mut log = OpenOptions::new().append(true).open(&self.log)?;
+                    writeln!(
+                        log,
+                        "\n--- First-run QtTest output: {name} ({})\n{text}",
+                        path.display()
+                    )?;
+                }
+                Ok(_) => self.invalid(format!("first-run QtTest output empty for {name}")),
+                Err(error) => self.invalid(format!(
+                    "first-run QtTest output unavailable for {name}: {error}"
+                )),
+            }
+        }
 
         self.judge(ctest_exit, expected)
+    }
+
+    fn quicktest_logs(
+        &self,
+        selected: &[catalog::CatalogTest],
+    ) -> anyhow::Result<Vec<(String, PathBuf)>> {
+        let tree = std::fs::canonicalize(&self.build_dir)?;
+        let mut logs = Vec::new();
+        for test in selected
+            .iter()
+            .filter(|test| !test.disabled && test.labels.iter().any(|label| label == "quicktest"))
+        {
+            for args in test.command.windows(2).filter(|args| args[0] == "-o") {
+                let Some(file) = args[1].strip_suffix(",txt").filter(|file| *file != "-") else {
+                    continue;
+                };
+                let path = PathBuf::from(file);
+                anyhow::ensure!(
+                    path.is_absolute(),
+                    "QtTest log for {} must be absolute",
+                    test.name
+                );
+                let parent =
+                    std::fs::canonicalize(path.parent().context("QtTest log has no parent")?)?;
+                anyhow::ensure!(
+                    parent.starts_with(&tree),
+                    "QtTest log for {} must stay within the build tree",
+                    test.name
+                );
+                let path = parent.join(path.file_name().context("QtTest log has no filename")?);
+                anyhow::ensure!(
+                    !logs.iter().any(|(_, previous)| *previous == path),
+                    "QtTest log shared by multiple selected tests: {}",
+                    path.display()
+                );
+                logs.push((test.name.clone(), path));
+            }
+        }
+        Ok(logs)
     }
 
     /// Makes cl.exe reachable for a Ninja tree. A no-op when it resolves
@@ -578,7 +1048,62 @@ impl Run<'_> {
         Ok(lock)
     }
 
-    fn build(&mut self) -> anyhow::Result<i32> {
+    /// Turns `--build-target auto` into the executables of the selected tests.
+    /// Anything that cannot be proven to run a direct build-tree executable
+    /// leaves the targets empty, which builds the complete tree: a focused
+    /// build that silently omitted a dependency is worse than a slow one.
+    fn resolve_auto_targets(&mut self, ninja: bool, selection: &[String]) {
+        if !self
+            .options
+            .build_targets
+            .iter()
+            .any(|target| target == AUTO_BUILD_TARGETS)
+        {
+            return;
+        }
+        self.targets.clear();
+        if self.options.build_targets.len() != 1 {
+            self.full_build_fallback("auto cannot be combined with explicit targets");
+            return;
+        }
+        if !ninja {
+            self.full_build_fallback(
+                "only a Ninja tree can build a test executable by its output path",
+            );
+            return;
+        }
+        let env = self.env_for(&[]).0;
+        let tests = match catalog::query(&self.build_dir, &self.options.config, selection, &env) {
+            Ok(tests) => tests,
+            Err(reason) => {
+                self.full_build_fallback(&format!("the test catalog is unavailable: {reason}"));
+                return;
+            }
+        };
+        match direct_build_targets(&self.build_dir, &tests) {
+            Ok(targets) if !targets.is_empty() => {
+                self.console.line(format!(
+                    "Focused targets: {} selected tests resolve to {} build targets.",
+                    tests.iter().filter(|test| !test.disabled).count(),
+                    targets.len()
+                ));
+                self.targets = targets;
+                self.auto_resolved = true;
+                self.receipt.build_targets = self.targets.clone();
+            }
+            Ok(_) => self.full_build_fallback("the selection matches no enabled test"),
+            Err(reason) => self.full_build_fallback(&reason),
+        }
+    }
+
+    fn full_build_fallback(&mut self, reason: &str) {
+        self.console.line(format!(
+            "Building the full tree instead of the selected tests: {reason}."
+        ));
+        self.receipt.build_targets.clear();
+    }
+
+    fn build(&mut self, targets: &[String]) -> anyhow::Result<i32> {
         let lock = self.acquire(LockKind::Build)?;
         self.host.checkpoint(Checkpoint::BeforeBuild)?;
         let mut command = crate::process::command("cmake");
@@ -586,6 +1111,9 @@ impl Run<'_> {
             .arg("--build")
             .arg(&self.build_dir)
             .args(["--config", &self.options.config]);
+        if !targets.is_empty() {
+            command.arg("--target").args(targets);
+        }
         self.env_for(&[lock.child_env()]).apply(&mut command);
         let code = self
             .stream(command)
@@ -623,8 +1151,15 @@ impl Run<'_> {
     /// asked, and a timestamp comparison is not an answer: a copied or
     /// restored tree keeps the mtimes it was created with.
     fn freshness(&mut self, ninja: bool, cache: &Path) -> anyhow::Result<(Freshness, String)> {
-        if !self.options.no_build {
-            return Ok((Freshness::Fresh, "built by this invocation".into()));
+        if !self.options.no_build && (self.targets.is_empty() || ninja) {
+            return Ok((
+                Freshness::Fresh,
+                if self.targets.is_empty() {
+                    "built by this invocation".into()
+                } else {
+                    "selected targets built by this invocation".into()
+                },
+            ));
         }
         let unknown = |detail: &str| Ok((Freshness::Unknown, detail.to_string()));
         if !ninja {
@@ -632,6 +1167,57 @@ impl Run<'_> {
                 "this generator cannot report staleness without building; drop --no-build",
             );
         }
+        self.ninja_freshness(cache, &self.targets)
+    }
+
+    /// Fails when the Ninja dependency database names paths outside this
+    /// checkout, or cannot be read at all. Only an empty result proves that the
+    /// objects this tree would run were compiled against its own headers.
+    fn unproven_dependencies(&self, cache: &Path) -> Result<(), String> {
+        if !self.build_dir.join(".ninja_deps").is_file() {
+            // Nothing was compiled in this tree, so nothing can be stale.
+            return Ok(());
+        }
+        let program = freshness::cache_value(cache, "CMAKE_MAKE_PROGRAM").unwrap_or_default();
+        if program.is_empty() {
+            return Err(concat!(
+                "cannot read the Ninja dependency database of this build tree: no ",
+                "CMAKE_MAKE_PROGRAM. Build in a fresh directory before trusting test results"
+            )
+            .to_string());
+        }
+        let mut command = crate::process::command(&program);
+        command.arg("-C").arg(&self.build_dir).arg("-t").arg("deps");
+        self.env_for(&[]).apply(&mut command);
+        let output = command
+            .stdin(Stdio::null())
+            .output()
+            .map_err(|error| format!("cannot read the Ninja dependency database: {error}"))?;
+        if !output.status.success() {
+            return Err(
+                "cannot read the Ninja dependency database: ninja -t deps failed".to_string(),
+            );
+        }
+        let text = String::from_utf8_lossy(&output.stdout);
+        let foreign = foreign_dependencies(&text, &self.build_dir, &self.options.repo_root);
+        if foreign.is_empty() {
+            return Ok(());
+        }
+        Err(format!(
+            "this build tree records {} dependency path(s) outside its checkout, for example {}; \
+             a shared compiler cache replayed another worktree's includes into it. Build in a \
+             fresh directory before trusting test results",
+            foreign.len(),
+            foreign[0]
+        ))
+    }
+
+    fn ninja_freshness(
+        &self,
+        cache: &Path,
+        targets: &[String],
+    ) -> anyhow::Result<(Freshness, String)> {
+        let unknown = |detail: &str| Ok((Freshness::Unknown, detail.to_string()));
         let program = freshness::cache_value(cache, "CMAKE_MAKE_PROGRAM").unwrap_or_default();
         if program.is_empty() || !Path::new(&program).exists() {
             return unknown(
@@ -640,6 +1226,7 @@ impl Run<'_> {
         }
         let mut command = crate::process::command(&program);
         command.arg("-C").arg(&self.build_dir).arg("-n");
+        command.args(targets);
         self.env_for(&[]).apply(&mut command);
         let output = command
             .stdin(Stdio::null())
@@ -716,6 +1303,12 @@ impl Run<'_> {
         }
 
         if ctest_exit != 0 {
+            self.receipt.failure_classification =
+                Some(summary::failure_classification(&lines).into());
+            self.console.line(format!(
+                "Failure classification: {}",
+                self.receipt.failure_classification.as_deref().unwrap()
+            ));
             self.failed_tests = summary::failed_tests(&lines);
             for line in summary::failure_report(&lines) {
                 self.console.line(line);
@@ -849,6 +1442,18 @@ impl Run<'_> {
             exit_code = EXIT_INVALID_RUN;
             record.exit_code = exit_code;
         }
+        if exit_code != 0 && record.failure_classification.is_none() {
+            record.failure_classification = Some(
+                if record.build_status == "failed" {
+                    "build-failure"
+                } else if record.freshness == Freshness::Stale {
+                    "stale-build"
+                } else {
+                    "invalid-evidence"
+                }
+                .into(),
+            );
+        }
 
         if self.log_dir.is_dir() {
             match receipt::publish(&self.receipt_path, &self.receipt) {
@@ -925,5 +1530,278 @@ impl Run<'_> {
             self.console
                 .line(format!("        ... and {} more", names.len() - LIMIT));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test(name: &str, command: &str) -> catalog::CatalogTest {
+        catalog::CatalogTest {
+            name: name.into(),
+            command: vec![command.into()],
+            build_target: None,
+            labels: Vec::new(),
+            disabled: false,
+        }
+    }
+
+    #[test]
+    fn an_unprotected_local_cache_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = dir.path().join("CMakeCache.txt");
+        for (contents, refused) in [
+            ("EXOSNAP_USE_SCCACHE:BOOL=ON\n", true),
+            ("EXOSNAP_USE_SCCACHE:BOOL=OFF\n", false),
+            (
+                "EXOSNAP_COMPILER_LAUNCHER:STRING=C:/tools/sccache.exe\n",
+                true,
+            ),
+            (
+                "CMAKE_CXX_COMPILER_LAUNCHER:STRING=C:/tools/sccache.exe\n",
+                true,
+            ),
+            ("EXOSNAP_COMPILER_LAUNCHER:STRING=\n", false),
+        ] {
+            std::fs::write(&cache, contents).unwrap();
+            assert_eq!(shared_cache_reason(&cache, "Debug").is_some(), refused);
+        }
+    }
+
+    #[test]
+    fn cache_protection_requires_the_generated_launcher() {
+        for (manifest, binding, generator) in [
+            ("CMakeFiles/rules.ninja", "command", "Ninja"),
+            ("build.ninja", "LAUNCHER", "Ninja"),
+            (
+                "CMakeFiles/impl-Release.ninja",
+                "LAUNCHER",
+                "Ninja Multi-Config",
+            ),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let cache = dir.path().join("CMakeCache.txt");
+            let manifest = dir.path().join(manifest);
+            std::fs::create_dir_all(manifest.parent().unwrap()).unwrap();
+            for (protection, launcher) in [
+                (
+                    "EXOSNAP_SCCACHE_ISOLATED:BOOL=ON",
+                    "cmake -E env SCCACHE_DIR=cache SCCACHE_SERVER_PORT=41000 sccache",
+                ),
+                (
+                    "EXOSNAP_SCCACHE_SCOPED:INTERNAL=ON",
+                    "cmake -E env SCCACHE_C_CUSTOM_CACHE_BUSTER=exosnap-msvc-ninja-v1-hash sccache",
+                ),
+            ] {
+                let configured = format!(
+                    "EXOSNAP_USE_SCCACHE:BOOL=TRUE\nCMAKE_GENERATOR:INTERNAL={generator}\n{protection}\n"
+                );
+                std::fs::write(&cache, &configured).unwrap();
+                if generator == "Ninja Multi-Config" {
+                    std::fs::write(
+                        dir.path().join("CMakeFiles/impl-Debug.ninja"),
+                        format!("  {binding} = {launcher} cl.exe"),
+                    )
+                    .unwrap();
+                }
+                std::fs::write(&manifest, format!("  {binding} = sccache cl.exe")).unwrap();
+                assert!(shared_cache_reason(&cache, "Release").is_some());
+                std::fs::write(&manifest, format!("  {binding} = {launcher} cl.exe")).unwrap();
+                assert!(shared_cache_reason(&cache, "Release").is_none());
+                for override_name in ["EXOSNAP_COMPILER_LAUNCHER", "CMAKE_C_COMPILER_LAUNCHER"] {
+                    std::fs::write(
+                        &cache,
+                        format!("{configured}{override_name}:STRING=C:/tools/sccache.exe\n"),
+                    )
+                    .unwrap();
+                    assert!(shared_cache_reason(&cache, "Release").is_some());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_cleared_compiler_launcher_keeps_the_cache_history() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = dir.path().join("CMakeCache.txt");
+        // Built through EXOSNAP_COMPILER_LAUNCHER, so no EXOSNAP_SCCACHE_EXE was
+        // ever written; the launcher is cleared afterwards.
+        std::fs::write(
+            &cache,
+            "EXOSNAP_USE_SCCACHE:BOOL=OFF\nEXOSNAP_COMPILER_LAUNCHER:STRING=\n\
+             EXOSNAP_SCCACHE_HISTORY:INTERNAL=compiler launcher C:/tools/sccache.exe\n",
+        )
+        .unwrap();
+        assert!(configured_with_sccache_before(&cache));
+        assert!(shared_cache_reason(&cache, "Debug").is_none());
+        // Not isolated, so the pre-build refusal for a tree with cache history
+        // has to catch it; the dependency scan would not run otherwise.
+        assert!(!protected_cache_configuration(&cache, "Debug"));
+    }
+
+    #[test]
+    fn a_deeply_nested_foreign_checkout_is_still_recognized() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        let build = repo.join("build/windows-x64-ninja-debug");
+        std::fs::create_dir_all(&build).unwrap();
+        // Twelve levels between the producer checkout root and its header, far
+        // beyond a fixed ancestor budget.
+        let mut deep = dir.path().join("producer");
+        std::fs::create_dir_all(&deep).unwrap();
+        std::fs::write(deep.join(".git"), "gitdir: elsewhere\n").unwrap();
+        for level in 0..12 {
+            deep = deep.join(format!("level{level}"));
+        }
+        std::fs::create_dir_all(&deep).unwrap();
+        std::fs::write(deep.join("header.h"), "").unwrap();
+        let text = format!("a.obj: #deps 1\n    {}\n", deep.join("header.h").display());
+        let found = foreign_dependencies(&text, &build, &repo);
+        assert_eq!(found.len(), 1, "{found:?}");
+    }
+
+    #[test]
+    fn a_shared_launcher_configured_before_is_still_recorded() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = dir.path().join("CMakeCache.txt");
+        std::fs::write(
+            &cache,
+            "EXOSNAP_USE_SCCACHE:BOOL=OFF\nEXOSNAP_SCCACHE_EXE:FILEPATH=C:/tools/sccache.exe\n",
+        )
+        .unwrap();
+        assert!(configured_with_sccache_before(&cache));
+        std::fs::write(
+            &cache,
+            "EXOSNAP_USE_SCCACHE:BOOL=OFF\nEXOSNAP_SCCACHE_EXE:FILEPATH=EXOSNAP_SCCACHE_EXE-NOTFOUND\n",
+        )
+        .unwrap();
+        assert!(!configured_with_sccache_before(&cache));
+    }
+
+    #[test]
+    fn a_dependency_outside_the_checkout_is_only_foreign_when_it_is_another_checkout() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        let build = repo.join("build/windows-x64-ninja-debug");
+        std::fs::create_dir_all(build.join("../../libs/engine")).unwrap();
+        std::fs::create_dir_all(&build).unwrap();
+        std::fs::write(repo.join("libs/engine/local.h"), "").unwrap();
+
+        let foreign = dir.path().join("other");
+        std::fs::create_dir_all(foreign.join("libs/engine")).unwrap();
+        std::fs::write(foreign.join(".git"), "gitdir: elsewhere\n").unwrap();
+        std::fs::write(foreign.join("libs/engine/foreign.h"), "").unwrap();
+
+        let toolchain = dir.path().join("Qt/include");
+        std::fs::create_dir_all(&toolchain).unwrap();
+        std::fs::write(toolchain.join("qstring.h"), "").unwrap();
+
+        let text = format!(
+            "a.obj: #deps 4\n    ../../libs/engine/local.h\n    {} \n    {}\n    {}\n",
+            foreign.join("libs/engine/foreign.h").display(),
+            toolchain.join("qstring.h").display(),
+            dir.path().join("retired/header.h").display(),
+        );
+        let found = foreign_dependencies(&text, &build, &repo);
+        assert_eq!(found.len(), 2, "{found:?}");
+        assert!(found.iter().any(|path| path.contains("foreign.h")));
+        assert!(found.iter().any(|path| path.contains("retired")));
+    }
+
+    #[test]
+    fn a_recorded_foreign_worktree_dependency_is_refused() {
+        // Shape taken from a real Debug tree whose cache was populated by a
+        // sibling worktree: every dependency of the object named the producer.
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        let build = repo.join(".worktrees/consumer/build/windows-x64-ninja-debug");
+        let producer = repo.join(".worktrees/producer");
+        std::fs::create_dir_all(&build).unwrap();
+        std::fs::create_dir_all(producer.join("libs/update/include")).unwrap();
+        std::fs::create_dir_all(producer.join(".git")).unwrap();
+        std::fs::write(producer.join("libs/update/include/ed25519_verify.h"), "").unwrap();
+        let text = "libs/update/CMakeFiles/exosnap_update.dir/src/ed25519_verify.cpp.obj: #deps 1\n    ../../../producer/libs/update/include/ed25519_verify.h\n";
+        let found = foreign_dependencies(text, &build, &repo.join(".worktrees/consumer"));
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(found[0].contains("producer"));
+    }
+
+    #[test]
+    fn the_primary_checkout_rejects_dependencies_in_its_linked_worktree_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        let build = repo.join("build/windows-x64-ninja-debug");
+        let header = ".worktrees/producer/libs/header.h";
+        let text = format!("a.obj: #deps 1\n    ../../{header}\n");
+        assert_eq!(foreign_dependencies(&text, &build, repo).len(), 1);
+        std::fs::create_dir_all(repo.join(".worktrees/producer/libs")).unwrap();
+        std::fs::write(repo.join(header), "").unwrap();
+        assert_eq!(foreign_dependencies(&text, &build, repo).len(), 1);
+    }
+
+    #[test]
+    fn a_relative_dependency_inside_the_checkout_is_not_foreign() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        let build = repo.join("build/windows-x64-ninja-debug");
+        std::fs::create_dir_all(repo.join("libs")).unwrap();
+        std::fs::create_dir_all(&build).unwrap();
+        std::fs::write(repo.join("libs/a.h"), "").unwrap();
+        let text = "a.obj: #deps 1\n    ../../libs/a.h\n";
+        assert!(foreign_dependencies(text, &build, &repo).is_empty());
+        assert_eq!(
+            normalize_lexically(&build.join("../../libs/a.h")),
+            repo.join("libs/a.h")
+        );
+    }
+
+    #[test]
+    fn direct_targets_are_build_tree_executables_in_ninja_spelling() {
+        let root = Path::new(r"C:\repo\build");
+        let targets = direct_build_targets(
+            root,
+            &[
+                test("a", r"C:\repo\build\app\a.exe"),
+                test("b", r"C:\repo\build\libs\b.exe"),
+                test("a-again", r"C:\repo\build\app\a.exe"),
+            ],
+        )
+        .unwrap();
+        assert_eq!(targets, ["app/a.exe", "libs/b.exe"]);
+    }
+
+    #[test]
+    fn a_selected_test_outside_the_build_tree_refuses_targeting() {
+        let root = Path::new(r"C:\repo\build");
+        let error =
+            direct_build_targets(root, &[test("wrapper", r"C:\elsewhere\python.exe")]).unwrap_err();
+        assert!(error.contains("wrapper"), "{error}");
+    }
+
+    #[test]
+    fn disabled_tests_do_not_require_targets() {
+        let root = Path::new(r"C:\repo\build");
+        let mut disabled = test("off", r"C:\elsewhere\tool.exe");
+        disabled.disabled = true;
+        assert!(direct_build_targets(root, &[disabled]).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_command_that_appears_after_the_build_is_not_a_changed_selection() {
+        let mut before = test("engine.a", "");
+        before.command.clear();
+        let after = test("engine.a", r"C:\repo\build\libs\a.exe");
+        assert!(same_registered_selection(&[before], &[after]));
+    }
+
+    #[test]
+    fn disappearing_or_disabled_tests_are_a_changed_selection() {
+        let one = vec![test("engine.a", "")];
+        let two = vec![test("engine.a", ""), test("engine.b", "")];
+        assert!(!same_registered_selection(&one, &two));
+        let mut disabled = vec![test("engine.a", "")];
+        disabled[0].disabled = true;
+        assert!(!same_registered_selection(&one, &disabled));
     }
 }

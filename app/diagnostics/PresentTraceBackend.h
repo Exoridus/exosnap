@@ -12,7 +12,11 @@
 
 #include <cstdint>
 #include <memory>
+#include <optional>
+#include <string>
 #include <vector>
+
+struct _GUID;
 
 namespace exosnap::diagnostics {
 
@@ -94,11 +98,20 @@ class IPresentTraceBackend {
     // Everything decoded since the last call, oldest first. Called from the reader
     // side; the real implementation is thread-safe against Consume().
     [[nodiscard]] virtual std::vector<TracePresentEvent> Drain() = 0;
+
+    // System-wide consumer-classified incomplete presents since last drain.
+    // Not a per-process frame-drop or complete ETW packet-loss metric.
+    // Nullopt means the backend cannot measure this, not zero losses.
+    [[nodiscard]] virtual std::optional<uint64_t> DrainLostPresentCount() {
+        return std::nullopt;
+    }
 };
 
 // The one real backend, or nullptr when the vendored PresentMon consumer is not part
 // of this build. A null backend makes PresentMonEtwSession::Start() return false and
 // everything downstream report unavailable -- truthfully, and with no second code path.
 [[nodiscard]] std::shared_ptr<IPresentTraceBackend> MakePresentTraceBackend();
+[[nodiscard]] std::shared_ptr<IPresentTraceBackend> MakeNamedPresentTraceBackend(std::wstring session_name,
+                                                                                 const _GUID& session_id);
 
 } // namespace exosnap::diagnostics

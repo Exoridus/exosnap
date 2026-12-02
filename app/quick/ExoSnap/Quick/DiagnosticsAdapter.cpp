@@ -27,7 +27,7 @@ namespace exosnap::quick {
 namespace {
 
 QString Text(const std::string& value) {
-    return QString::fromStdString(value);
+    return QCoreApplication::translate("Diagnostics", value.c_str());
 }
 
 QString Key(std::string_view value) {
@@ -157,7 +157,8 @@ SessionLedgerRow LedgerRow(const diagnostics::LedgerEntry& entry, double now_s, 
     row.lastSeenText =
         live ? DurationText(now_s - entry.last_seen_s) + QStringLiteral(" ago") : clock(entry.last_seen_s);
     row.worstText = entry.worst.has_value() ? Measured(*entry.worst, entry.unit) : Text(entry.worst_text);
-    row.budgetText = entry.budget.has_value() ? Measured(*entry.budget, entry.unit) : QStringLiteral("no budget");
+    row.budgetText = entry.budget.has_value() ? Measured(*entry.budget, entry.unit)
+                                              : QCoreApplication::translate("DiagnosticsAdapter", "no budget");
     // An open occurrence has no length yet, so a live entry is timed from the
     // start of the stretch it is still in rather than from a total that excludes it.
     double active_s = entry.total_active_s;
@@ -195,11 +196,14 @@ constexpr std::size_t kSeriesLength = 60;
 
 } // namespace
 
-DiagnosticsAdapter::DiagnosticsAdapter(QObject* parent)
-    : QObject(parent), bundle_service_(std::make_unique<SupportBundleService>()) {
+DiagnosticsAdapter::DiagnosticsAdapter(QObject* parent) : DiagnosticsAdapter(diagnostics::RunDiagnosticsProbe, parent) {
+}
+
+DiagnosticsAdapter::DiagnosticsAdapter(OutputProbe probe, QObject* parent)
+    : QObject(parent), bundle_service_(std::make_unique<SupportBundleService>()), output_probe_(std::move(probe)) {
     controller_.SetDisplayFacts(PrimaryDisplayFacts());
 
-    self_test_status_ = QStringLiteral("Status: Not run");
+    self_test_status_ = QCoreApplication::translate("DiagnosticsAdapter", "Status: Not run");
 
     live_probe_timer_.setInterval(kLiveProbeIntervalMs);
     connect(&live_probe_timer_, &QTimer::timeout, this, [this]() {
@@ -216,9 +220,10 @@ DiagnosticsAdapter::DiagnosticsAdapter(QObject* parent)
     });
     connect(bundle_service_.get(), &SupportBundleService::finished, this, [this](bool ok, const QString& message) {
         emit bundleFinished(ok, message);
-        diagnostics::AppLog::info(QStringLiteral("diagnostics"),
-                                  ok ? QStringLiteral("Support bundle written")
-                                     : QStringLiteral("Support bundle failed: %1").arg(message));
+        diagnostics::AppLog::info(
+            QStringLiteral("diagnostics"),
+            ok ? QCoreApplication::translate("DiagnosticsAdapter", "Support bundle written")
+               : QCoreApplication::translate("DiagnosticsAdapter", "Support bundle failed: %1").arg(message));
     });
 
     // One probe at a time: probeInFlight already rejects overlapping requests,
@@ -254,7 +259,7 @@ QString DiagnosticsAdapter::verdictHeadline() const {
 QString DiagnosticsAdapter::verdictSubline() const {
     if (paused() && verdict_state_ == diagnostics::VerdictState::Ready)
         return tr("No recording-impacting problems observed up to pause.");
-    return checking_ ? QStringLiteral("Check in progress.") : verdict_subline_;
+    return checking_ ? QCoreApplication::translate("DiagnosticsAdapter", "Check in progress.") : verdict_subline_;
 }
 
 int DiagnosticsAdapter::blockerCount() const noexcept {
@@ -271,17 +276,19 @@ QString DiagnosticsAdapter::lastCheckText() const {
     // While recording the band reports the session, so its stamp says since when
     // and at what rate rather than when the readiness probe last ran.
     if (recording_) {
-        return session_start_.isValid() ? QStringLiteral("Recording since %1 \xc2\xb7 live 5x/s")
-                                              .arg(session_start_.toString(QStringLiteral("hh:mm")))
-                                        : QStringLiteral("Recording \xc2\xb7 live 5x/s");
+        return session_start_.isValid()
+                   ? QCoreApplication::translate("DiagnosticsAdapter", "Recording since %1 \xc2\xb7 live 5x/s")
+                         .arg(session_start_.toString(QStringLiteral("hh:mm")))
+                   : QCoreApplication::translate("DiagnosticsAdapter", "Recording \xc2\xb7 live 5x/s");
     }
     if (probe_in_flight_)
         return QStringLiteral("Checking\xe2\x80\xa6");
     if (!last_check_at_.isValid())
-        return QStringLiteral("Not checked yet");
+        return QCoreApplication::translate("DiagnosticsAdapter", "Not checked yet");
     // The page has no Run check button any more, so the stamp is where the
     // recheck policy is stated: nobody has to ask whether this is stale.
-    return QStringLiteral("Checked %1 \xc2\xb7 rechecks every 10 s and on every settings change")
+    return QCoreApplication::translate("DiagnosticsAdapter",
+                                       "Checked %1 \xc2\xb7 rechecks every 10 s and on every settings change")
         .arg(last_check_at_.toString(QStringLiteral("hh:mm")));
 }
 
@@ -333,6 +340,8 @@ void DiagnosticsAdapter::setInDepthEnabledFromUi(bool enabled) {
     if (in_depth_enabled_ == enabled || !inDepthAvailable())
         return;
     emit inDepthToggled(enabled);
+    if (enabled)
+        emit privilegedDiagnosticsToggled(true);
 }
 
 QString DiagnosticsAdapter::inDepthStateText() const {
@@ -342,11 +351,26 @@ QString DiagnosticsAdapter::inDepthStateText() const {
 }
 
 bool DiagnosticsAdapter::inDepthAvailable() const noexcept {
-    return true;
+    return privileged_state_ != diagnostics::PrivilegedDiagnosticsState::Stopping;
 }
 
 QString DiagnosticsAdapter::presentProviderState() const {
     return QString::fromLatin1(diagnostics::PresentProviderStateKey(present_provider_state_));
+}
+
+bool DiagnosticsAdapter::trendPlotsVisible() const noexcept {
+    return trend_plots_visible_;
+}
+
+void DiagnosticsAdapter::setTrendPlotsVisible(bool visible) {
+    if (trend_plots_visible_ == visible)
+        return;
+    trend_plots_visible_ = visible;
+    if (!visible && !series_.empty()) {
+        resetSeries();
+        refreshLiveTiles();
+    }
+    emit trendPlotsVisibleChanged();
 }
 
 QVariantList DiagnosticsAdapter::measurementSources() const {
@@ -414,12 +438,38 @@ QVariantList DiagnosticsAdapter::measurementSources() const {
     // failure of the recording and never turns into a zero reading.
     if (!in_depth_enabled_)
         add(tr("DPC / ISR"), tr("Not requested"), QStringLiteral("idle"));
-    else if (!elevated())
-        add(tr("DPC / ISR"), tr("Not running - elevated kernel trace required"), QStringLiteral("unavailable"));
     else if (dpc_reading_.has_value() && dpc_reading_->available)
         add(tr("DPC / ISR"), tr("Measuring"), QStringLiteral("measuring"));
-    else
-        add(tr("DPC / ISR"), tr("Unavailable - kernel trace not running"), QStringLiteral("unavailable"));
+    else {
+        using diagnostics::PrivilegedDiagnosticsState;
+        switch (privileged_state_) {
+        case PrivilegedDiagnosticsState::Starting:
+            add(tr("DPC / ISR"), tr("Starting"), QStringLiteral("partial"));
+            break;
+        case PrivilegedDiagnosticsState::Running:
+            if (privileged_kernel_trace_open_)
+                add(tr("DPC / ISR"), tr("Waiting for kernel trace data"), QStringLiteral("partial"));
+            else
+                add(tr("DPC / ISR"), tr("Unavailable - kernel trace not running"), QStringLiteral("unavailable"));
+            break;
+        case PrivilegedDiagnosticsState::Missing:
+            add(tr("DPC / ISR"), tr("Requires a verified ExoSnap package in a protected folder"),
+                QStringLiteral("unavailable"));
+            break;
+        case PrivilegedDiagnosticsState::Declined:
+            add(tr("DPC / ISR"), tr("Administrator approval declined"), QStringLiteral("unavailable"));
+            break;
+        case PrivilegedDiagnosticsState::Failed:
+            add(tr("DPC / ISR"), tr("Diagnostics companion stopped or incompatible"), QStringLiteral("unavailable"));
+            break;
+        case PrivilegedDiagnosticsState::Stopping:
+            add(tr("DPC / ISR"), tr("Stopping"), QStringLiteral("partial"));
+            break;
+        case PrivilegedDiagnosticsState::Idle:
+            add(tr("DPC / ISR"), tr("Privileged diagnostics off"), QStringLiteral("idle"));
+            break;
+        }
+    }
 
     return rows;
 }
@@ -437,14 +487,12 @@ void DiagnosticsAdapter::refreshLiveTiles() {
     diagnostics::LiveTileInputs inputs{snapshot, controller_.ledger()};
     // Engine and unprivileged evidence remain available without optional ETW traces.
     inputs.in_depth = in_depth_enabled_;
-    inputs.present = present_sample_;
     inputs.dpc = dpc_reading_;
     inputs.gpu_exec_p99_ms = snapshot.compositor.gpu_exec_p99_ms;
     const auto& probe = controller_.probeResult();
     const auto now = std::chrono::steady_clock::now();
-    if (inputs.present && inputs.present->metadata.observed_at != std::chrono::steady_clock::time_point{} &&
-        !inputs.present->metadata.Fresh(now))
-        inputs.present.reset();
+    if (const auto* present = controller_.currentPresentSample(now))
+        inputs.present = *present;
     if (inputs.dpc && inputs.dpc->metadata.observed_at != std::chrono::steady_clock::time_point{} &&
         !inputs.dpc->metadata.Fresh(now))
         inputs.dpc.reset();
@@ -512,10 +560,8 @@ void DiagnosticsAdapter::appendSeriesSamples(const exosnap::engine::RecordingDia
     };
 
     push("framePacing", snapshot.capture.actual_fps);
-    if (snapshot.video_encoder.frames_encoded > 0) {
+    if (snapshot.video_encoder.timing_availability == exosnap::engine::MetricAvailability::Available)
         push("encoder", snapshot.video_encoder.p99_ms);
-        encoder_session_worst_p99_ms_ = std::max(encoder_session_worst_p99_ms_, snapshot.video_encoder.p99_ms);
-    }
     // Only a measured drift is plotted: a zero here would draw perfect sync on a
     // recording whose drift nobody measured.
     if (snapshot.av_drift_availability == exosnap::engine::MetricAvailability::Available)
@@ -664,8 +710,11 @@ void DiagnosticsAdapter::createSupportBundle(const QUrl& destination) {
     context.launch_session_id = diagnostics::AppLog::sessionId();
     context.created_at = QDateTime::currentDateTime().toString(Qt::ISODate);
     QString settings_text;
-    for (const auto& row : controller_.configRows())
-        settings_text += QStringLiteral("%1: %2\n").arg(Text(row.label), Text(row.value));
+    for (const auto& row : controller_.configRows()) {
+        const auto label = Key(row.label);
+        if (diagnostics::IsExportableSetting(label))
+            settings_text += QStringLiteral("%1: %2\n").arg(label, Text(row.value));
+    }
     context.settings_summary = settings_text;
 
     bundle_service_->createAsync(path, std::move(context), caps_);
@@ -694,12 +743,17 @@ void DiagnosticsAdapter::openLastSessionFolder() {
 // ── Host-side input ─────────────────────────────────────────────────────────────
 
 void DiagnosticsAdapter::setDiagnosticConfig(diagnostics::DiagnosticsController::Config config) {
+    const bool output_changed = config.output_folder != controller_.outputFolder();
+    if (output_changed) {
+        ++output_revision_;
+        last_check_at_ = {};
+    }
     controller_.SetConfig(std::move(config));
     refreshSnapshot();
     refreshPipeline();
     emit environmentChanged();
-    // The config carries a new output folder, so the cached probe facts no longer
-    // describe the right volume; re-probe unless one is already running.
+    if (output_changed)
+        emit lastCheckChanged();
     if (!probe_in_flight_)
         startProbe(!probed_);
 }
@@ -728,6 +782,7 @@ void DiagnosticsAdapter::setCaptureTargetAdapter(diagnostics::RecommendationEngi
 
 void DiagnosticsAdapter::setPresentAttributionPid(unsigned long pid) {
     controller_.SetPresentAttributionPid(pid);
+    refreshLiveTiles();
 }
 
 void DiagnosticsAdapter::setSavedDisplayUnresolved(bool unresolved, const std::string& label) {
@@ -758,6 +813,16 @@ void DiagnosticsAdapter::setElevated(bool elevated) {
     emit changed();
 }
 
+void DiagnosticsAdapter::setPrivilegedDiagnosticsState(diagnostics::PrivilegedDiagnosticsState state,
+                                                       bool kernel_trace_open) {
+    if (privileged_state_ == state && privileged_kernel_trace_open_ == kernel_trace_open)
+        return;
+    privileged_state_ = state;
+    privileged_kernel_trace_open_ = kernel_trace_open;
+    emit inDepthChanged();
+    refreshSnapshot();
+}
+
 void DiagnosticsAdapter::setPresentProviderState(diagnostics::PresentProviderState state) {
     if (present_provider_state_ == state)
         return;
@@ -769,6 +834,8 @@ void DiagnosticsAdapter::setInDepthEnabled(bool enabled) {
     if (in_depth_enabled_ == enabled)
         return;
     in_depth_enabled_ = enabled;
+    if (!enabled)
+        controller_.SetPresentSample(std::nullopt);
     emit inDepthChanged();
     refreshLiveTiles();
     emit changed();
@@ -790,7 +857,6 @@ void DiagnosticsAdapter::setDpcLatencyProvider(diagnostics::IDpcLatencyProvider*
 }
 
 void DiagnosticsAdapter::setPresentSample(std::optional<diagnostics::PresentSample> sample) {
-    present_sample_ = sample;
     controller_.SetPresentSample(std::move(sample));
 }
 
@@ -833,8 +899,12 @@ void DiagnosticsAdapter::applyLiveDiagnostics(const exosnap::engine::RecordingDi
             session_start_ =
                 QDateTime::currentDateTime().addMSecs(-static_cast<qint64>(snapshot.elapsed_seconds * 1000.0));
         }
-        if (!paused())
-            appendSeriesSamples(snapshot);
+        if (!paused()) {
+            if (snapshot.video_encoder.timing_availability == exosnap::engine::MetricAvailability::Available)
+                encoder_session_worst_p99_ms_ = std::max(encoder_session_worst_p99_ms_, snapshot.video_encoder.p99_ms);
+            if (trend_plots_visible_)
+                appendSeriesSamples(snapshot);
+        }
     }
 
     const bool left_recording = recording_ && !live;
@@ -888,7 +958,7 @@ void DiagnosticsAdapter::requestSettingsNavigation() {
 }
 
 void DiagnosticsAdapter::applyProbeResultForTest(diagnostics::DiagnosticsController::ProbeResult probe) {
-    applyProbe(std::move(probe), true);
+    applyProbe(std::move(probe), true, output_revision_);
 }
 
 const diagnostics::DiagnosticsController& DiagnosticsAdapter::controller() const noexcept {
@@ -916,7 +986,9 @@ void DiagnosticsAdapter::startProbe(bool run_self_test) {
 
     const exosnap::engine::RecordingDiagnosticsSnapshot& live = controller_.liveSnapshot();
     diagnostics::DiagnosticsProbeRequest request;
-    request.output_folder = std::filesystem::path(controller_.outputFolder());
+    // Controller carries UTF-8; reconstruct the Win32 native path through
+    // Unicode instead of interpreting bytes through the active ANSI codepage.
+    request.output_folder = std::filesystem::path(QString::fromStdString(controller_.outputFolder()).toStdWString());
     request.run_self_test = run_self_test;
     // The engine publishes one LUID per pipeline role; dedupe them into unique
     // physical polling targets so a single-GPU session reads NVML and DXGI once.
@@ -933,25 +1005,29 @@ void DiagnosticsAdapter::startProbe(bool run_self_test) {
     // thread. Results are marshalled back through the application object, so the
     // QPointer check happens on the thread that would destroy this adapter.
     QPointer<DiagnosticsAdapter> guard(this);
-    probe_pool_.start([guard, request, run_self_test]() {
-        diagnostics::DiagnosticsController::ProbeResult probe = diagnostics::RunDiagnosticsProbe(request);
+    probe_pool_.start([guard, request, run_self_test, run_probe = output_probe_, output_revision = output_revision_]() {
+        diagnostics::DiagnosticsController::ProbeResult probe = run_probe(request);
         QMetaObject::invokeMethod(
             QCoreApplication::instance(),
-            [guard, probe = std::move(probe), run_self_test]() mutable {
+            [guard, probe = std::move(probe), run_self_test, output_revision]() mutable {
                 if (guard)
-                    guard->applyProbe(std::move(probe), run_self_test);
+                    guard->applyProbe(std::move(probe), run_self_test, output_revision);
             },
             Qt::QueuedConnection);
     });
 }
 
-void DiagnosticsAdapter::applyProbe(diagnostics::DiagnosticsController::ProbeResult probe, bool from_manual_check) {
+void DiagnosticsAdapter::applyProbe(diagnostics::DiagnosticsController::ProbeResult probe, bool from_manual_check,
+                                    uint64_t output_revision) {
     probe_in_flight_ = false;
+    if (output_revision != output_revision_) {
+        startProbe(from_manual_check || !probed_);
+        return;
+    }
     probed_ = true;
     controller_.SetProbeResult(std::move(probe));
-    setChecking(false);
-
     last_check_at_ = QDateTime::currentDateTime();
+    setChecking(false);
     emit lastCheckChanged();
 
     if (from_manual_check)
@@ -1159,4 +1235,18 @@ void DiagnosticsAdapter::updateLiveProbeTimer() {
         live_probe_timer_.stop();
 }
 
+void DiagnosticsAdapter::setAudioResources(QVariantMap resources) {
+    resources.insert(QStringLiteral("clipJobs"), clip_resources_);
+    if (audio_resources_ == resources)
+        return;
+    audio_resources_ = std::move(resources);
+    emit audioResourcesChanged();
+}
+void DiagnosticsAdapter::setClipResources(QVariantList jobs) {
+    if (clip_resources_ == jobs)
+        return;
+    clip_resources_ = std::move(jobs);
+    audio_resources_.insert(QStringLiteral("clipJobs"), clip_resources_);
+    emit audioResourcesChanged();
+}
 } // namespace exosnap::quick

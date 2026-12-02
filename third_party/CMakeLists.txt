@@ -249,11 +249,18 @@ _exosnap_install_license("RNNoise ${_rnnoise_model_hash}"
 # --- libebml release-1.4.5 (LGPL 2.1) ---
 # OVERRIDE_FIND_PACKAGE redirects libmatroska's find_package(EBML) here so
 # it uses the FetchContent-built target rather than a system installation.
+set(ebml_patch "${CMAKE_CURRENT_SOURCE_DIR}/patches/libebml-ownership.patch")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${ebml_patch}")
+file(SHA256 "${ebml_patch}" ebml_patch_sha256)
 FetchContent_Declare(
   EBML
   GIT_REPOSITORY https://github.com/Matroska-Org/libebml.git
   GIT_TAG        1878e784321673561039a6a37076b2736f4dc98f # tag release-1.4.5
   OVERRIDE_FIND_PACKAGE
+  PATCH_COMMAND cargo run --quiet --locked
+      --manifest-path "${PROJECT_SOURCE_DIR}/tools/Cargo.toml" -p exo-dev --
+      apply-dependency-patch --source <SOURCE_DIR> --patch "${ebml_patch}"
+      --patch-sha256 "${ebml_patch_sha256}"
 )
 set(EBML_BUILD_SHARED_LIBS OFF CACHE INTERNAL "")
 FetchContent_MakeAvailable(EBML)
@@ -332,11 +339,25 @@ endif()
 # In-process ETW consumer subset (PresentData/ only — NOT the tool repo's main()s).
 # Pinned to a fixed release tag (never a rolling latest — BtbN-pin lesson).
 if(EXOSNAP_WITH_PRESENTMON)
+    set(presentmon_patch "${CMAKE_CURRENT_SOURCE_DIR}/patches/presentmon-clang.patch")
+    set(presentmon_session_patch "${CMAKE_CURRENT_SOURCE_DIR}/patches/presentmon-session-guid.patch")
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${presentmon_patch}" "${presentmon_session_patch}")
+    file(SHA256 "${presentmon_patch}" presentmon_patch_sha256)
+    file(SHA256 "${presentmon_session_patch}" presentmon_session_patch_sha256)
     FetchContent_Declare(
         presentmon
         GIT_REPOSITORY https://github.com/GameTechDev/PresentMon.git
         GIT_TAG        2ce1158783e570539119f577d894252b395cadca   # == v1.10.0 (pinned by SHA).
         GIT_SHALLOW    TRUE
+        # Qualify enum types hidden by descriptor members for standard C++ lookup.
+        PATCH_COMMAND cargo run --quiet --locked
+            --manifest-path "${PROJECT_SOURCE_DIR}/tools/Cargo.toml" -p exo-dev --
+            apply-dependency-patch --source <SOURCE_DIR> --patch "${presentmon_patch}"
+            --patch-sha256 "${presentmon_patch_sha256}"
+        COMMAND cargo run --quiet --locked
+            --manifest-path "${PROJECT_SOURCE_DIR}/tools/Cargo.toml" -p exo-dev --
+            apply-dependency-patch --source <SOURCE_DIR> --patch "${presentmon_session_patch}"
+            --patch-sha256 "${presentmon_session_patch_sha256}"
     )
     FetchContent_MakeAvailable(presentmon)
 
@@ -368,9 +389,48 @@ if(EXOSNAP_WITH_PRESENTMON)
     # PresentData consumes ETW/TDH directly.
     target_link_libraries(presentmon_consumer PUBLIC tdh advapi32)
     add_library(PresentMon::consumer ALIAS presentmon_consumer)
+    add_library(presentmon_consumer_privileged STATIC EXCLUDE_FROM_ALL ${_presentmon_consumer_sources})
+    foreach(_property IN ITEMS INCLUDE_DIRECTORIES COMPILE_OPTIONS COMPILE_DEFINITIONS)
+        get_target_property(_value presentmon_consumer ${_property})
+        set_target_properties(presentmon_consumer_privileged PROPERTIES ${_property} "${_value}")
+    endforeach()
+    target_link_libraries(presentmon_consumer_privileged PUBLIC tdh advapi32)
+    set_target_properties(presentmon_consumer_privileged PROPERTIES
+        MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
     _exosnap_install_license("PresentMon (MIT)"
         "${presentmon_SOURCE_DIR}/LICENSE.txt" "presentmon.txt")
 endif()
+
+# ---- SDL3 gamepad runtime -------------------------------------------------
+FetchContent_Declare(
+  sdl3
+  URL           https://github.com/libsdl-org/SDL/releases/download/release-3.4.20/SDL3-devel-3.4.20-VC.zip
+  URL_HASH      SHA256=1EC3009655EE37B1F73E52B3B120ACC5AFD8ABAF9532F3303B1BF1DFE91B5969
+  DOWNLOAD_NAME SDL3-devel-3.4.20-VC.zip
+  DOWNLOAD_EXTRACT_TIMESTAMP TRUE
+)
+FetchContent_MakeAvailable(sdl3)
+add_library(exosnap_sdl3 SHARED IMPORTED GLOBAL)
+set_target_properties(exosnap_sdl3 PROPERTIES
+    IMPORTED_IMPLIB "${sdl3_SOURCE_DIR}/lib/x64/SDL3.lib"
+    IMPORTED_LOCATION "${sdl3_SOURCE_DIR}/lib/x64/SDL3.dll"
+    INTERFACE_INCLUDE_DIRECTORIES "${sdl3_SOURCE_DIR}/include"
+)
+add_library(SDL3::SDL3 ALIAS exosnap_sdl3)
+_exosnap_install_license("SDL3 3.4.20 (zlib)"
+    "${sdl3_SOURCE_DIR}/LICENSE.txt" "sdl3.txt")
+install(FILES "$<TARGET_FILE:SDL3::SDL3>" DESTINATION runtime)
+_exosnap_install_license("Gamepad artwork (CC0)"
+    "${PROJECT_SOURCE_DIR}/third_party/gamepad/xelu.txt" "gamepad-artwork.txt")
+_exosnap_install_license("Controller artwork (MIT)"
+    "${PROJECT_SOURCE_DIR}/app/assets/gamepad/controllers/LICENSE.txt" "gamepad-al2009man.txt")
+_exosnap_install_license("Controller artwork source credits"
+    "${PROJECT_SOURCE_DIR}/app/assets/gamepad/controllers/SOURCE-NOTICE.txt" "gamepad-al2009man-notice.txt")
+_exosnap_install_license("Controller 3D models (MIT, Larf)"
+    "${PROJECT_SOURCE_DIR}/app/assets/gamepad/controllers/LICENSE-models-larf.txt" "controller-models-larf.txt")
+_exosnap_install_license("Controller 3D model manifests (MIT, 3dco+)"
+    "${PROJECT_SOURCE_DIR}/app/assets/gamepad/controllers/LICENSE-models-3dco-plus.txt"
+    "controller-models-3dco-plus.txt")
 
 # ---------------------------------------------------------------------------
 # Vendored in-tree sources (libs/update/third_party) -- no FetchContent step,

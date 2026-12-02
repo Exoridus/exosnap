@@ -1,94 +1,36 @@
 #include "synthetic_session.h"
+#include "synthetic_audio_source.h"
 
 #include "audio_thread.h"
+#include "exosnap/engine/codec_types.h"
+#include "exosnap/engine/error_types.h"
+#include "exosnap/engine/packet_types.h"
+#include "exosnap/engine/pipeline_diagnostics.h"
+#include "exosnap/engine/session_stats.h"
+#include "matroska_stream_writer.h"
+#include "mux_queue.h"
 #include "mux_thread.h"
+#include "premux_state.h"
 #include "session_internal.h"
 #include "session_stats_collector.h"
+#include "synthetic_output_fault.h"
 
-#include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cstddef>
+#include <cstdint>
 #include <filesystem>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <system_error>
 #include <thread>
+#include <utility>
 #include <vector>
 
 namespace exosnap::engine::testutil {
 
 namespace {
-
-// Deterministic mock capture source: a fixed number of non-silent 48 kHz stereo
-// float packets. Reports when it is drained. (Lifted verbatim from
-// test_session_e2e_real_file.cpp so behaviour is identical.)
-class MockAudioCaptureSource : public IAudioCaptureSource {
-  public:
-    MockAudioCaptureSource(std::atomic<bool>* drained, size_t packet_count) : drained_(drained) {
-        packets_.resize(packet_count);
-        for (auto& p : packets_)
-            p.assign(static_cast<size_t>(kFramesPerPacket) * kChannels, 0.1f);
-    }
-
-    bool Init(std::string& out_error) override {
-        initialized_ = true;
-        out_error.clear();
-        return true;
-    }
-    uint32_t PendingFrameCount() override {
-        if (!initialized_ || acquired_)
-            return 0;
-        if (next_ < packets_.size())
-            return kFramesPerPacket;
-        if (drained_)
-            drained_->store(true);
-        return 0;
-    }
-    bool AcquireBuffer(RawAudioBuffer& out_buf, std::string& out_error) override {
-        out_buf = {};
-        if (!initialized_ || acquired_ || next_ >= packets_.size()) {
-            out_error.clear();
-            return false;
-        }
-        acquired_ = true;
-        out_buf.bytes = reinterpret_cast<const uint8_t*>(packets_[next_].data());
-        out_buf.num_frames = kFramesPerPacket;
-        out_buf.silent = false;
-        out_error.clear();
-        return true;
-    }
-    void ReleaseBuffer() override {
-        if (!acquired_)
-            return;
-        acquired_ = false;
-        ++next_;
-        if (next_ >= packets_.size() && drained_)
-            drained_->store(true);
-    }
-    uint32_t SampleRate() const override {
-        return kSampleRate;
-    }
-    uint32_t Channels() const override {
-        return kChannels;
-    }
-    AudioSampleFormat SampleFormat() const override {
-        return AudioSampleFormat::Float32;
-    }
-    const std::string& EndpointName() const override {
-        return endpoint_;
-    }
-    void Shutdown() override {
-    }
-
-  private:
-    static constexpr uint32_t kSampleRate = 48000;
-    static constexpr uint32_t kChannels = 2;
-    static constexpr uint32_t kFramesPerPacket = 960; // 20 ms
-
-    std::atomic<bool>* drained_ = nullptr;
-    bool initialized_ = false;
-    bool acquired_ = false;
-    size_t next_ = 0;
-    std::vector<std::vector<float>> packets_;
-    std::string endpoint_ = "SyntheticCapture";
-};
 
 std::vector<uint8_t> FakeH264AnnexbSpsPps() {
     return {0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0x00, 0x1F, 0xAC, 0xD9, 0x00, 0x00, 0x00, 0x01, 0x68, 0xCE, 0x3C, 0x80};
@@ -126,7 +68,7 @@ void SyntheticSession::SetDiagnosticsCallback(DiagnosticsCallback cb) {
 
 void SyntheticSession::RequestStop() {
     if (impl_ && impl_->state)
-        impl_->state->stop_requested.store(true);
+        impl_->state->RequestCleanStop();
 }
 
 SyntheticSessionResult SyntheticSession::Run() {
@@ -134,6 +76,27 @@ SyntheticSessionResult SyntheticSession::Run() {
     const SyntheticSessionConfig& cfg = impl_->cfg;
     auto state_ptr = impl_->state;
     SessionState& state = *state_ptr;
+    std::shared_ptr<SyntheticOutputFault> output_fault;
+    if (cfg.output_fault) {
+        output_fault = std::make_shared<SyntheticOutputFault>(*cfg.output_fault);
+        state.output_io_failure = [output_fault](OutputIoOperation operation) {
+            switch (operation) {
+            case OutputIoOperation::PayloadWrite:
+                return output_fault->Visit(SyntheticOutputFaultPoint::Payload);
+            case OutputIoOperation::ClusterWrite:
+                return output_fault->Visit(SyntheticOutputFaultPoint::Cluster);
+            case OutputIoOperation::TrailerWrite:
+                return output_fault->Visit(SyntheticOutputFaultPoint::Trailer);
+            case OutputIoOperation::CrtFlush:
+                return output_fault->Visit(SyntheticOutputFaultPoint::Flush);
+            case OutputIoOperation::Close:
+                return output_fault->Visit(SyntheticOutputFaultPoint::Close);
+            case OutputIoOperation::DurabilityFlush:
+                return output_fault->Visit(SyntheticOutputFaultPoint::Durability);
+            }
+            return false;
+        };
+    }
 
     state.config.output_path = cfg.output_path;
     state.config.container = Container::Matroska;
@@ -163,8 +126,8 @@ SyntheticSessionResult SyntheticSession::Run() {
     }
 
     const size_t audio_packets = static_cast<size_t>(cfg.target_seconds * 50.0); // 20 ms packets
-    std::atomic<bool> audio_drained{false};
-    auto source = std::make_unique<MockAudioCaptureSource>(&audio_drained, audio_packets);
+    auto audio_drained = std::make_shared<std::atomic<bool>>(false);
+    auto source = std::make_unique<SyntheticAudioSource>(audio_drained, audio_packets, cfg.realtime_pace);
     auto audio_thread = std::make_shared<AudioThread>(state_ptr, std::move(source), /*track_id=*/0);
     auto mux_thread = std::make_shared<MuxThread>(state_ptr);
 
@@ -176,15 +139,11 @@ SyntheticSessionResult SyntheticSession::Run() {
     std::thread video_feeder([&, state_ptr] {
         SessionState& st = *state_ptr;
         {
-            std::lock_guard lk(st.premux_mutex);
             if (is_h264) {
-                st.codec_private.h264_sps_pps = FakeH264AnnexbSpsPps();
-                st.codec_private.h264_ready = true;
+                st.premux.PublishVideo(VideoCodec::H264, FakeH264AnnexbSpsPps());
             } else {
-                st.codec_private.av1_codec_private = FakeAv1CodecPrivate();
-                st.codec_private.av1_ready = true;
+                st.premux.PublishVideo(VideoCodec::Av1, FakeAv1CodecPrivate());
             }
-            st.premux_cv.notify_all();
         }
 
         // A real 60 fps capture delivers frames slowly enough (~16 ms apart) that
@@ -194,40 +153,29 @@ SyntheticSessionResult SyntheticSession::Run() {
         // publishes its codec-private. Wait for audio readiness first (it is
         // independent of video and arrives within ms) so the pre-mux never overflows.
         {
-            std::unique_lock lk(st.premux_mutex);
-            st.premux_cv.wait_for(lk, std::chrono::seconds(15), [&] {
-                return st.codec_private.AudioAllReady(st.audio_track_count) || st.HasFailure() ||
-                       st.stop_requested.load();
-            });
+            st.premux.WaitAudioReady(st.audio_track_count, std::chrono::seconds(15),
+                                     [&] { return st.HasFailure() || st.stop_requested.load(); });
         }
 
         auto route_video = [&](EncodedVideoPacket&& pkt) -> bool {
-            std::unique_lock lk(st.premux_mutex);
-            const bool both_ready = st.codec_private.VideoReady(st.config.video_codec) &&
-                                    st.codec_private.AudioAllReady(st.audio_track_count);
-            if (!both_ready) {
-                if (st.video_premux.size() >= SessionState::kVideoPremuxLimit) {
-                    lk.unlock();
+            const auto route = st.premux.Route(pkt, st.config.video_codec, st.audio_track_count);
+            if (route != PremuxRoute::Mux) {
+                if (route == PremuxRoute::Full) {
                     st.RecordFailure(E_OUTOFMEMORY, ErrorPhase::Mux, "video pre-mux overflow (synthetic)");
                     return false;
                 }
-                st.video_premux.push_back(std::move(pkt));
                 return true;
             }
-            lk.unlock();
             MuxItem mi;
             mi.payload = std::move(pkt);
-            std::unique_lock mlk(st.mux_mutex);
-            const MuxQueueWait room = st.WaitForMuxQueueSpace(mlk);
+            const MuxQueueWait room = st.PushMuxItem(std::move(mi));
             if (room != MuxQueueWait::Ready) {
-                mlk.unlock();
                 // Mirrors the real producers: only a genuine timeout is backpressure.
                 if (room == MuxQueueWait::TimedOut) {
                     st.RecordFailure(E_OUTOFMEMORY, ErrorPhase::Mux, "mux queue overflow (synthetic)");
                 }
                 return false;
             }
-            st.PushMuxItemLocked(std::move(mi));
             return true;
         };
 
@@ -248,7 +196,7 @@ SyntheticSessionResult SyntheticSession::Run() {
                 break;
         }
 
-        while (!audio_drained.load() && !st.stop_requested.load())
+        while (!audio_drained->load() && !st.stop_requested.load())
             std::this_thread::yield();
         if (!st.stop_requested.load())
             st.RequestCleanStop();
@@ -256,10 +204,7 @@ SyntheticSessionResult SyntheticSession::Run() {
         // Even on an early cooperative stop we still enqueue EOS so the mux thread
         // finalizes what it has (an ordered stop). A "killed mid-recording" partial
         // is modelled by truncating the finalized file, not by abandoning threads.
-        MuxItem eos;
-        eos.payload = VideoEosSentinel{};
-        std::lock_guard lk(st.mux_mutex);
-        st.PushMuxItemLocked(std::move(eos));
+        st.mux_queue.PushSentinel(VideoEosSentinel{});
     });
 
     std::unique_ptr<SessionStatsCollector> collector;
@@ -277,6 +222,10 @@ SyntheticSessionResult SyntheticSession::Run() {
     const bool mux_joined = mux_thread->Join(60000);
     if (collector)
         collector->Stop();
+    if (output_fault) {
+        result.output_fault_triggered = output_fault->triggered();
+        result.output_fault_visits = output_fault->visits();
+    }
 
     if (!audio_joined) {
         result.error = "audio thread did not join";
@@ -287,8 +236,7 @@ SyntheticSessionResult SyntheticSession::Run() {
         return result;
     }
     if (state.HasFailure()) {
-        std::lock_guard lk(state.failure_mutex);
-        result.error = "session failure: " + state.failure.error_detail;
+        result.error = "session failure: " + state.FailureSnapshot()->error_detail;
         return result;
     }
     std::error_code ec;

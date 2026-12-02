@@ -1,12 +1,35 @@
 #include "video_thread.h"
-#include "webcam_frame_observation.h"
+#include "capability/adapter_enum.h"
+#include "exosnap/engine/codec_types.h"
+#include "exosnap/engine/color_metadata.h"
+#include "exosnap/engine/encoder_device.h"
+#include "exosnap/engine/encoder_input_requirements.h"
+#include "exosnap/engine/error_types.h"
+#include "exosnap/engine/output_geometry.h"
+#include "exosnap/engine/pipeline_diagnostics.h"
+#include "exosnap/engine/recorder_session.h"
+#include "exosnap/engine/split_trigger_source.h"
+#include "file_output.h"
+#include "frame_luminance.h"
+#include "mux_queue.h"
+#include "premux_state.h"
+#include "production_runtime.h"
+#include "visual_scene_consumer.h"
+#include <atomic>
+#include <cstdint>
 #include <exosnap/engine/gpu_surface_inventory.h>
+#include <exosnap/engine/interfaces/IVideoEncoder.h>
+#include <exosnap/engine/qpc_100ns.h>
+#include <exosnap/engine/video_processor_color.h>
+#include <iterator>
 
 #include "annexb_to_avcc.h"
 #include "annexb_to_hvcc.h"
 #include "av_epoch_align.h"
 #include "codec_private.h"
-#include "gpu_compositor.h"
+#include "d3d11_encoder_input.h"
+#include "encoder_input_lifetime.h"
+#include "encoder_packet_dispatch.h"
 #include "gpu_frame_luminance.h"
 #include "gpu_hdr_pq.h"
 #include "gpu_rgb_to_ayuv.h"
@@ -14,13 +37,19 @@
 #include "hdr_session_dynamic.h"
 #include "hdr_tonemap.h"
 #include "thread_dpi_scope.h"
+#include <exosnap/engine/device_generation.h>
 #include <exosnap/engine/display_color_recheck.h>
 #include <exosnap/engine/display_color_watch.h>
 #include <exosnap/engine/dxgi_od_capture_src.h>
+#include <exosnap/engine/gpu_compositor.h>
+#include <exosnap/engine/render_demand.h>
+#include <exosnap/engine/visual_frame.h>
+#include <exosnap/engine/visual_scene.h>
 
 #include "preview_publish_gate.h"
 #include "session_internal.h"
 #include "split_sentinel_policy.h"
+#include "vfr_encode_policy.h"
 #include "video_epoch_log.h"
 #include "yuv_to_bgra.h"
 #include <exosnap/engine/cursor_sprite.h>
@@ -43,12 +72,22 @@
 #include <exosnap/engine/sdr_white_level.h>
 #include <exosnap/engine/webcam_placement.h>
 
+#include <algorithm>
+#include <inspectable.h>
+#include <ios>
+#include <limits>
+#include <memory>
+#include <mutex>
+#include <ratio>
+#include <string>
+#include <utility>
 #include <windows.graphics.capture.interop.h>
 #include <windows.graphics.directx.direct3d11.interop.h>
 
-#include <winrt/Windows.Foundation.h>
-#include <winrt/Windows.Graphics.Capture.h>
-#include <winrt/Windows.Graphics.DirectX.Direct3D11.h>
+// Public projections provide inline definitions beyond the SDK's impl declarations.
+#include <winrt/Windows.Foundation.h>                  // IWYU pragma: keep
+#include <winrt/Windows.Graphics.Capture.h>            // IWYU pragma: keep
+#include <winrt/Windows.Graphics.DirectX.Direct3D11.h> // IWYU pragma: keep
 
 #include <d3d11.h>
 #include <d3d11_1.h>
@@ -63,6 +102,7 @@
 #include <span>
 #include <sstream>
 #include <vector>
+#include <winrt/base.h>
 
 // ============================================================================
 // D3D11 threading contract
@@ -128,6 +168,15 @@ int RectHeight(const RECT& r) noexcept {
     return r.bottom - r.top;
 }
 
+std::optional<CaptureContentSize> WgcVisibleWindowSize(HWND hwnd) noexcept {
+    RECT bounds{};
+    if (SUCCEEDED(DwmGetWindowAttribute(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, &bounds, sizeof(bounds))) &&
+        RectWidth(bounds) > 0 && RectHeight(bounds) > 0) {
+        return CaptureContentSize{RectWidth(bounds), RectHeight(bounds)};
+    }
+    return std::nullopt;
+}
+
 // A cursor handle identifies the shape: the OS hands out one per loaded cursor
 // resource, so Arrow and I-beam differ here even though neither carries a name.
 // Logged so a shape change can be told apart from a position change without
@@ -144,7 +193,6 @@ constexpr const char* kWgcCursorSummaryLogMessage = "wgc cursor pipeline summary
 
 // The per-session overlay-generation record. Separate from the cursor summary
 // because it answers a different question and applies to both backends.
-constexpr const char* kWebcamOverlaySummaryLogMessage = "webcam overlay pipeline summary";
 
 std::string RectToken(const RECT& r) {
     std::ostringstream out;
@@ -220,7 +268,216 @@ void HandleWgcUnknownException(SessionState& state, const char* context, std::at
 
 } // namespace
 
-VideoThread::VideoThread(std::shared_ptr<SessionState> state) : m_state_ptr(std::move(state)), m_state(*m_state_ptr) {
+struct VideoThread::NativeState {
+    struct ExportTexture {
+        winrt::com_ptr<ID3D11Texture2D> texture;
+        winrt::com_ptr<ID3D11Query> query;
+        RuntimeCompletionToken completion;
+        bool submitted = false;
+        std::chrono::steady_clock::time_point submitted_at;
+    };
+    struct ExportConnection {
+        explicit ExportConnection(std::shared_ptr<RawVideoReader> reader, uint64_t domain)
+            : reader(std::move(reader)), pool(3, domain, {1}) {
+        }
+        std::weak_ptr<RawVideoReader> reader;
+        RuntimeFramePool pool;
+        std::array<std::shared_ptr<ExportTexture>, 3> textures;
+        std::optional<D3D11_TEXTURE2D_DESC> format;
+    };
+    winrt::com_ptr<ID3D11Device> device;
+    winrt::com_ptr<ID3D11DeviceContext> context;
+    DeviceGeneration device_generation;
+    winrt::com_ptr<ID3D11VideoDevice> video_device;
+    winrt::com_ptr<ID3D11VideoContext> video_context;
+    winrt::com_ptr<ID3D11VideoContext1> video_context1;
+    DxgiOdCaptureSrc od;
+    bool od_open = false;
+    winrt::Windows::Graphics::Capture::GraphicsCaptureItem item{nullptr};
+    winrt::Windows::Graphics::Capture::Direct3D11CaptureFramePool frame_pool{nullptr};
+    winrt::Windows::Graphics::Capture::GraphicsCaptureSession capture_session{nullptr};
+    winrt::event_token closed_token{};
+    uint32_t wgc_width = 0, wgc_height = 0;
+    DXGI_FORMAT wgc_format = DXGI_FORMAT_UNKNOWN;
+    HWND window = nullptr;
+    HMONITOR monitor = nullptr;
+    std::atomic<bool> source_lost{false};
+    winrt::com_ptr<ID3D11Texture2D> held;
+    std::optional<RuntimeFrameLease> held_lease;
+    std::vector<std::unique_ptr<ExportConnection>> exports;
+    uint64_t sequence = 0;
+    uint64_t domain = 0;
+    bool source_hdr = false;
+    std::weak_ptr<ProductionRuntime> runtime;
+
+    NativeState() {
+        static std::atomic<uint64_t> next_domain{0};
+        domain = next_domain.fetch_add(1) + 1;
+    }
+    void CloseCapture() noexcept {
+        od.Close();
+        od_open = false;
+        try {
+            if (item && closed_token)
+                item.Closed(closed_token);
+            closed_token = {};
+            if (capture_session)
+                capture_session.Close();
+            if (frame_pool)
+                frame_pool.Close();
+        } catch (...) {
+        }
+        capture_session = nullptr;
+        frame_pool = nullptr;
+        item = nullptr;
+        wgc_width = wgc_height = 0;
+        wgc_format = DXGI_FORMAT_UNKNOWN;
+    }
+    ~NativeState() {
+        CloseCapture();
+    }
+    void Poll() {
+        for (auto& connection : exports) {
+            for (auto& resource : connection->textures) {
+                if (!resource || !resource->submitted)
+                    continue;
+                BOOL completed = FALSE;
+                const HRESULT result = context->GetData(resource->query.get(), &completed, sizeof(completed),
+                                                        D3D11_ASYNC_GETDATA_DONOTFLUSH);
+                if (result == S_OK && completed) {
+                    connection->pool.Complete(resource->completion);
+                    resource->submitted = false;
+                } else if (FAILED(result)) {
+                    if (auto owner = runtime.lock())
+                        owner->MarkGpuStalled();
+                    if (auto reader = connection->reader.lock())
+                        reader->Close();
+                } else if (std::chrono::steady_clock::now() - resource->submitted_at > std::chrono::milliseconds(500)) {
+                    if (auto owner = runtime.lock())
+                        owner->MarkGpuStalled();
+                    if (auto reader = connection->reader.lock())
+                        reader->Close();
+                }
+            }
+        }
+        std::erase_if(exports, [](const auto& connection) {
+            auto reader = connection->reader.lock();
+            return (!reader || reader->closed()) && connection->pool.reclaimable();
+        });
+    }
+    bool PendingGpu() const {
+        return std::any_of(exports.begin(), exports.end(),
+                           [](const auto& connection) { return !connection->pool.idle(); });
+    }
+    bool OutstandingLeases() const {
+        return std::any_of(exports.begin(), exports.end(),
+                           [](const auto& connection) { return !connection->pool.reclaimable(); });
+    }
+    void TryExport(ProductionRuntime& owner, ID3D11Texture2D* source, RuntimeQpc100ns qpc) noexcept {
+        try {
+            Export(owner, source, qpc);
+        } catch (...) {
+            owner.MarkGpuStalled();
+            for (auto& connection : exports)
+                if (auto reader = connection->reader.lock())
+                    reader->Close();
+        }
+    }
+    void Export(ProductionRuntime& owner, ID3D11Texture2D* source, RuntimeQpc100ns qpc) {
+        Poll();
+        const auto readers = owner.RawReaders();
+        if (readers.empty())
+            return;
+        D3D11_TEXTURE2D_DESC descriptor{};
+        source->GetDesc(&descriptor);
+        if (sequence == (std::numeric_limits<uint64_t>::max)()) {
+            for (const auto& reader : readers)
+                reader->Close();
+            return;
+        }
+        ++sequence;
+        for (const auto& reader : readers) {
+            auto found = std::find_if(exports.begin(), exports.end(),
+                                      [&](const auto& connection) { return connection->reader.lock() == reader; });
+            if (found == exports.end()) {
+                if (exports.size() >= 8) {
+                    reader->Close();
+                    continue;
+                }
+                exports.push_back(std::make_unique<ExportConnection>(reader, domain));
+                found = std::prev(exports.end());
+            }
+            auto& connection = **found;
+            if (connection.format &&
+                (connection.format->Width != descriptor.Width || connection.format->Height != descriptor.Height ||
+                 connection.format->Format != descriptor.Format)) {
+                reader->Close();
+                continue;
+            }
+            connection.format = descriptor;
+            const auto slot = connection.pool.Reserve();
+            if (!slot)
+                continue;
+            auto& resource = connection.textures[*slot];
+            if (!resource) {
+                resource = std::make_shared<ExportTexture>();
+                auto owned = descriptor;
+                owned.Usage = D3D11_USAGE_DEFAULT;
+                owned.CPUAccessFlags = 0;
+                owned.MiscFlags = 0;
+                owned.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+                const D3D11_QUERY_DESC query{D3D11_QUERY_EVENT, 0};
+                if (FAILED(CreateTrackedTexture2D(device.get(), &owned, nullptr, resource->texture.put(),
+                                                  GpuSurfaceOwner::Preview)) ||
+                    FAILED(device->CreateQuery(&query, resource->query.put()))) {
+                    connection.pool.CancelReserved(*slot);
+                    reader->Close();
+                    resource.reset();
+                    continue;
+                }
+            }
+            const auto token =
+                connection.pool.BeginWrite(*slot, std::shared_ptr<void>(resource, resource->texture.get()));
+            if (!token.succeeded()) {
+                connection.pool.CancelReserved(*slot);
+                reader->Close();
+                continue;
+            }
+            context->CopyResource(resource->texture.get(), source);
+            context->End(resource->query.get());
+            resource->completion = *token.value();
+            resource->submitted = true;
+            resource->submitted_at = std::chrono::steady_clock::now();
+            owner.CountRawExport(LogicalSurfaceBytes(descriptor));
+            auto metadata = ColorMetadata{};
+            metadata.range = ColorRange::Full;
+            metadata.matrix = MatrixCoefficients::Unspecified;
+            metadata.transfer = TransferCharacteristics::Unspecified;
+            RuntimeFrameGeometry::ColorSpace colorSpace = RuntimeFrameGeometry::ColorSpace::Srgb;
+            if (descriptor.Format == DXGI_FORMAT_R16G16B16A16_FLOAT) {
+                metadata.bits_per_channel = 16;
+                metadata.hdr = source_hdr;
+                colorSpace = RuntimeFrameGeometry::ColorSpace::LinearScrgb;
+            } else if (descriptor.Format == DXGI_FORMAT_R10G10B10A2_UNORM && source_hdr) {
+                metadata = MakeHdr10ColorMetadata(od.DisplayFacts());
+                metadata.range = ColorRange::Full;
+                metadata.matrix = MatrixCoefficients::Unspecified;
+                colorSpace = RuntimeFrameGeometry::ColorSpace::Bt2020Pq;
+            }
+            auto frame = connection.pool.Publish(
+                *slot, sequence, qpc,
+                {descriptor.Width, descriptor.Height, static_cast<uint32_t>(descriptor.Format), metadata, colorSpace});
+            if (frame.succeeded()) {
+                held = resource->texture;
+                held_lease = *frame.value();
+                reader->TryPublish(std::move(*frame.value()));
+            }
+        }
+    }
+};
+
+VideoThread::VideoThread(std::shared_ptr<SessionState> state)
+    : m_state_ptr(std::move(state)), m_initial_output(m_state_ptr->file_output) {
 }
 
 VideoThread::~VideoThread() {
@@ -233,6 +490,8 @@ VideoThread::~VideoThread() {
 }
 
 void VideoThread::Start() {
+    if (m_started.exchange(true, std::memory_order_acq_rel))
+        return;
     // Self-ownership handoff: the lambda keeps this worker (and through
     // m_state_ptr the SessionState) alive until Run() returns, so dropping the
     // session's handle on a hung producer can never dangle the state the
@@ -253,11 +512,175 @@ bool VideoThread::Join(unsigned timeout_ms) {
     return false;
 }
 
+HANDLE VideoThread::OutputEndedHandle() const noexcept {
+    return m_initial_output ? m_initial_output->VideoEndedHandle() : nullptr;
+}
+
 // ---------------------------------------------------------------------------
 // Run
 // ---------------------------------------------------------------------------
 
 void VideoThread::Run() {
+    const auto runtime = m_state_ptr->production_runtime;
+    auto native = std::make_shared<NativeState>();
+    native->runtime = runtime;
+    ComApartment ownerApartment(COINIT_APARTMENTTHREADED);
+    for (;;) {
+        auto output = runtime ? runtime->TakePendingOutput() : m_state_ptr->file_output;
+        bool haveState = true;
+        if (output) {
+            auto state = output->LockState();
+            if (!state || output->phase() != FileOutputPhase::Attached || (runtime && runtime->stopping())) {
+                haveState = false;
+            } else
+                m_state_ptr = std::move(state);
+        }
+        if (haveState)
+            RunAttachment(native, output);
+        if (output) {
+            output->VideoDrained();
+            if (runtime)
+                runtime->OutputDetached(output);
+        }
+        if (!runtime)
+            break;
+        if (runtime->HasRawReaders() && !runtime->HasPendingOutput()) {
+            if (native->od_open || native->capture_session)
+                PumpRawReaders(*native);
+            else
+                for (auto& reader : runtime->RawReaders())
+                    reader->Close();
+        }
+        if (!runtime->HasRawReaders()) {
+            native->held_lease.reset();
+            native->held = nullptr;
+        }
+        if (native->PendingGpu())
+            native->context->Flush();
+        while ((native->PendingGpu() || native->OutstandingLeases()) &&
+               (runtime->stopping() || !runtime->HasPendingOutput())) {
+            native->Poll();
+            Sleep(1);
+        }
+        if (runtime->stopping()) {
+            native->CloseCapture();
+            break;
+        }
+        if (runtime->VideoWorkerMayExit(this))
+            break;
+    }
+    if (runtime)
+        runtime->VideoWorkerExited(this);
+}
+
+void VideoThread::PumpRawReaders(NativeState& native) {
+    const auto runtime = m_state_ptr->production_runtime;
+    if (!runtime || !native.device)
+        return;
+    LARGE_INTEGER frequency{};
+    QueryPerformanceFrequency(&frequency);
+    WgcFrameGeometryTracker geometry({static_cast<int32_t>(native.wgc_width), static_cast<int32_t>(native.wgc_height)});
+    auto lastColorCheck = std::chrono::steady_clock::now();
+    while (!runtime->stopping() && !runtime->HasPendingOutput() && runtime->HasRawReaders()) {
+        native.Poll();
+        const auto now = std::chrono::steady_clock::now();
+        if (now - lastColorCheck >= std::chrono::seconds(1)) {
+            lastColorCheck = now;
+            HdrDisplayFacts facts;
+            const HMONITOR monitor =
+                native.window ? MonitorFromWindow(native.window, MONITOR_DEFAULTTONEAREST) : native.monitor;
+            if (QueryDisplayHdrFacts(monitor, facts) && facts.hdr_active != native.source_hdr)
+                native.source_lost.store(true, std::memory_order_release);
+        }
+        if (native.source_lost.load(std::memory_order_acquire)) {
+            for (auto& reader : runtime->RawReaders())
+                reader->Close();
+            break;
+        }
+        if (native.od_open) {
+            ID3D11Texture2D* raw = nullptr;
+            DXGI_OUTDUPL_FRAME_INFO info{};
+            HRESULT result = S_OK;
+            if (native.od.TryAcquireFrame(0, &raw, &info, &result)) {
+                winrt::com_ptr<ID3D11Texture2D> source;
+                source.attach(raw);
+                try {
+                    if (info.LastPresentTime.QuadPart != 0)
+                        native.TryExport(*runtime, source.get(),
+                                         {QpcTicksTo100ns(static_cast<uint64_t>(info.LastPresentTime.QuadPart),
+                                                          static_cast<uint64_t>(frequency.QuadPart))});
+                } catch (...) {
+                    for (auto& reader : runtime->RawReaders())
+                        reader->Close();
+                }
+                native.od.ReleaseFrame();
+            } else if (result != DXGI_ERROR_WAIT_TIMEOUT && FAILED(result)) {
+                for (auto& reader : runtime->RawReaders())
+                    reader->Close();
+                break;
+            }
+        } else if (native.frame_pool) {
+            MSG message{};
+            while (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE)) {
+                TranslateMessage(&message);
+                DispatchMessageW(&message);
+            }
+            try {
+                auto frame = native.frame_pool.TryGetNextFrame();
+                if (frame) {
+                    const auto content = frame.ContentSize();
+                    const bool minimized = native.window && IsIconic(native.window) != FALSE;
+                    const auto verdict = geometry.Classify({content.Width, content.Height}, minimized);
+                    if (verdict == WgcFrameGeometry::SourceResized) {
+                        for (auto& reader : runtime->RawReaders())
+                            reader->Close();
+                        break;
+                    }
+                    if (verdict == WgcFrameGeometry::HoldLastFrame) {
+                        Sleep(1);
+                        continue;
+                    }
+                    auto access =
+                        frame.Surface().as<::Windows::Graphics::DirectX::Direct3D11::IDirect3DDxgiInterfaceAccess>();
+                    winrt::com_ptr<ID3D11Texture2D> texture;
+                    winrt::check_hresult(access->GetInterface(IID_PPV_ARGS(texture.put())));
+                    D3D11_TEXTURE2D_DESC descriptor{};
+                    texture->GetDesc(&descriptor);
+                    if (descriptor.Width != native.wgc_width || descriptor.Height != native.wgc_height ||
+                        descriptor.Format != native.wgc_format) {
+                        for (auto& reader : runtime->RawReaders())
+                            reader->Close();
+                        break;
+                    }
+                    native.TryExport(*runtime, texture.get(),
+                                     {static_cast<uint64_t>(frame.SystemRelativeTime().count())});
+                }
+            } catch (...) {
+                for (auto& reader : runtime->RawReaders())
+                    reader->Close();
+                break;
+            }
+        }
+        if (native.PendingGpu())
+            native.context->Flush();
+        Sleep(1);
+    }
+    if (native.PendingGpu())
+        native.context->Flush();
+}
+
+void VideoThread::RunAttachment(const std::shared_ptr<NativeState>& native, const std::shared_ptr<FileOutput>& output) {
+    auto& m_state = *m_state_ptr;
+    const auto runtime = m_state.production_runtime;
+    const bool hasOutput = !!output || !runtime;
+    struct EncoderRelease {
+        std::shared_ptr<FileOutput> output;
+        ~EncoderRelease() {
+            if (output)
+                output->ReleaseEncoder();
+        }
+    } encoderRelease{output};
+    const bool retainedCapture = native->od_open || !!native->capture_session;
     // Cache QPC frequency once — it is constant for the process lifetime.
     LARGE_INTEGER qpcFreqRaw;
     QueryPerformanceFrequency(&qpcFreqRaw);
@@ -315,9 +738,9 @@ void VideoThread::Run() {
     }
 
     // --- D3D11 video-capable device (exclusive to this thread's context) ---
-    winrt::com_ptr<ID3D11Device> d3dDevice;
-    winrt::com_ptr<ID3D11DeviceContext> d3dContext;
-    winrt::com_ptr<ID3D11VideoDevice> videoDevice;
+    auto& d3dDevice = native->device;
+    auto& d3dContext = native->context;
+    auto& videoDevice = native->video_device;
 
     // Real GPU-execution-time profilers for the three GPU passes on the immediate
     // context (composite, scRGB->SDR tone-map, RGB->YUV blit). Strictly additive
@@ -329,15 +752,15 @@ void VideoThread::Run() {
     GpuStageTimer tonemapGpuTimer;
     GpuStageTimer luminanceGpuTimer;
     GpuStageTimer vpbltGpuTimer;
-    winrt::com_ptr<ID3D11VideoContext> videoContext;
+    auto& videoContext = native->video_context;
     // Optional newer interface: VideoProcessorSet{Stream,Output}ColorSpace1 takes
     // explicit DXGI_COLOR_SPACE_TYPE enums, which drivers honour for the YUV
     // quantization range. The legacy D3D11_VIDEO_PROCESSOR_COLOR_SPACE.Nominal_Range
     // is widely ignored on output (NVIDIA included), so the studio-range request was
     // silently dropped and full-range YUV was tagged as limited (washed-out / dark).
-    winrt::com_ptr<ID3D11VideoContext1> videoContext1;
+    auto& videoContext1 = native->video_context1;
 
-    {
+    if (!d3dDevice) {
         D3D_FEATURE_LEVEL levels[] = {D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0};
         UINT flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT;
 
@@ -358,8 +781,27 @@ void VideoThread::Run() {
             m_state.RecordFailure(hr, ErrorPhase::Prepare, buf);
             return;
         }
+        native->device_generation = NextDeviceGeneration();
+    }
 
-        hr = d3dDevice->QueryInterface(IID_PPV_ARGS(videoDevice.put()));
+    if (monitorAdapter) {
+        winrt::com_ptr<IDXGIDevice> retainedDevice;
+        winrt::com_ptr<IDXGIAdapter> retainedAdapter;
+        DXGI_ADAPTER_DESC retainedDesc{};
+        DXGI_ADAPTER_DESC1 targetDesc{};
+        if (FAILED(d3dDevice->QueryInterface(IID_PPV_ARGS(retainedDevice.put()))) ||
+            FAILED(retainedDevice->GetAdapter(retainedAdapter.put())) ||
+            FAILED(retainedAdapter->GetDesc(&retainedDesc)) || FAILED(monitorAdapter->GetDesc1(&targetDesc)) ||
+            retainedDesc.AdapterLuid.HighPart != targetDesc.AdapterLuid.HighPart ||
+            retainedDesc.AdapterLuid.LowPart != targetDesc.AdapterLuid.LowPart) {
+            m_state.RecordFailure(E_INVALIDARG, ErrorPhase::Prepare,
+                                  "Retained capture adapter changed; close its readers before retargeting");
+            return;
+        }
+    }
+
+    if (hasOutput) {
+        hr = videoDevice ? S_OK : d3dDevice->QueryInterface(IID_PPV_ARGS(videoDevice.put()));
         if (FAILED(hr)) {
             char buf[80];
             snprintf(buf, sizeof(buf), "QI ID3D11VideoDevice failed 0x%08lX", static_cast<unsigned long>(hr));
@@ -367,7 +809,7 @@ void VideoThread::Run() {
             return;
         }
 
-        hr = d3dContext->QueryInterface(IID_PPV_ARGS(videoContext.put()));
+        hr = videoContext ? S_OK : d3dContext->QueryInterface(IID_PPV_ARGS(videoContext.put()));
         if (FAILED(hr)) {
             char buf[80];
             snprintf(buf, sizeof(buf), "QI ID3D11VideoContext failed 0x%08lX", static_cast<unsigned long>(hr));
@@ -375,7 +817,8 @@ void VideoThread::Run() {
             return;
         }
         // Optional — present on all Windows 10+; failure is non-fatal (legacy path).
-        videoContext->QueryInterface(IID_PPV_ARGS(videoContext1.put()));
+        if (!videoContext1)
+            videoContext->QueryInterface(IID_PPV_ARGS(videoContext1.put()));
     }
 
     bool windowHandleValid = false;
@@ -419,8 +862,8 @@ void VideoThread::Run() {
     // Monitor defaults to DXGI Output Duplication; the harness may select WGC.
     // Window always uses WGC GraphicsCaptureSession.
 
-    DxgiOdCaptureSrc odSrc;
-    winrt::Windows::Graphics::Capture::GraphicsCaptureItem item{nullptr};
+    auto& odSrc = native->od;
+    auto& item = native->item;
 
     // WGC path: HDR facts of the captured monitor, resolved once at session start.
     // That is the target monitor itself, or the window's host via MonitorFromWindow.
@@ -450,10 +893,11 @@ void VideoThread::Run() {
     bool expectNativeHdr = false;
     if (useOdCapture) {
         std::string odErr;
-        if (!odSrc.Open(d3dDevice.get(), reinterpret_cast<HMONITOR>(target.native_id), odErr)) {
+        if (!native->od_open && !odSrc.Open(d3dDevice.get(), reinterpret_cast<HMONITOR>(target.native_id), odErr)) {
             m_state.RecordFailure(E_FAIL, ErrorPhase::VideoCapture, "DXGI OD open: " + odErr);
             return;
         }
+        native->od_open = true;
         hdrPeakScale =
             HdrPeakScale(odSrc.HdrActive(), odSrc.MaxLuminanceNits(), odSrc.DisplayFacts().sdr_white_level_nits);
         hdrPaperWhiteScale = SdrPaperWhiteScale(odSrc.DisplayFacts().sdr_white_level_nits);
@@ -461,16 +905,19 @@ void VideoThread::Run() {
             IsHdr10NativeEffective(m_state.config.hdr_mode, odSrc.HdrActive(), m_state.config.video_codec);
     } else {
         try {
-            auto interop = winrt::get_activation_factory<winrt::Windows::Graphics::Capture::GraphicsCaptureItem,
-                                                         IGraphicsCaptureItemInterop>();
-            if (targetIsMonitor) {
-                winrt::check_hresult(interop->CreateForMonitor(
-                    reinterpret_cast<HMONITOR>(target.native_id),
-                    winrt::guid_of<winrt::Windows::Graphics::Capture::GraphicsCaptureItem>(), winrt::put_abi(item)));
-            } else {
-                winrt::check_hresult(interop->CreateForWindow(
-                    targetHwnd, winrt::guid_of<winrt::Windows::Graphics::Capture::GraphicsCaptureItem>(),
-                    winrt::put_abi(item)));
+            if (!item) {
+                auto interop = winrt::get_activation_factory<winrt::Windows::Graphics::Capture::GraphicsCaptureItem,
+                                                             IGraphicsCaptureItemInterop>();
+                if (targetIsMonitor) {
+                    winrt::check_hresult(interop->CreateForMonitor(
+                        reinterpret_cast<HMONITOR>(target.native_id),
+                        winrt::guid_of<winrt::Windows::Graphics::Capture::GraphicsCaptureItem>(),
+                        winrt::put_abi(item)));
+                } else {
+                    winrt::check_hresult(interop->CreateForWindow(
+                        targetHwnd, winrt::guid_of<winrt::Windows::Graphics::Capture::GraphicsCaptureItem>(),
+                        winrt::put_abi(item)));
+                }
             }
         } catch (const winrt::hresult_error& e) {
             char buf[96];
@@ -512,6 +959,14 @@ void VideoThread::Run() {
     // monitor handle used on both paths — the WGC path's documented "resolved once
     // at session start" limitation applies here too).
     const bool initialHdrActive = useOdCapture ? odSrc.HdrActive() : wgcHdrFacts.hdr_active;
+    if (retainedCapture && native->source_hdr != initialHdrActive) {
+        m_state.RecordFailure(E_INVALIDARG, ErrorPhase::Prepare,
+                              "Retained capture color mode changed; close its readers before retargeting");
+        return;
+    }
+    native->source_hdr = initialHdrActive;
+    native->window = targetHwnd;
+    native->monitor = useOdCapture ? reinterpret_cast<HMONITOR>(target.native_id) : wgcMonitor;
     // The display state every consumer's colour scalars were resolved from, kept
     // so the periodic guard can say what changed rather than only whether HDR is
     // still on. Advanced by the guard itself when a change is one the session can
@@ -539,6 +994,8 @@ void VideoThread::Run() {
     }
 
     // Capture dimensions
+    const auto initialVisibleWindowSize =
+        targetHwnd != nullptr && !IsIconic(targetHwnd) ? WgcVisibleWindowSize(targetHwnd) : std::nullopt;
     const int32_t sourceWidthSigned =
         useOdCapture ? static_cast<int32_t>(odSrc.Width()) : static_cast<int32_t>(item.Size().Width);
     const int32_t sourceHeightSigned =
@@ -580,6 +1037,97 @@ void VideoThread::Run() {
 
     uint32_t sourceWidth = static_cast<uint32_t>(sourceWidthSigned);
     uint32_t sourceHeight = static_cast<uint32_t>(sourceHeightSigned);
+
+    if (!useOdCapture && native->capture_session &&
+        (native->wgc_width != sourceWidth || native->wgc_height != sourceHeight ||
+         native->wgc_format != wgcPlan.frame_pool_format)) {
+        m_state.RecordFailure(E_INVALIDARG, ErrorPhase::Prepare,
+                              "Retained capture size or pixel format changed; close its readers before retargeting");
+        return;
+    }
+    auto& framePool = native->frame_pool;
+    auto& captureSession = native->capture_session;
+    auto& closedToken = native->closed_token;
+    auto initializeWgcCapture = [&](std::optional<winrt::Windows::Graphics::SizeInt32> recordingSize = {}) -> bool {
+        if (!useOdCapture && !captureSession) {
+            try {
+                winrt::com_ptr<IDXGIDevice> dxgiDev = d3dDevice.as<IDXGIDevice>();
+                winrt::com_ptr<IInspectable> insp;
+                winrt::check_hresult(CreateDirect3D11DeviceFromDXGIDevice(dxgiDev.get(), insp.put()));
+                auto d3dWinRTDev = insp.as<winrt::Windows::Graphics::DirectX::Direct3D11::IDirect3DDevice>();
+
+                const auto capSz = recordingSize ? *recordingSize : item.Size();
+                // BGRA8 for the SDR window path (unchanged); scRGB FP16 when the hosting
+                // display is HDR-active and HDR handling is on (wgcPlan). FP16 delivers
+                // the real HDR signal instead of DWM's silent SDR tone-map.
+                const auto wgcPoolFormat =
+                    (wgcPlan.frame_pool_format == DXGI_FORMAT_R16G16B16A16_FLOAT)
+                        ? winrt::Windows::Graphics::DirectX::DirectXPixelFormat::R16G16B16A16Float
+                        : winrt::Windows::Graphics::DirectX::DirectXPixelFormat::B8G8R8A8UIntNormalized;
+                framePool = winrt::Windows::Graphics::Capture::Direct3D11CaptureFramePool::Create(
+                    d3dWinRTDev, wgcPoolFormat, 3, capSz);
+
+                native->wgc_width = static_cast<uint32_t>(capSz.Width);
+                native->wgc_height = static_cast<uint32_t>(capSz.Height);
+                native->wgc_format = wgcPlan.frame_pool_format;
+                captureSession = framePool.CreateCaptureSession(item);
+                captureSession.IsBorderRequired(false);
+                // Drawn by the GPU compositor instead, like DXGI Output Duplication,
+                // so both backends share one cursor path and layer order.
+                captureSession.IsCursorCaptureEnabled(false);
+                WgcMinUpdateIntervalResult intervalResult;
+                const HRESULT intervalHr = ConfigureWgcMinUpdateInterval(
+                    captureSession.as<winrt::Windows::Foundation::IInspectable>(), &intervalResult);
+                if (FAILED(intervalHr)) {
+                    char buf[112];
+                    snprintf(buf, sizeof(buf), "WGC MinUpdateInterval configuration failed 0x%08lX",
+                             static_cast<unsigned long>(intervalHr));
+                    m_state.RecordFailure(intervalHr, ErrorPhase::VideoCapture, buf);
+                    return false;
+                }
+
+                char effectiveMs[32] = "default";
+                if (intervalResult.supported) {
+                    snprintf(effectiveMs, sizeof(effectiveMs), "%.3f",
+                             static_cast<double>(intervalResult.effective_ticks) / 10'000.0);
+                }
+                char targetFps[32];
+                snprintf(targetFps, sizeof(targetFps), "%.3f",
+                         static_cast<double>(m_state.config.frame_rate_num) /
+                             static_cast<double>(m_state.config.frame_rate_den));
+                const logging::LogField intervalFields[] = {{"supported", BoolText(intervalResult.supported)},
+                                                            {"requested_ms", "1.000"},
+                                                            {"effective_ms", effectiveMs},
+                                                            {"target_fps", targetFps}};
+                logging::log(intervalResult.supported ? logging::LogLevel::Info : logging::LogLevel::Warn,
+                             "video_thread",
+                             intervalResult.supported ? "WGC minimum update interval configured"
+                                                      : "WGC minimum update interval unsupported; using OS default",
+                             std::span<const logging::LogField>(intervalFields, std::size(intervalFields)));
+                captureSession.StartCapture();
+
+                if (!closedToken) {
+                    closedToken = item.Closed([weak = std::weak_ptr<NativeState>(native)](const auto&, const auto&) {
+                        if (const auto owner = weak.lock())
+                            owner->source_lost.store(true, std::memory_order_release);
+                    });
+                }
+            } catch (const winrt::hresult_error& e) {
+                char buf[96];
+                snprintf(buf, sizeof(buf), "WGC frame pool init failed 0x%08X",
+                         static_cast<unsigned int>(e.code().value));
+                m_state.RecordFailure(static_cast<HRESULT>(e.code().value), ErrorPhase::VideoCapture, buf);
+                return false;
+            }
+        }
+        return true;
+    };
+    if (!hasOutput) {
+        if (!initializeWgcCapture())
+            return;
+        PumpRawReaders(*native);
+        return;
+    }
 
     // The screen-to-source mapping for the manually drawn cursor. A captured
     // window can be dragged while recording, and WGC follows it, so this has to
@@ -734,98 +1282,129 @@ void VideoThread::Run() {
     // staying a separate field a future split can populate truthfully.
     m_state.diagnostics.SetProcessingAdapter(captureAdapterLuid, adapterDesc.VendorId);
     m_state.diagnostics.SetEncoderAdapter(captureAdapterLuid, adapterDesc.VendorId);
-    std::string encoderError;
-    auto encoder = m_state.video_encoder_factory->CreateForAdapter(adapterDesc.VendorId, m_state.config, encoderError);
-    if (!encoder) {
-        m_state.RecordFailure(E_FAIL, ErrorPhase::Prepare, encoderError);
+    std::unique_ptr<IVideoEncoder> standaloneEncoder;
+    IVideoEncoder* encoder = nullptr;
+    bool sequenceHeaderPublished = false;
+    if (hasOutput) {
+        std::string encoderError;
+        standaloneEncoder =
+            m_state.video_encoder_factory->CreateForAdapter(adapterDesc.VendorId, m_state.config, encoderError);
+        if (!standaloneEncoder) {
+            m_state.RecordFailure(E_FAIL, ErrorPhase::Prepare, encoderError);
+            return;
+        }
+        encoder = output ? output->OwnEncoder(std::move(standaloneEncoder)) : standaloneEncoder.get();
+        {
+            encoder->SetCodec(m_state.config.video_codec);
+            encoder->SetBitDepth(m_state.config.bit_depth);
+            encoder->SetChroma(m_state.config.chroma);
+            encoder->SetCq(m_state.config.cq);
+            encoder->SetRateControl(m_state.config.rate_control_mode, m_state.config.target_bitrate_kbps);
+            // Keyframe interval (Settings → Advanced → Video). Must be set before
+            // Configure() so InitEncoder derives gopLength/idrPeriod from it; without
+            // this the encoder silently stays at its 2 s default and the selector has
+            // no effect.
+            encoder->SetKeyframeIntervalSecs(m_state.config.keyframe_interval_secs);
+            // Submission regime. The keyframe cadence is media-time based either way;
+            // this controls whether the backend's frame-count backstop stays armed. Under VFR the loop below submits
+            // every frame the source produces, so a source faster than the configured rate would trip that counter
+            // before the media-time boundary.
+            encoder->SetConstantFrameRate(m_state.config.cfr);
+            // Color signaling (fix for color-range-signaling bug): the encoded
+            // bitstream itself must carry the same color description as the
+            // VideoProcessor conversion below and the Matroska Colour element
+            // (mux_thread.cpp), otherwise players/ffprobe that read color info from
+            // the bitstream (all of them for AV1 — verified; container tags are
+            // ignored) see an untagged/wrong-range stream regardless of correct
+            // container tagging.
+            encoder->SetColor(m_state.config.color);
+
+            std::string err;
+            if (!encoder->Open(d3dDevice.get(), err)) {
+                m_state.RecordFailure(E_FAIL, ErrorPhase::Prepare, "Video encoder open: " + err);
+                return;
+            }
+            if (!encoder->Configure(encodeWidth, encodeHeight, m_state.config.frame_rate_num,
+                                    m_state.config.frame_rate_den, err)) {
+                m_state.RecordFailure(E_FAIL, ErrorPhase::VideoEncode,
+                                      "Video encoder configure: " + err + "; preInit={" + diag.str() + "}");
+                return;
+            }
+
+            const auto header = encoder->SequenceHeader();
+            if (!header.empty()) {
+                std::vector<uint8_t> cp;
+                if (m_state.config.video_codec == VideoCodec::H264) {
+                    sequenceHeaderPublished = annexb::ExtractH264SpsAndPps(header.data(), header.size(), cp);
+                } else if (m_state.config.video_codec == VideoCodec::Hevc) {
+                    sequenceHeaderPublished = annexb::ExtractHevcVpsSpsPps(header.data(), header.size(), cp);
+                } else {
+                    char reason[256]{};
+                    sequenceHeaderPublished =
+                        codec_private::DeriveAv1CodecPrivate(header.data(), header.size(), cp, reason, sizeof(reason));
+                }
+                if (!sequenceHeaderPublished) {
+                    m_state.RecordFailure(E_FAIL, ErrorPhase::VideoEncode,
+                                          "Video encoder sequence header could not produce codec private data");
+                    return;
+                }
+                m_state.premux.PublishVideo(m_state.config.video_codec, std::move(cp));
+            }
+
+            // Capture the resolved encoder init parameters for the live diagnostics
+            // snapshot and the on-disk session report, and emit them once as a
+            // structured event so they reach the JSONL even if a later failure means no
+            // final snapshot is produced. hdr_mode is a session-level concept the
+            // encoder does not know, so it is filled from the config here.
+            EncoderInitInfo enc_init = encoder->GetInitInfo();
+            enc_init.hdr_mode = m_state.config.hdr_mode;
+            m_state.diagnostics.SetEncoderInitInfo(enc_init);
+
+            const char* rc_name = enc_init.rc_mode == RateControlMode::ConstantQuality   ? "cq"
+                                  : enc_init.rc_mode == RateControlMode::VariableBitrate ? "vbr"
+                                  : enc_init.rc_mode == RateControlMode::ConstantBitrate ? "cbr"
+                                                                                         : "lossless";
+            const std::vector<exosnap::engine::logging::LogField> init_fields = {
+                {"codec", std::to_string(static_cast<int>(enc_init.codec))},
+                {"preset", std::string(enc_init.backend_preset)},
+                {"rc", rc_name},
+                {"target_kbps", std::to_string(enc_init.target_bitrate_kbps)},
+                {"max_kbps", std::to_string(enc_init.max_bitrate_kbps)},
+                {"gop", std::to_string(enc_init.gop_length)},
+                {"bit_depth", enc_init.bit_depth == BitDepth::Bit10 ? "10" : "8"},
+                {"spatial_aq", enc_init.spatial_aq ? "1" : "0"},
+                {"backend_b_ref_mode", std::string(enc_init.backend_b_ref_mode)},
+                {"backend_multipass", std::string(enc_init.backend_multipass)},
+                {"input_slots", std::to_string(enc_init.input_slots)},
+                {"output_depth", std::to_string(enc_init.output_depth)},
+            };
+            exosnap::engine::logging::log(
+                exosnap::engine::logging::LogLevel::Info, "encoder", "encoder.init",
+                std::span<const exosnap::engine::logging::LogField>(init_fields.data(), init_fields.size()));
+        }
+    }
+
+    const auto encoderInput = encoder ? encoder->GetInputRequirements() : EncoderInputRequirements{};
+    const int32_t kSlotCount = encoder ? encoder->SlotCount() : 0;
+    const auto inputValidation =
+        ValidateEncoderInputForHost(encoderInput, m_state.config.video_codec, m_state.config.bit_depth,
+                                    m_state.config.chroma, {encodeWidth, encodeHeight}, kSlotCount, d3dDevice.get());
+    if (!inputValidation) {
+        m_state.RecordFailure(E_INVALIDARG, ErrorPhase::Prepare,
+                              std::string("Video encoder input: ") + inputValidation.message);
         return;
     }
-    {
-        encoder->SetCodec(m_state.config.video_codec);
-        encoder->SetBitDepth(m_state.config.bit_depth);
-        encoder->SetChroma(m_state.config.chroma);
-        encoder->SetCq(m_state.config.cq);
-        encoder->SetRateControl(m_state.config.rate_control_mode, m_state.config.target_bitrate_kbps);
-        // Keyframe interval (Settings → Advanced → Video). Must be set before
-        // Configure() so InitEncoder derives gopLength/idrPeriod from it; without
-        // this the encoder silently stays at its 2 s default and the selector has
-        // no effect.
-        encoder->SetKeyframeIntervalSecs(m_state.config.keyframe_interval_secs);
-        // Submission regime. The keyframe cadence is media-time based either way;
-        // this controls whether the backend's frame-count backstop stays armed. Under VFR the loop below submits every
-        // frame the source produces, so a source faster than the configured rate would trip that counter before the
-        // media-time boundary.
-        encoder->SetConstantFrameRate(m_state.config.cfr);
-        // Color signaling (fix for color-range-signaling bug): the encoded
-        // bitstream itself must carry the same color description as the
-        // VideoProcessor conversion below and the Matroska Colour element
-        // (mux_thread.cpp), otherwise players/ffprobe that read color info from
-        // the bitstream (all of them for AV1 — verified; container tags are
-        // ignored) see an untagged/wrong-range stream regardless of correct
-        // container tagging.
-        encoder->SetColor(m_state.config.color);
 
-        std::string err;
-        if (!encoder->Open(d3dDevice.get(), err)) {
-            m_state.RecordFailure(E_FAIL, ErrorPhase::Prepare, "Video encoder open: " + err);
-            return;
-        }
-        if (!encoder->Configure(encodeWidth, encodeHeight, m_state.config.frame_rate_num, m_state.config.frame_rate_den,
-                                err)) {
-            m_state.RecordFailure(E_FAIL, ErrorPhase::VideoEncode,
-                                  "Video encoder configure: " + err + "; preInit={" + diag.str() + "}");
-            return;
-        }
-
-        // Capture the resolved encoder init parameters for the live diagnostics
-        // snapshot and the on-disk session report, and emit them once as a
-        // structured event so they reach the JSONL even if a later failure means no
-        // final snapshot is produced. hdr_mode is a session-level concept the
-        // encoder does not know, so it is filled from the config here.
-        EncoderInitInfo enc_init = encoder->GetInitInfo();
-        enc_init.hdr_mode = m_state.config.hdr_mode;
-        m_state.diagnostics.SetEncoderInitInfo(enc_init);
-
-        const char* rc_name = enc_init.rc_mode == RateControlMode::ConstantQuality   ? "cq"
-                              : enc_init.rc_mode == RateControlMode::VariableBitrate ? "vbr"
-                              : enc_init.rc_mode == RateControlMode::ConstantBitrate ? "cbr"
-                                                                                     : "lossless";
-        const std::vector<exosnap::engine::logging::LogField> init_fields = {
-            {"codec", std::to_string(static_cast<int>(enc_init.codec))},
-            {"preset", std::string(enc_init.backend_preset)},
-            {"rc", rc_name},
-            {"target_kbps", std::to_string(enc_init.target_bitrate_kbps)},
-            {"max_kbps", std::to_string(enc_init.max_bitrate_kbps)},
-            {"gop", std::to_string(enc_init.gop_length)},
-            {"bit_depth", enc_init.bit_depth == BitDepth::Bit10 ? "10" : "8"},
-            {"spatial_aq", enc_init.spatial_aq ? "1" : "0"},
-        };
-        exosnap::engine::logging::log(
-            exosnap::engine::logging::LogLevel::Info, "encoder", "encoder.init",
-            std::span<const exosnap::engine::logging::LogField>(init_fields.data(), init_fields.size()));
-    }
-
-    // --- NV12 / P010 texture ring + video processor ---
-    // For 10-bit recording (HEVC Main10 / AV1 10-bit, SDR BT.709) the
-    // VideoProcessor converts RGB → P010 instead of NV12, and the encode ring +
-    // reference texture use DXGI_FORMAT_P010. The output color space stays studio
-    // BT.709 (no HDR/BT.2020 here — that is a later slice).
-    const bool tenBit = (m_state.config.bit_depth == BitDepth::Bit10);
+    // Conversion and the persistent pool follow the configured backend's
+    // native input declaration. No padded/cropped allocation is admitted yet.
+    const bool tenBit = encoderInput.format == EncoderInputFormat::P010;
 
     // Expert 4:4:4 (8-bit H.264/HEVC): the VideoProcessor cannot emit 4:4:4, so it
     // performs geometry (crop/scale/letterbox) into a full-range BGRA intermediate,
     // and a compute shader converts that into the packed AYUV encoder surface. The 4:2:0 path is untouched. 4:4:4 is
     // 8-bit only and mutually exclusive with 10-bit / native HDR (blocked upstream).
-    const bool chroma444 = (m_state.config.chroma == ChromaSubsampling::Cs444);
-    // Native encoder input texture: NV12/P010 for 4:2:0, AYUV for 4:4:4.
-    const DXGI_FORMAT encodeFormat = chroma444 ? DXGI_FORMAT_AYUV : (tenBit ? DXGI_FORMAT_P010 : DXGI_FORMAT_NV12);
-
-    // Number of pipelined capture/encode slots (shared by every per-slot texture array).
-    const int32_t kSlotCount = encoder->SlotCount();
-    if (kSlotCount <= 0) {
-        m_state.RecordFailure(E_FAIL, ErrorPhase::Prepare, "Video encoder exposes no input slots");
-        return;
-    }
+    const bool chroma444 = encoderInput.format == EncoderInputFormat::Ayuv;
+    const DXGI_FORMAT encodeFormat = D3D11EncoderInputFormat(encoderInput.format);
 
     // 4:4:4: the VideoProcessor output is a separate BGRA intermediate (RGB, geometry
     // only); the shader then writes AYUV into the encode textures. RgbToAyuvConverter
@@ -865,6 +1444,7 @@ void VideoThread::Run() {
     winrt::com_ptr<ID3D11VideoProcessorEnumerator> videoEnum;
     winrt::com_ptr<ID3D11VideoProcessor> videoProcessor;
     std::vector<winrt::com_ptr<ID3D11VideoProcessorOutputView>> videoOutputViews(static_cast<size_t>(kSlotCount));
+    EncoderInputLifetime encoderInputLifetime(*encoder);
 
     {
         // Video processor enumerator (shared across all slots)
@@ -897,17 +1477,7 @@ void VideoThread::Run() {
         // 4:4:4: the VP output view targets a BGRA intermediate (geometry only); the
         //        shader converts it into the AYUV encode texture registered below.
         for (int32_t i = 0; i < kSlotCount; ++i) {
-            D3D11_TEXTURE2D_DESC desc{};
-            desc.Width = encodeWidth;
-            desc.Height = encodeHeight;
-            desc.MipLevels = 1;
-            desc.ArraySize = 1;
-            desc.Format = encodeFormat; // NV12 (8-bit) / P010 (10-bit) / AYUV (4:4:4)
-            desc.SampleDesc = {1, 0};
-            desc.Usage = D3D11_USAGE_DEFAULT;
-            // AYUV encode textures are written by the compute shader (UAV) and copied
-            // for frame duplication; NV12/P010 are VideoProcessorBlt render targets.
-            desc.BindFlags = chroma444 ? D3D11_BIND_UNORDERED_ACCESS : D3D11_BIND_RENDER_TARGET;
+            const D3D11_TEXTURE2D_DESC desc = D3D11EncoderInputTextureDesc(encoderInput);
 
             hr = exosnap::engine::CreateTrackedTexture2D(d3dDevice.get(), &desc, nullptr, nv12Textures[i].put(),
                                                          exosnap::engine::GpuSurfaceOwner::EncoderInputs);
@@ -1008,11 +1578,7 @@ void VideoThread::Run() {
             // Drivers honour the quantization range here, so the encoded NV12/P010
             // genuinely carries the chosen range and matches the container tag
             // — no full-vs-limited mismatch, no crushed/washed levels.
-            videoContext1->VideoProcessorSetStreamColorSpace1(videoProcessor.get(), 0,
-                                                              DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709);
-            videoContext1->VideoProcessorSetOutputColorSpace1(videoProcessor.get(),
-                                                              fullRange ? DXGI_COLOR_SPACE_YCBCR_FULL_G22_LEFT_P709
-                                                                        : DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709);
+            ConfigureSdrVideoProcessorColor(videoContext1.get(), videoProcessor.get(), fullRange);
         } else {
             // Legacy fallback (pre-Win10 / no ID3D11VideoContext1). The output
             // Nominal_Range is widely ignored here, so the result may not honour
@@ -1071,6 +1637,7 @@ void VideoThread::Run() {
     winrt::com_ptr<ID3D11Texture2D> odCapturedTex;
     DXGI_FORMAT odFrameFormat = DXGI_FORMAT_UNKNOWN; // set when odCapturedTex is created
     bool odCapturedTexValid = false;
+    int64_t odCapturedFrameTicks100ns = 0;
 
     // HDR (scRGB FP16) capture: odCapturedTex/ring textures hold the raw FP16
     // frames, and a per-emitted-frame tone-map pass converts them into hdrSdrTex
@@ -1092,8 +1659,9 @@ void VideoThread::Run() {
     // first-frame negotiation.
     bool hdrNativeActive = false;
     bool hdrPqInputIsPq = false; // true when the source is an already-PQ HDR10 R10G10B10A2 desktop
-    DXGI_FORMAT hdrPqSrcFormat = DXGI_FORMAT_R16G16B16A16_FLOAT;
     HdrPqConverter hdrPqConverter;
+    HdrToneMapper hdrPqLinearizer;
+    winrt::com_ptr<ID3D11Texture2D> hdrLinearTex;
 
     // Per-frame content luminance. One compute dispatch over the pre-encode
     // surface feeds both consumers: the stream's content light levels, which
@@ -1113,7 +1681,7 @@ void VideoThread::Run() {
     // The WGC path decides its HDR handling up front from wgcPlan (the frame
     // pool format is *requested*, not negotiated from frames). A WGC FP16 pool is
     // always scRGB linear — never an already-PQ desktop — so hdrPqInputIsPq stays
-    // false and hdrPqSrcFormat stays FP16 (the defaults above). The OD path leaves
+    // false. The OD path leaves
     // these untouched here and sets them during first-frame negotiation instead.
     if (!useOdCapture) {
         hdrToneMapActive = (wgcPlan.mode == OdCaptureMode::HdrToneMap);
@@ -1161,38 +1729,16 @@ void VideoThread::Run() {
 
     VisualGenerations visualGenerations{};
 
-    // Whether an overlay edit reached the frame, kept apart from whether it
-    // reached the picture. Those are different failures: a generation that never
-    // advances leaves a still source re-emitting the composite made with the
-    // previous overlay, while one that advances without the composite following
-    // it is a compositing fault. Neither is visible in the encoded frames alone,
-    // and without these counters an overlay measurement could only ever report
-    // the second.
-    //
-    // Counted separately from the webcam's own generation, because a camera
-    // advances that on every delivered sample and would recomposite the frame on
-    // the overlay's behalf. Reported for both backends whenever a webcam provider
-    // is attached.
-    struct OverlayTrace {
+    struct VisualSceneTrace {
         uint64_t samples = 0;
-        uint64_t generation_changes = 0;
-        uint64_t webcam_generation_changes = 0;
-        // Ticks on which an overlay edit met a held screen and no fresh capture
-        // frame -- the only situation in which advancing the frame key has an
-        // observable consequence. Derived from the sampler's own comparison and
-        // from the capture state, never from visualGenerations, so a build whose
-        // frame key no longer advances still counts the same opportunities. A
-        // measurement whose denominator moved with the defect would report every
-        // broken run as having had nothing to find.
-        uint64_t hold_opportunities = 0;
-        uint64_t recomposited_for_overlay = 0;
-        uint64_t composited_with_overlay = 0;
+        uint64_t changes = 0;
+        uint64_t images_updated = 0;
+        uint64_t history_busy = 0;
+        uint64_t history_missing = 0;
+        uint64_t held_recompositions = 0;
+        uint64_t composites = 0;
     };
-    OverlayTrace overlayTrace;
-    // Whether this tick's sample saw the overlay change. Reset per tick by
-    // sampleOverlay so the recomposition site can ask about the tick it is in.
-    bool overlayChangedThisTick = false;
-
+    VisualSceneTrace visualTrace;
     // Why the manually drawn WGC pointer is or is not in a frame. Every exit in
     // sampleWgcCursor below is silent by design -- an absent pointer is a normal
     // state, not a failure -- which leaves an absent pointer and a broken one
@@ -1244,27 +1790,6 @@ void VideoThread::Run() {
     };
     VisualFrameKey lastCompositedKey{};
     bool haveLastCompositedKey = false;
-    WebcamOverlayLive lastOverlaySnapshot{};
-    bool haveOverlaySnapshot = false;
-
-    // The PiP geometry, opacity and chroma key are settable while Record() runs
-    // and are part of the frame key, so a change has to advance the overlay
-    // generation BEFORE the key is taken. Read through this rather than calling
-    // SnapshotWebcamOverlay directly: a snapshot that skips the bump lets a still
-    // source keep re-emitting the composite made with the previous overlay.
-    auto sampleOverlay = [&]() -> WebcamOverlayLive {
-        WebcamOverlayLive current = m_state.SnapshotWebcamOverlay();
-        ++overlayTrace.samples;
-        overlayChangedThisTick = !haveOverlaySnapshot || !(current == lastOverlaySnapshot);
-        if (overlayChangedThisTick) {
-            haveOverlaySnapshot = true;
-            lastOverlaySnapshot = current;
-            ++visualGenerations.overlay;
-            ++overlayTrace.generation_changes;
-        }
-        return current;
-    };
-
     // Validate an acquired OD frame; on the FIRST frame, negotiate the session
     // capture format and create odCapturedTex to match it. Cheap on the
     // steady-state path (one CPU-side GetDesc + compare per acquire).
@@ -1471,7 +1996,6 @@ void VideoThread::Run() {
         hdrToneMapPqSource = toneMap && !sdrScrgb && odSrc.Format() == DXGI_FORMAT_R10G10B10A2_UNORM;
         hdrNativeActive = nativeHdr;
         hdrPqInputIsPq = (rawDesc.Format == DXGI_FORMAT_R10G10B10A2_UNORM);
-        hdrPqSrcFormat = rawDesc.Format;
 
         char fmtBuf[32];
         char modeBuf[32];
@@ -1490,80 +2014,137 @@ void VideoThread::Run() {
     // applies crop, contain-fit scaling, letterbox background, and RGB->NV12/P010.
     // For OD the compositor's render target must match the negotiated capture
     // format, so Init is deferred until after the first frame (see below).
-    const bool webcamProviderAvailable = (m_state.config.webcam.frame_provider != nullptr);
-    const bool needsGpuCompositor = webcamProviderAvailable || m_state.config.capture_cursor;
+    const auto visualRuntime = m_state.config.visual_scene;
+    const bool needsGpuCompositor = visualRuntime != nullptr || m_state.config.capture_cursor;
     const uint32_t compositorWidth = sourceWidth;
     const uint32_t compositorHeight = sourceHeight;
 
     GpuCompositor gpuCompositor;
+    std::unique_ptr<GpuCompositor> reducedCompositor;
+    GpuCompositor* activeGpuCompositor = &gpuCompositor;
     bool gpuCompositorReady = false;
-
-    WebcamFrameObservation webcamObservation;
-    const auto& webcamFrame = webcamObservation.Frame();
-    auto observeWebcam = [&](const WebcamOverlayLive& overlay) {
-        const auto previous = visualGenerations.webcam;
-        const auto key = webcamObservation.Observe(visualGenerations, m_state.config.webcam.frame_provider,
-                                                   overlay.enabled && webcamProviderAvailable);
-        if (webcamFrame && key.webcam_generation != previous)
-            m_state.diagnostics.OnWebcamGenerationChanged();
-        return key;
+    std::unique_ptr<VisualSceneConsumer> visualConsumer;
+    bool visualCachesPending = false;
+    auto previewAllowsReduced = [&]() {
+        if (!m_state.preview_shared_handle_cb)
+            return true;
+        const auto demand = visualRuntime ? visualRuntime->PreviewPixelDemand() : std::nullopt;
+        return demand && demand->width <= encodeWidth && demand->height <= encodeHeight;
     };
-    auto webcamRectFor = [&](const WebcamOverlayLive& overlay) {
-        WebcamPlacement placement;
-        placement.x = overlay.overlay_x_norm;
-        placement.y = overlay.overlay_y_norm;
-        placement.w = overlay.overlay_w_norm;
-        placement.h = overlay.overlay_h_norm;
-        placement.mirror = overlay.mirror;
-
-        // Crop is a property of the monitor target, not of the backend that reads
-        // it: the blit and the encode geometry both key on hasCrop alone, and the
-        // overlay has to land in the same content rectangle they produce.
-        const int contentX = hasCrop ? cropX : 0;
-        const int contentY = hasCrop ? cropY : 0;
-        return MapWebcamPlacementToContent(placement, contentX, contentY, static_cast<int>(sourceContentWidth),
-                                           static_cast<int>(sourceContentHeight));
-    };
-
-    auto drawWebcamGpu = [&](const WebcamOverlayLive& overlay) -> bool {
-        if (!overlay.enabled || m_state.config.webcam.frame_provider == nullptr) {
-            return true;
+    auto maintainVisualScene = [&]() -> bool {
+        if (reducedCompositor && activeGpuCompositor == reducedCompositor.get() && !previewAllowsReduced()) {
+            // Promote once per session before sampling; later shrinking is deferred
+            // to avoid resize oscillation and repeated GPU resource replacement.
+            if (!gpuCompositor.TransferVisualCachesFrom(*reducedCompositor)) {
+                m_state.RecordFailure(E_FAIL, ErrorPhase::VideoCapture, "Composition demand cache transfer failed");
+                return false;
+            }
+            activeGpuCompositor = &gpuCompositor;
+            ++visualGenerations.overlay;
+            const logging::LogField fields[] = {{"width", std::to_string(sourceWidth)},
+                                                {"height", std::to_string(sourceHeight)}};
+            logging::log(logging::LogLevel::Info, "video_thread", "Preview demand promoted composition to source size",
+                         fields);
         }
-
-        if (!webcamFrame) {
+        if (!visualRuntime)
             return true;
+        if (!visualConsumer) {
+            auto prepared = VisualSceneConsumer::Prepare(visualRuntime, {d3dContext.get(), native->device_generation});
+            if (!prepared.succeeded()) {
+                m_state.RecordFailure(E_FAIL, ErrorPhase::Prepare, prepared.error()->context);
+                return false;
+            }
+            visualConsumer = std::move(*prepared.value());
+            visualCachesPending = !visualConsumer->NeedsRefresh();
+        } else if (visualConsumer->NeedsRefresh()) {
+            auto refreshed = visualConsumer->Refresh();
+            if (!refreshed.succeeded()) {
+                m_state.RecordFailure(E_FAIL, ErrorPhase::VideoCapture, refreshed.error()->context);
+                return false;
+            }
+            if (*refreshed.value() == ReadResult::Busy)
+                return true;
+            if (*refreshed.value() == ReadResult::Updated)
+                visualCachesPending = true;
         }
-        const int camW = webcamFrame->width;
-        const int camH = webcamFrame->height;
-        const auto& camBgra = webcamFrame->bgra;
-        const size_t required = (camW > 0 && camH > 0) ? static_cast<size_t>(camW) * camH * 4 : 0;
-        if (camW <= 0 || camH <= 0 || camBgra.size() < required) {
-            return true;
-        }
-
-        const WebcamPixelRect rect = webcamRectFor(overlay);
-        if (rect.w < 2 || rect.h < 2) {
-            return true;
-        }
-
-        GpuCompositor::ChromaKeyParams chroma;
-        chroma.enabled = overlay.chroma_key_enabled;
-        chroma.r = overlay.chroma_r;
-        chroma.g = overlay.chroma_g;
-        chroma.b = overlay.chroma_b;
-        chroma.tolerance = overlay.chroma_tolerance;
-        chroma.softness = overlay.chroma_softness;
-        chroma.spill_reduction = overlay.chroma_spill_reduction;
-
-        std::string compErr;
-        if (!gpuCompositor.DrawWebcam(camBgra.data(), camW, camH, rect, overlay.mirror, chroma, compErr,
-                                      overlay.opacity, webcamFrame->generation)) {
-            m_state.RecordFailure(E_FAIL, ErrorPhase::VideoCapture, "GPU webcam composite: " + compErr);
-            return false;
+        if (gpuCompositorReady && visualCachesPending) {
+            std::string error;
+            if (!activeGpuCompositor->PrepareVisualImages(visualConsumer->ImageSources(), error) ||
+                !activeGpuCompositor->PrepareVisualSprites(visualConsumer->ItemCount(), error)) {
+                m_state.RecordFailure(E_FAIL, ErrorPhase::VideoCapture, "GPU visual preparation: " + error);
+                return false;
+            }
+            visualCachesPending = false;
         }
         return true;
     };
-
+    auto sourceContentRect = [&]() {
+        return WebcamPixelRect{hasCrop ? cropX : 0, hasCrop ? cropY : 0, static_cast<int>(sourceContentWidth),
+                               static_cast<int>(sourceContentHeight)};
+    };
+    auto sampleVisualScene = [&](uint64_t time100ns) {
+        VisualSceneConsumer::Frame frame;
+        if (visualConsumer) {
+            frame = visualConsumer->Sample(CaptureTime100ns{time100ns}, sourceContentRect(),
+                                           VisualCompositionMode::Recording);
+            ++visualTrace.samples;
+            if (frame.Changed()) {
+                ++visualGenerations.overlay;
+                ++visualTrace.changes;
+            }
+            const auto items = frame.Items();
+            for (size_t index = 0; index < items.size(); ++index) {
+                const auto& item = items[index];
+                if (item.image_result == ReadResult::Updated &&
+                    std::ranges::none_of(items.first(index), [&](const auto& previous) {
+                        return previous.image_result == ReadResult::Updated && previous.token == item.token &&
+                               previous.resource_id == item.resource_id &&
+                               previous.image_sequence == item.image_sequence;
+                    })) {
+                    ++visualTrace.images_updated;
+                    m_state.diagnostics.OnWebcamGenerationChanged();
+                }
+                if (item.sprites)
+                    m_state.diagnostics.OnVisualHistorySample(item.sample_result == ReadResult::Busy,
+                                                              item.sample_result == ReadResult::NotReady);
+                if (item.sprites && item.sample_result == ReadResult::Busy)
+                    ++visualTrace.history_busy;
+                if (item.sprites && item.sample_result == ReadResult::NotReady)
+                    ++visualTrace.history_missing;
+            }
+        }
+        return frame;
+    };
+    auto drawVisualScene = [&](const VisualSceneConsumer::Frame& frame) -> bool {
+        size_t index = 0;
+        for (const auto& view : frame.Items()) {
+            std::string error;
+            const bool drawn =
+                view.sprites ? activeGpuCompositor->DrawVisualSprite(index, view.token, view.resource_id, *view.sprites,
+                                                                     sourceContentRect(), error)
+                : view.gpu   ? activeGpuCompositor->DrawVisualGpu(view.gpu->view, view.image_rect,
+                                                                  view.item->properties.placement.mirror, error,
+                                                                  view.image_opacity)
+                             : !view.cache_valid || activeGpuCompositor->DrawVisualImage(
+                                                      view.token, view.resource_id, view.image_sequence, view.image,
+                                                      view.image_rect, view.item->properties.placement.mirror,
+                                                      view.item->chroma_key, error, view.image_opacity);
+            if (!drawn) {
+                m_state.RecordFailure(E_FAIL, ErrorPhase::VideoCapture, "GPU visual composite: " + error);
+                return false;
+            }
+            ++index;
+        }
+        return true;
+    };
+    auto noteVisualSceneComposited = [&](const VisualSceneConsumer::Frame& frame) {
+        if (const auto sequence = frame.PublicationSequence(); sequence != 0) {
+            m_state.composited_visual_scene_sequence.store(sequence, std::memory_order_release);
+            m_state.composited_visual_scene_revision.store(frame.Revision().value, std::memory_order_release);
+        }
+        if (!frame.Items().empty())
+            ++visualTrace.composites;
+    };
     // Fill in the pointer state Output Duplication has not reported yet. Runs on
     // every composited frame until DXGI delivers its own pointer update, then
     // never again: DXGI's shape is the authoritative one (it carries masked and
@@ -1662,7 +2243,7 @@ void VideoThread::Run() {
         rect.h = clip.h;
 
         std::string compErr;
-        if (!gpuCompositor.DrawCursor(odCursorUploadBgra.data(), clip.w, clip.h, rect, compErr)) {
+        if (!activeGpuCompositor->DrawCursor(odCursorUploadBgra.data(), clip.w, clip.h, rect, compErr)) {
             m_state.RecordFailure(E_FAIL, ErrorPhase::VideoCapture, "GPU cursor composite: " + compErr);
             return false;
         }
@@ -1793,7 +2374,7 @@ void VideoThread::Run() {
         rect.h = clip.h;
 
         std::string compErr;
-        if (!gpuCompositor.DrawCursor(wgcCursorUploadBgra.data(), clip.w, clip.h, rect, compErr)) {
+        if (!activeGpuCompositor->DrawCursor(wgcCursorUploadBgra.data(), clip.w, clip.h, rect, compErr)) {
             ++wgcCursorTrace.draw_failed;
             m_state.RecordFailure(E_FAIL, ErrorPhase::VideoCapture, "GPU WGC cursor composite: " + compErr);
             return false;
@@ -1812,7 +2393,8 @@ void VideoThread::Run() {
                 uint8_t* dstRow = wgcCursorInvertUploadBgra.data() + static_cast<size_t>(row) * clip.w * 4u;
                 std::memcpy(dstRow, srcRow, static_cast<size_t>(clip.w) * 4u);
             }
-            if (!gpuCompositor.DrawCursorInvert(wgcCursorInvertUploadBgra.data(), clip.w, clip.h, rect, compErr)) {
+            if (!activeGpuCompositor->DrawCursorInvert(wgcCursorInvertUploadBgra.data(), clip.w, clip.h, rect,
+                                                       compErr)) {
                 ++wgcCursorTrace.draw_failed;
                 m_state.RecordFailure(E_FAIL, ErrorPhase::VideoCapture, "GPU WGC cursor invert composite: " + compErr);
                 return false;
@@ -1903,26 +2485,23 @@ void VideoThread::Run() {
         return true;
     };
 
-    auto compositeFrameGpu = [&](ID3D11Texture2D* source, const WebcamOverlayLive& overlay) -> ID3D11Texture2D* {
-        if (!gpuCompositorReady || source == nullptr) {
-            return source;
-        }
+    auto compositeFrameGpu = [&](ID3D11Texture2D* source, const VisualSceneConsumer::Frame& frame) -> ID3D11Texture2D* {
+        if (source == nullptr)
+            return nullptr;
+        const bool linearizePq = hdrNativeActive && hdrPqInputIsPq;
 
         // Before cursorActive is decided, not after: on a desktop nobody touches
         // there is no pointer update to hang this off, and the frames that need
         // the cursor are exactly the ones nothing else refreshes.
         seedOdCursorFromWin32();
 
-        const bool webcamActive = overlay.enabled && webcamProviderAvailable;
-        if (webcamActive) {
-            ++overlayTrace.composited_with_overlay;
-        }
         const bool cursorActive =
             m_state.config.capture_cursor && (!useOdCapture || (odCursorVisible && odCursorShapeValid));
-        if (!webcamActive && !cursorActive) {
+        const bool drawOverlays = gpuCompositorReady && (cursorActive || !frame.Items().empty());
+        if (!linearizePq && !drawOverlays && activeGpuCompositor != reducedCompositor.get()) {
+            noteVisualSceneComposited(frame);
             return source;
         }
-
         std::string compErr;
         // Bracket the whole composite pass for real GPU-execution time. End() is
         // issued on every return path so a failed draw never leaves the query pair
@@ -1934,15 +2513,27 @@ void VideoThread::Run() {
                 m_state.diagnostics.OnCompositionGpuTime(std::chrono::steady_clock::now(), *gpu_ms);
             }
         };
-        if (!gpuCompositor.BeginFrame(source, compErr)) {
+        if (linearizePq) {
+            std::string linearErr;
+            if (!hdrPqLinearizer.Convert(source, hdrLinearTex.get(), linearErr)) {
+                endCompositeTimer();
+                m_state.RecordFailure(E_FAIL, ErrorPhase::VideoCapture, "HDR PQ linearization: " + linearErr);
+                return nullptr;
+            }
+            source = hdrLinearTex.get();
+        }
+        if (!drawOverlays && activeGpuCompositor != reducedCompositor.get()) {
+            noteVisualSceneComposited(frame);
+            endCompositeTimer();
+            return source;
+        }
+        if (!activeGpuCompositor->BeginFrame(source, compErr)) {
             endCompositeTimer();
             m_state.RecordFailure(E_FAIL, ErrorPhase::VideoCapture, "GPU compositor begin: " + compErr);
             return nullptr;
         }
-        if (!drawWebcamGpu(overlay)) {
-            endCompositeTimer();
-            return nullptr;
-        }
+        // The cursor belongs to the desktop layer: overlays cover it, and a keyed
+        // webcam lets it show through where the key made the camera transparent.
         if (!drawCursorGpu()) {
             endCompositeTimer();
             return nullptr;
@@ -1951,12 +2542,17 @@ void VideoThread::Run() {
             endCompositeTimer();
             return nullptr;
         }
+        if (!drawVisualScene(frame)) {
+            endCompositeTimer();
+            return nullptr;
+        }
+        noteVisualSceneComposited(frame);
         endCompositeTimer();
-        return gpuCompositor.Result();
+        return activeGpuCompositor->Result();
     };
 
     // --- WGC frame pool and session ---
-    std::atomic<bool> sourceLost{false};
+    auto& sourceLost = native->source_lost;
     // OD recovery hold state (Recover branch, i.e. DXGI_ERROR_ACCESS_LOST). While
     // holding, the encode loop keeps emitting at CFR cadence (the last frame is
     // held, not black) and retries Reopen() on a throttle instead of blocking —
@@ -2123,91 +2719,8 @@ void VideoThread::Run() {
         }
     };
 
-    winrt::Windows::Graphics::Capture::Direct3D11CaptureFramePool framePool{nullptr};
-    winrt::Windows::Graphics::Capture::GraphicsCaptureSession captureSession{nullptr};
-    winrt::event_token closedToken{};
-    // Revoked on every exit of this frame, not only the normal one at the end
-    // of the encode loop: the delegate writes to a local of this frame, and the
-    // early returns between the registration and that point (first-frame
-    // timeout, converter and compositor init failures) would otherwise leave it
-    // registered against a destroyed frame.
-    struct ClosedRevoker {
-        winrt::Windows::Graphics::Capture::GraphicsCaptureItem& item;
-        winrt::event_token& token;
-        ~ClosedRevoker() {
-            if (item && token) {
-                try {
-                    item.Closed(token);
-                } catch (...) {
-                    // Teardown of a source that may already be gone; nothing left to report.
-                }
-                token = {};
-            }
-        }
-    } closedRevoker{item, closedToken};
-
-    if (!useOdCapture) {
-        try {
-            winrt::com_ptr<IDXGIDevice> dxgiDev = d3dDevice.as<IDXGIDevice>();
-            winrt::com_ptr<IInspectable> insp;
-            winrt::check_hresult(CreateDirect3D11DeviceFromDXGIDevice(dxgiDev.get(), insp.put()));
-            auto d3dWinRTDev = insp.as<winrt::Windows::Graphics::DirectX::Direct3D11::IDirect3DDevice>();
-
-            auto capSz = item.Size();
-            // BGRA8 for the SDR window path (unchanged); scRGB FP16 when the hosting
-            // display is HDR-active and HDR handling is on (wgcPlan). FP16 delivers
-            // the real HDR signal instead of DWM's silent SDR tone-map.
-            const auto wgcPoolFormat =
-                (wgcPlan.frame_pool_format == DXGI_FORMAT_R16G16B16A16_FLOAT)
-                    ? winrt::Windows::Graphics::DirectX::DirectXPixelFormat::R16G16B16A16Float
-                    : winrt::Windows::Graphics::DirectX::DirectXPixelFormat::B8G8R8A8UIntNormalized;
-            framePool = winrt::Windows::Graphics::Capture::Direct3D11CaptureFramePool::Create(d3dWinRTDev,
-                                                                                              wgcPoolFormat, 3, capSz);
-
-            captureSession = framePool.CreateCaptureSession(item);
-            captureSession.IsBorderRequired(false);
-            // WGC's built-in cursor would be baked into the source frame before
-            // webcam composition. Draw it manually through the GPU compositor so
-            // cursor z-order matches DXGI Output Duplication.
-            captureSession.IsCursorCaptureEnabled(false);
-            WgcMinUpdateIntervalResult intervalResult;
-            const HRESULT intervalHr = ConfigureWgcMinUpdateInterval(
-                captureSession.as<winrt::Windows::Foundation::IInspectable>(), &intervalResult);
-            if (FAILED(intervalHr)) {
-                char buf[112];
-                snprintf(buf, sizeof(buf), "WGC MinUpdateInterval configuration failed 0x%08lX",
-                         static_cast<unsigned long>(intervalHr));
-                m_state.RecordFailure(intervalHr, ErrorPhase::VideoCapture, buf);
-                return;
-            }
-
-            char effectiveMs[32] = "default";
-            if (intervalResult.supported) {
-                snprintf(effectiveMs, sizeof(effectiveMs), "%.3f",
-                         static_cast<double>(intervalResult.effective_ticks) / 10'000.0);
-            }
-            char targetFps[32];
-            snprintf(targetFps, sizeof(targetFps), "%.3f",
-                     static_cast<double>(m_state.config.frame_rate_num) /
-                         static_cast<double>(m_state.config.frame_rate_den));
-            const logging::LogField intervalFields[] = {{"supported", BoolText(intervalResult.supported)},
-                                                        {"requested_ms", "1.000"},
-                                                        {"effective_ms", effectiveMs},
-                                                        {"target_fps", targetFps}};
-            logging::log(intervalResult.supported ? logging::LogLevel::Info : logging::LogLevel::Warn, "video_thread",
-                         intervalResult.supported ? "WGC minimum update interval configured"
-                                                  : "WGC minimum update interval unsupported; using OS default",
-                         std::span<const logging::LogField>(intervalFields, std::size(intervalFields)));
-            captureSession.StartCapture();
-
-            closedToken = item.Closed([&sourceLost](const auto&, const auto&) { sourceLost = true; });
-        } catch (const winrt::hresult_error& e) {
-            char buf[96];
-            snprintf(buf, sizeof(buf), "WGC frame pool init failed 0x%08X", static_cast<unsigned int>(e.code().value));
-            m_state.RecordFailure(static_cast<HRESULT>(e.code().value), ErrorPhase::VideoCapture, buf);
-            return;
-        }
-    } // end if (!useOdCapture) — WGC session init
+    if (!initializeWgcCapture())
+        return;
 
     // The WGC frame pool RECYCLES its surfaces: once a frame object is
     // released, WGC renders future frames into the same texture. Anything the
@@ -2285,23 +2798,51 @@ void VideoThread::Run() {
     // real change ends the recording explicitly (same contract as the OD path),
     // never silent corner content. A minimized window is not a resize: it keeps
     // delivering frames at its iconic caption size, and those are held back.
-    WgcFrameGeometryTracker wgcGeometry({static_cast<int32_t>(sourceWidth), static_cast<int32_t>(sourceHeight)});
-    bool wgcHoldingMinimized = false;
-    auto classifyWgcFrame = [&](const winrt::Windows::Graphics::Capture::Direct3D11CaptureFrame& frame) {
+    const CaptureContentSize wgcSessionSize{sourceWidthSigned, sourceHeightSigned};
+    WgcFrameGeometryTracker wgcGeometry(wgcSessionSize, initialVisibleWindowSize);
+    bool wgcHoldingFrame = false;
+    auto classifyWgcFrame = [&](winrt::Windows::Graphics::Capture::Direct3D11CaptureFrame& frame) {
         const auto content = frame.ContentSize();
+        const CaptureContentSize contentSize{content.Width, content.Height};
         const bool minimized = targetHwnd != nullptr && IsIconic(targetHwnd) != FALSE;
-        const WgcFrameGeometry verdict = wgcGeometry.Classify({content.Width, content.Height}, minimized);
+        const bool checkVisibleSize = targetHwnd != nullptr && !minimized && contentSize != wgcSessionSize;
+        const auto visibleSize = checkVisibleSize ? WgcVisibleWindowSize(targetHwnd) : std::nullopt;
+        auto verdict = wgcGeometry.Classify(contentSize, minimized, visibleSize,
+                                            visibleSize ? std::chrono::steady_clock::now()
+                                                        : std::chrono::steady_clock::time_point{});
+        if (verdict == WgcFrameGeometry::IncompatibleContent) {
+            m_state.RecordFailure(E_FAIL, ErrorPhase::VideoCapture,
+                                  "WGC did not recover compatible frames after a window geometry transition");
+            return WgcFrameGeometry::SourceResized;
+        }
+        if (verdict == WgcFrameGeometry::RefreshCapture) {
+            const logging::LogField fields[] = {
+                {"content_size", std::to_string(content.Width) + "x" + std::to_string(content.Height)},
+                {"session_size", std::to_string(sourceWidth) + "x" + std::to_string(sourceHeight)}};
+            logging::log(logging::LogLevel::Info, "video_thread", "refreshing WGC for unchanged window geometry",
+                         std::span<const logging::LogField>(fields, std::size(fields)));
+            frame.Close();
+            // Keep the existing item and its Closed subscription. Re-resolving
+            // the HWND could attach the recorder to a different target.
+            captureSession.Close();
+            framePool.Close();
+            captureSession = nullptr;
+            framePool = nullptr;
+            if (!initializeWgcCapture(winrt::Windows::Graphics::SizeInt32{wgcSessionSize.width, wgcSessionSize.height}))
+                return WgcFrameGeometry::SourceResized;
+            verdict = WgcFrameGeometry::HoldLastFrame;
+        }
         const bool holding = verdict == WgcFrameGeometry::HoldLastFrame;
-        if (holding != wgcHoldingMinimized && verdict != WgcFrameGeometry::SourceResized) {
+        if (holding != wgcHoldingFrame && verdict != WgcFrameGeometry::SourceResized) {
             const logging::LogField fields[] = {
                 {"content_size", std::to_string(content.Width) + "x" + std::to_string(content.Height)},
                 {"window_minimized", BoolText(minimized)}};
             logging::log(logging::LogLevel::Info, "video_thread",
-                         holding ? "captured window minimized; holding last frame"
+                         holding ? "WGC window transition; holding last frame"
                                  : "captured window restored; encoding new frames",
                          std::span<const logging::LogField>(fields, std::size(fields)));
         }
-        wgcHoldingMinimized = holding;
+        wgcHoldingFrame = holding;
         if (verdict == WgcFrameGeometry::SourceResized) {
             std::ostringstream err;
             err << "capture source size changed during session from " << sourceWidth << "x" << sourceHeight << " to "
@@ -2318,6 +2859,23 @@ void VideoThread::Run() {
         QueryPerformanceCounter(&tStart);
         constexpr double kTimeoutSec = 5.0;
         bool gotFirst = false;
+        if (native->held) {
+            if (useOdCapture) {
+                if (checkOdFrame(native->held.get()) != OdFrameCheck::Ok)
+                    return;
+                d3dContext->CopyResource(odCapturedTex.get(), native->held.get());
+                odCapturedFrameTicks100ns = static_cast<int64_t>(
+                    native->held_lease ? native->held_lease->capture_qpc().value : Qpc100ns(qpcFreq));
+                odCapturedTexValid = true;
+            } else {
+                const auto copied = copyWgcFrame(native->held.get(), nullptr);
+                if (!copied)
+                    return;
+                seedWgcTex.copy_from(copied);
+            }
+            ++visualGenerations.screen;
+            gotFirst = true;
+        }
 
         // OD start-hold recovery: a game entering exclusive fullscreen exactly as
         // recording starts throws ACCESS_LOST before the first frame. Rather than
@@ -2339,7 +2897,7 @@ void VideoThread::Run() {
         constexpr double kOverallBudgetSec = std::chrono::duration<double>(kFirstFrameOverallBudget).count();
         unsigned startHoldsEntered = 0;
 
-        while (!gotFirst && !m_state.stop_requested.load()) {
+        while (!gotFirst && !m_state.stop_requested.load() && (!runtime || !runtime->stopping())) {
             if (!useOdCapture) {
                 MSG msg{};
                 while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
@@ -2477,6 +3035,10 @@ void VideoThread::Run() {
                         continue;
                     }
                     d3dContext->CopyResource(odCapturedTex.get(), rawTex);
+                    if (runtime && info.LastPresentTime.QuadPart != 0)
+                        native->TryExport(
+                            *runtime, rawTex,
+                            {QpcTicksTo100ns(static_cast<uint64_t>(info.LastPresentTime.QuadPart), qpcFreq)});
                     rawTex->Release();
                     if (info.PointerShapeBufferSize > 0 && m_state.config.capture_cursor) {
                         if (odSrc.GetFramePointerShape(&odCursorShapeInfo, odCursorBitmap))
@@ -2489,6 +3051,10 @@ void VideoThread::Run() {
                         odCursorPosY = info.PointerPosition.Position.y;
                     }
                     odSrc.ReleaseFrame();
+                    odCapturedFrameTicks100ns = static_cast<int64_t>(
+                        info.LastPresentTime.QuadPart != 0
+                            ? QpcTicksTo100ns(static_cast<uint64_t>(info.LastPresentTime.QuadPart), qpcFreq)
+                            : Qpc100ns(qpcFreq));
                     odCapturedTexValid = true;
                     gotFirst = true;
                 } else if (odHr == DXGI_ERROR_ACCESS_LOST) {
@@ -2562,6 +3128,9 @@ void VideoThread::Run() {
                                 surface.as<::Windows::Graphics::DirectX::Direct3D11::IDirect3DDxgiInterfaceAccess>();
                             winrt::com_ptr<ID3D11Texture2D> tex;
                             if (SUCCEEDED(access->GetInterface(IID_PPV_ARGS(tex.put())))) {
+                                if (runtime)
+                                    native->TryExport(*runtime, tex.get(),
+                                                      {static_cast<uint64_t>(frame.SystemRelativeTime().count())});
                                 ID3D11Texture2D* const copied = copyWgcFrame(tex.get(), nullptr);
                                 if (copied == nullptr) {
                                     // copyWgcFrame already recorded the failure.
@@ -2664,6 +3233,28 @@ void VideoThread::Run() {
     // PQ/BT.2020 P010 encode frame (colour + crop / contain-fit scale /
     // letterbox), bypassing the SDR compositor and VideoProcessor.
     if (hdrNativeActive) {
+        if (hdrPqInputIsPq) {
+            D3D11_TEXTURE2D_DESC linearDesc{};
+            linearDesc.Width = sourceWidth;
+            linearDesc.Height = sourceHeight;
+            linearDesc.MipLevels = linearDesc.ArraySize = linearDesc.SampleDesc.Count = 1;
+            linearDesc.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+            linearDesc.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+            const HRESULT linearHr =
+                CreateTrackedTexture2D(d3dDevice.get(), &linearDesc, nullptr, hdrLinearTex.put(), GpuSurfaceOwner::Hdr);
+            std::string linearErr;
+            if (FAILED(linearHr) ||
+                !hdrPqLinearizer.Init(d3dDevice.get(), d3dContext.get(), sourceWidth, sourceHeight, hdrPeakScale, false,
+                                      linearErr, hdrPaperWhiteScale, true, HdrToneMapper::Output::LinearScrgb)) {
+                m_state.RecordFailure(FAILED(linearHr) ? linearHr : E_FAIL, ErrorPhase::Prepare,
+                                      "HDR PQ linearization init: " + linearErr);
+                return;
+            }
+            logging::log(logging::LogLevel::Warn, "video_thread",
+                         "native HDR10 from a PQ10 desktop uses GPU linear-light composition; encoded webcam and "
+                         "cursor output on this capture variant still requires hardware qualification",
+                         {});
+        }
         HdrPqConverter::Geometry geom;
         geom.src_crop_x = hasCrop ? static_cast<uint32_t>(cropX) : 0u;
         geom.src_crop_y = hasCrop ? static_cast<uint32_t>(cropY) : 0u;
@@ -2678,7 +3269,8 @@ void VideoThread::Run() {
         geom.encode_width = encodeWidth;
         geom.encode_height = encodeHeight;
         std::string pqErr;
-        if (!hdrPqConverter.Init(d3dDevice.get(), d3dContext.get(), geom, hdrPqInputIsPq, hdrPqSrcFormat, pqErr)) {
+        if (!hdrPqConverter.Init(d3dDevice.get(), d3dContext.get(), geom, false, DXGI_FORMAT_R16G16B16A16_FLOAT,
+                                 pqErr)) {
             m_state.RecordFailure(E_FAIL, ErrorPhase::Prepare, "HDR10 native converter init: " + pqErr);
             if (!useOdCapture) {
                 if (captureSession != nullptr)
@@ -2688,20 +3280,6 @@ void VideoThread::Run() {
             }
             return;
         }
-        // Webcam PiP + cursor are composited in linear scRGB FP16 before the PQ
-        // conversion (see the compositor init below), so soft chroma-keyed edges
-        // blend correctly. The already-PQ R10G10B10A2 desktop variant is the
-        // exception — its surface is non-linear, so linear compositing does not
-        // apply and overlays are omitted for that (rare) sub-path.
-        if (hdrPqInputIsPq && needsGpuCompositor) {
-            logging::log(logging::LogLevel::Warn, "video_thread",
-                         "native HDR10 from an already-PQ 10-bit desktop: webcam PiP and cursor overlay are omitted "
-                         "(the surface is non-linear, so linear-light compositing does not apply)",
-                         {});
-            // Also surface this calmly through live diagnostics (not a fault).
-            std::lock_guard lk(m_state.stats_mutex);
-            m_state.stats.webcam_overlay_omitted = true;
-        }
     }
 
     // --- GPU compositor init (deferred until the capture format is known) ---
@@ -2709,10 +3287,9 @@ void VideoThread::Run() {
     // wgcPlan chose HDR); OD frames use the format negotiated from the first
     // acquired frame above. If stop was requested before the first OD frame arrived
     // the format is unknown — skip init; the encode loop below will not run.
-    // The already-PQ R10G10B10A2 native sub-path composites nothing (non-linear
-    // surface); every other path gets a compositor matched to its working format.
-    const bool nativeOverlaysUnsupported = hdrNativeActive && hdrPqInputIsPq;
-    if (needsGpuCompositor && !nativeOverlaysUnsupported && (!useOdCapture || odCapturedTex != nullptr)) {
+    // Native PQ capture is linearized before this compositor, including ticks
+    // with no active overlays, so encode, preview and metering share one format.
+    if (needsGpuCompositor && (!useOdCapture || odCapturedTex != nullptr)) {
         // Native HDR10 (FP16): overlays are composited in linear scRGB FP16 before
         // the PQ conversion. Tone-mapped HDR: composited on the SDR tone-map
         // surface (R10G10B10A2 for a 10-bit encode, else BGRA8). The compositor
@@ -2732,8 +3309,8 @@ void VideoThread::Run() {
                                   (useOdCapture ? odSrc.DisplayFacts() : wgcHdrFacts).sdr_white_level_nits)
                             : kDefaultSdrWhiteLevelNits;
         std::string compErr;
-        if (!gpuCompositor.Init(d3dDevice.get(), d3dContext.get(), compositorWidth, compositorHeight, compErr,
-                                compositorFormat, overlayRefWhiteNits)) {
+        if (!activeGpuCompositor->Init(d3dDevice.get(), d3dContext.get(), compositorWidth, compositorHeight, compErr,
+                                       compositorFormat, overlayRefWhiteNits)) {
             m_state.RecordFailure(E_FAIL, ErrorPhase::Prepare, "GPU compositor init: " + compErr);
             if (!useOdCapture) {
                 if (captureSession != nullptr)
@@ -2743,8 +3320,53 @@ void VideoThread::Run() {
             }
             return;
         }
+        char demandGate[2]{};
+        const bool demandEnabled =
+            GetEnvironmentVariableA("EXOSNAP_DEMAND_COMPOSITION", demandGate, 2) == 1 && demandGate[0] == '1';
+        RenderDemand recordingDemand{1,
+                                     1,
+                                     visualRuntime ? visualRuntime->PublishedSceneSequence() : 0,
+                                     {encodeWidth, encodeHeight},
+                                     m_state.config.frame_rate_num};
+        recordingDemand.cadence_denominator = m_state.config.frame_rate_den;
+        const auto demandPlan = ResolveCompositionDemand(
+            {sourceWidth, sourceHeight}, std::span(&recordingDemand, 1),
+            demandEnabled && !hasCrop && !m_state.config.capture_cursor && !chroma444 && !tenBit && !hdrNativeActive &&
+                !hdrToneMapActive && previewAllowsReduced() && compositorFormat == DXGI_FORMAT_B8G8R8A8_UNORM);
+        if (demandEnabled) {
+            const logging::LogField fields[] = {
+                {"source_width", std::to_string(sourceWidth)},
+                {"source_height", std::to_string(sourceHeight)},
+                {"composition_width", std::to_string(demandPlan.pixels.width)},
+                {"composition_height", std::to_string(demandPlan.pixels.height)},
+                {"output_width", std::to_string(encodeWidth)},
+                {"output_height", std::to_string(encodeHeight)},
+                {"reason", demandPlan.reduced                                           ? "compatible-sdr-demand"
+                           : hasCrop                                                    ? "crop"
+                           : m_state.config.capture_cursor                              ? "cursor"
+                           : chroma444 || tenBit || hdrNativeActive || hdrToneMapActive ? "color-representation"
+                           : !previewAllowsReduced()                                    ? "preview-demand"
+                           : compositorFormat != DXGI_FORMAT_B8G8R8A8_UNORM             ? "capture-format"
+                                                                                        : "aspect-or-no-reduction"}};
+            logging::log(logging::LogLevel::Info, "video_thread", "Experimental composition demand resolved", fields);
+        }
+        if (demandPlan.reduced) {
+            auto candidate = std::make_unique<GpuCompositor>();
+            if (candidate->Init(d3dDevice.get(), d3dContext.get(), demandPlan.pixels.width, demandPlan.pixels.height,
+                                compErr, compositorFormat, overlayRefWhiteNits, sourceWidth, sourceHeight)) {
+                reducedCompositor = std::move(candidate);
+                activeGpuCompositor = reducedCompositor.get();
+                logging::log(logging::LogLevel::Info, "video_thread",
+                             "Experimental output-size SDR composition active");
+            } else {
+                logging::log(logging::LogLevel::Warn, "video_thread",
+                             "Demand composition initialization failed; retaining source-size composition: " + compErr);
+            }
+        }
         gpuCompositorReady = true;
     }
+    if (!maintainVisualScene())
+        return;
 
     // --- Per-frame luminance analysis init (deferred: the mode and the source
     // format are only known once the capture format is negotiated) ---
@@ -2762,7 +3384,7 @@ void VideoThread::Run() {
         const RECT luminanceRegion = {hasCrop ? cropX : 0, hasCrop ? cropY : 0,
                                       (hasCrop ? cropX : 0) + static_cast<LONG>(sourceContentWidth),
                                       (hasCrop ? cropY : 0) + static_cast<LONG>(sourceContentHeight)};
-        const bool luminancePqSource = hdrNativeActive ? hdrPqInputIsPq : hdrToneMapPqSource;
+        const bool luminancePqSource = !hdrNativeActive && hdrToneMapPqSource;
         std::string lumErr;
         if (!frameLuminance.Init(d3dDevice.get(), d3dContext.get(), sourceWidth, sourceHeight, luminancePqSource,
                                  lumErr, &luminanceRegion)) {
@@ -2776,9 +3398,10 @@ void VideoThread::Run() {
     }
 
     // --- Capture + encode loop ---
-    bool av1CodecPrivateReady = false;
-    bool h264CodecPrivateReady = false;
-    bool hevcCodecPrivateReady = false;
+    bool av1CodecPrivateReady = sequenceHeaderPublished;
+    bool h264CodecPrivateReady = sequenceHeaderPublished;
+    bool hevcCodecPrivateReady = sequenceHeaderPublished;
+    bool videoPacketProduced = false;
     uint64_t lastVideoPts = 0;
     uint64_t videoFramesCaptured = 0;
     uint64_t droppedFrames = 0;
@@ -2950,20 +3573,14 @@ void VideoThread::Run() {
         if (m_state.config.video_codec == VideoCodec::H264 && !h264CodecPrivateReady) {
             std::vector<uint8_t> spsPps;
             if (annexb::ExtractH264SpsAndPps(pkt.bytes.data(), pkt.bytes.size(), spsPps)) {
-                std::lock_guard lk(m_state.premux_mutex);
-                m_state.codec_private.h264_sps_pps = std::move(spsPps);
-                m_state.codec_private.h264_ready = true;
+                m_state.premux.PublishVideo(VideoCodec::H264, std::move(spsPps));
                 h264CodecPrivateReady = true;
-                m_state.premux_cv.notify_all();
             }
         } else if (m_state.config.video_codec == VideoCodec::Hevc && !hevcCodecPrivateReady) {
             std::vector<uint8_t> vpsSpsPps;
             if (annexb::ExtractHevcVpsSpsPps(pkt.bytes.data(), pkt.bytes.size(), vpsSpsPps)) {
-                std::lock_guard lk(m_state.premux_mutex);
-                m_state.codec_private.hevc_vps_sps_pps = std::move(vpsSpsPps);
-                m_state.codec_private.hevc_ready = true;
+                m_state.premux.PublishVideo(VideoCodec::Hevc, std::move(vpsSpsPps));
                 hevcCodecPrivateReady = true;
-                m_state.premux_cv.notify_all();
             } else {
                 logging::log(logging::LogLevel::Warn, "video_thread", "HEVC VPS/SPS/PPS extraction failed on keyframe");
             }
@@ -2971,11 +3588,8 @@ void VideoThread::Run() {
             char reason[256] = {};
             std::vector<uint8_t> cp;
             if (codec_private::DeriveAv1CodecPrivate(pkt.bytes.data(), pkt.bytes.size(), cp, reason, sizeof(reason))) {
-                std::lock_guard lk(m_state.premux_mutex);
-                m_state.codec_private.av1_codec_private = std::move(cp);
-                m_state.codec_private.av1_ready = true;
+                m_state.premux.PublishVideo(VideoCodec::Av1, std::move(cp));
                 av1CodecPrivateReady = true;
-                m_state.premux_cv.notify_all();
             } else {
                 logging::LogField fields[] = {{"reason", reason}};
                 logging::log(logging::LogLevel::Warn, "video_thread", "AV1 codec private derivation failed on keyframe",
@@ -2986,7 +3600,7 @@ void VideoThread::Run() {
 
     // Helper lambda: push an encoded packet to premux or mux queue.
     // Uses h264CodecPrivateReady, hevcCodecPrivateReady, and av1CodecPrivateReady by reference.
-    auto routePacket = [&](EncodedVideoPacket pkt) -> bool {
+    auto routePacket = [&](EncodedVideoPacket pkt, std::string& route_error) -> bool {
         const size_t pkt_bytes_count = pkt.bytes.size();
         if (pkt.bytes.empty())
             return true;
@@ -2994,20 +3608,14 @@ void VideoThread::Run() {
         captureCodecPrivateFromKeyframe(pkt);
 
         {
-            std::unique_lock lk(m_state.premux_mutex);
-            bool bothReady = m_state.codec_private.VideoReady(m_state.config.video_codec) &&
-                             m_state.codec_private.AudioAllReady(m_state.audio_track_count);
-            if (!bothReady) {
-                if (m_state.video_premux.size() >= SessionState::kVideoPremuxLimit) {
-                    lk.unlock();
-                    m_state.RecordFailure(E_OUTOFMEMORY, ErrorPhase::Mux,
-                                          "Pre-mux video buffer limit (120 packets) exceeded "
-                                          "before codec private data was ready");
+            const auto route = m_state.premux.Route(pkt, m_state.config.video_codec, m_state.audio_track_count);
+            if (route != PremuxRoute::Mux) {
+                if (route == PremuxRoute::Full) {
+                    route_error = "Pre-mux video buffer limit (120 packets) exceeded "
+                                  "before codec private data was ready";
                     return false;
                 }
-                m_state.video_premux.push_back(std::move(pkt));
             } else {
-                lk.unlock();
                 // Segment boundary: if a split is armed and THIS packet is the
                 // forced keyframe, emit a SplitSentinel into the mux queue
                 // immediately before the keyframe so the mux thread finalizes the
@@ -3016,44 +3624,41 @@ void VideoThread::Run() {
                 // epoch is this packet's session PTS, so the auto interval resets
                 // off the actual boundary (manual splits therefore push the next
                 // auto split out by a full interval).
-                std::unique_lock mlk(m_state.mux_mutex);
                 // Bounded steady-state queue: wait for room BEFORE the split
                 // sentinel so the sentinel and its keyframe stay adjacent; block
                 // briefly, then fail cleanly — never drop frames or grow without
                 // limit.
-                const MuxQueueWait room = m_state.WaitForMuxQueueSpace(mlk);
+                std::optional<SplitSentinel> split;
+                if (ShouldEmitSplitSentinel(split_armed, split_forced_pts_ns, pkt.keyframe, pkt.pts_ns)) {
+                    split = SplitSentinel{current_segment_index + 1, split_armed_trigger};
+                }
+                const uint64_t packet_pts_ns = pkt.pts_ns;
+                const MuxQueueWait room = m_state.PushMuxItem(MuxItem{std::move(pkt)}, split);
                 if (room != MuxQueueWait::Ready) {
-                    mlk.unlock();
                     // Only a genuine timeout is backpressure; while stopping, a
                     // mux that stopped consuming is the shutdown policy's report to
                     // make, and an existing failure already names the cause.
                     if (room == MuxQueueWait::TimedOut) {
-                        m_state.RecordFailure(E_OUTOFMEMORY, ErrorPhase::Mux,
-                                              "Mux queue limit exceeded: the output destination "
-                                              "cannot keep up with the recording");
+                        route_error = "Mux queue limit exceeded: the output destination "
+                                      "cannot keep up with the recording";
                     } else if (room == MuxQueueWait::Stopping) {
                         logging::log(logging::LogLevel::Warn, "video_thread",
                                      "mux queue still full at stop; the tail of the video stream was not written", {});
                     }
                     return false;
                 }
-                if (ShouldEmitSplitSentinel(split_armed, split_forced_pts_ns, pkt.keyframe, pkt.pts_ns)) {
+                if (split) {
                     ++current_segment_index;
-                    segment_start_session_pts_ns = pkt.pts_ns;
+                    segment_start_session_pts_ns = packet_pts_ns;
                     if (split_auto_enabled) {
                         next_auto_threshold_ns = segment_start_session_pts_ns + split_auto_interval_ns;
                     }
-                    MuxItem split_item;
-                    split_item.payload = SplitSentinel{current_segment_index, split_armed_trigger};
-                    m_state.PushMuxItemLocked(std::move(split_item)); // sentinel: bypasses the bound
                     split_armed = false;
                 }
-                MuxItem mux_item;
-                mux_item.payload = std::move(pkt);
-                m_state.PushMuxItemLocked(std::move(mux_item));
             }
         }
 
+        videoPacketProduced = true;
         {
             std::lock_guard slk(m_state.stats_mutex);
             m_state.stats.video_frames_captured = videoFramesCaptured;
@@ -3061,13 +3666,22 @@ void VideoThread::Run() {
             m_state.stats.dropped_or_skipped_video_frames = droppedFrames + slotStallCount;
             m_state.stats.encoded_video_packets++;
             m_state.stats.video_bytes += pkt_bytes_count;
-            // Publish the video media duration live (previously only at teardown) so
-            // the duration-skew metric — video vs audio media time — is available to
-            // live diagnostics, not just the final snapshot. lastVideoPts is the newest
-            // emitted video PTS and is monotonic.
             m_state.stats.video_duration_ns = lastVideoPts;
         }
         return true;
+    };
+
+    // Defer failure publication until completed packets have reached the sink.
+    // Publishing first can interrupt the bounded mux wait and discard them.
+    auto routeEncoderPackets = [&](bool encoder_ok, std::vector<EncodedVideoPacket>& packets, std::string& error,
+                                   const char* encode_context) -> bool {
+        const bool routed = RouteEncoderPackets(encoder_ok, packets, error, routePacket);
+        if (!encoder_ok) {
+            m_state.RecordFailure(E_FAIL, ErrorPhase::VideoEncode, std::string(encode_context) + error);
+        } else if (!routed && !error.empty()) {
+            m_state.RecordFailure(E_OUTOFMEMORY, ErrorPhase::Mux, error);
+        }
+        return routed;
     };
 
     // Report per-packet diagnostics (encode latency, order-validation
@@ -3095,17 +3709,11 @@ void VideoThread::Run() {
     auto reapAndRoute = [&](uint32_t wait_head_ms) -> bool {
         std::vector<EncodedVideoPacket> reaped;
         std::string reapErr;
-        if (!encoder->ReapCompleted(reaped, reapErr, wait_head_ms)) {
-            m_state.RecordFailure(E_FAIL, ErrorPhase::VideoEncode, "Video encoder async reap: " + reapErr);
-            return false;
-        }
+        const bool reapOk = encoder->ReapCompleted(reaped, reapErr, wait_head_ms);
         const auto reap_t = std::chrono::steady_clock::now();
-        for (EncodedVideoPacket& pkt : reaped) {
+        for (const EncodedVideoPacket& pkt : reaped)
             reportPacketDiagnostics(pkt, reap_t);
-            if (!routePacket(std::move(pkt)))
-                return false;
-        }
-        return true;
+        return routeEncoderPackets(reapOk, reaped, reapErr, "Video encoder async reap: ");
     };
 
     // Bounded wait for ReapCompleted when a slot acquisition fails before
@@ -3119,8 +3727,6 @@ void VideoThread::Run() {
     // NV12/P010/AYUV→BGRA readback (format follows encodeFormat).
     // Lives until the encode loop exits; reused across multiple snapshot requests.
     winrt::com_ptr<ID3D11Texture2D> snapshotStagingTex;
-    // Callback type alias — must precede the lambda that uses it.
-    using SnapshotCallback = std::function<void(bool, uint32_t, uint32_t, std::vector<uint8_t>, std::string)>;
 
     // Native HDR10 monitoring decode (PQ/BT.2020 P010 -> tone-mapped SDR BGRA),
     // shared by the snapshot readback and the live preview tap. Its transfer
@@ -3140,7 +3746,7 @@ void VideoThread::Run() {
     // NOTE: The Map(D3D11_MAP_READ) call below provides the minimal synchronization point;
     //       it stalls the thread until the GPU completes the CopyResource, typically <1 ms.
     auto performSnapshotIfRequested = [&](ID3D11Texture2D* source) {
-        if (!m_state.snapshot_requested.load() || source == nullptr)
+        if (!m_state.HasPendingSnapshot() || source == nullptr)
             return;
 
         // Lazily allocate the staging texture on first use. Matches encodeFormat
@@ -3163,15 +3769,7 @@ void VideoThread::Run() {
                 char errbuf[80];
                 snprintf(errbuf, sizeof(errbuf), "snapshot staging tex failed 0x%08lX",
                          static_cast<unsigned long>(shr));
-                SnapshotCallback pending_cb;
-                {
-                    std::lock_guard lk(m_state.snapshot_callback_mutex);
-                    pending_cb = std::move(m_state.snapshot_callback);
-                    m_state.snapshot_callback = nullptr;
-                    m_state.snapshot_requested.store(false);
-                }
-                if (pending_cb)
-                    pending_cb(false, 0, 0, {}, errbuf);
+                m_state.CompleteSnapshot(false, 0, 0, {}, errbuf);
                 return;
             }
         }
@@ -3183,19 +3781,10 @@ void VideoThread::Run() {
         D3D11_MAPPED_SUBRESOURCE mapped{};
         HRESULT mhr = d3dContext->Map(snapshotStagingTex.get(), 0, D3D11_MAP_READ, 0, &mapped);
 
-        SnapshotCallback pending_cb;
-        {
-            std::lock_guard lk(m_state.snapshot_callback_mutex);
-            pending_cb = std::move(m_state.snapshot_callback);
-            m_state.snapshot_callback = nullptr;
-            m_state.snapshot_requested.store(false);
-        }
-
         if (FAILED(mhr)) {
             char errbuf[80];
             snprintf(errbuf, sizeof(errbuf), "snapshot map failed 0x%08lX", static_cast<unsigned long>(mhr));
-            if (pending_cb)
-                pending_cb(false, 0, 0, {}, errbuf);
+            m_state.CompleteSnapshot(false, 0, 0, {}, errbuf);
             return;
         }
 
@@ -3257,8 +3846,7 @@ void VideoThread::Run() {
 
         d3dContext->Unmap(snapshotStagingTex.get(), 0);
 
-        if (pending_cb)
-            pending_cb(true, encodeWidth, encodeHeight, std::move(bgra), {});
+        m_state.CompleteSnapshot(true, encodeWidth, encodeHeight, std::move(bgra), {});
     };
     int32_t lastRealFrameSlot = -1;
 
@@ -3275,12 +3863,9 @@ void VideoThread::Run() {
     // to the consumer once, on creation, together with the display transform the
     // consumer must apply (an FP16 scRGB tap is tone-mapped preview-side).
     //
-    // The only untapped session is the already-PQ R10G10B10A2 native sub-path:
-    // its surface is non-linear PQ with no linear intermediate, so the preview
-    // keeps its own WGC capture there. See product-spec / KNOWN_LIMITATIONS.
-    PreviewTapPlan previewTapPlan =
-        ResolvePreviewTapPlan(hdrNativeActive, hdrPqInputIsPq, hdrPeakScale, hdrPaperWhiteScale);
-    PreviewSharedTexture previewSharedTex;
+    // Native capture reaches this tap as linear FP16, including PQ desktops.
+    PreviewTapPlan previewTapPlan = ResolvePreviewTapPlan(hdrNativeActive, hdrPeakScale, hdrPaperWhiteScale);
+    auto previewSharedTex = std::make_unique<PreviewSharedTexture>();
     bool previewSharedInitFailed = false;
     bool previewTransportPoisoned = false;
     PreviewPublishGate previewGate(kPreviewMinIntervalNs);
@@ -3313,18 +3898,16 @@ void VideoThread::Run() {
             hdrToneMapper.SetDisplayScales(state.tone_map_peak_scale, state.paper_white_scale);
         }
         if (gpuCompositorReady && hdrNativeActive)
-            gpuCompositor.SetOverlayReferenceWhiteNits(state.overlay_reference_white_nits);
+            activeGpuCompositor->SetOverlayReferenceWhiteNits(state.overlay_reference_white_nits);
 
         // Re-resolved rather than assigned field by field: which scalars are
         // meaningful for this session is the plan's decision, and there must not
         // be a second copy of it here.
-        previewTapPlan =
-            ResolvePreviewTapPlan(hdrNativeActive, hdrPqInputIsPq, state.peak_scale, state.paper_white_scale);
+        previewTapPlan = ResolvePreviewTapPlan(hdrNativeActive, state.peak_scale, state.paper_white_scale);
         // Dropping the shared texture is what re-announces the descriptor: the
         // handle callback is one-shot by contract, so the next tapped frame
         // creates a texture and hands the consumer the new transform with it.
-        if (previewTapPlan.tap_enabled)
-            previewSharedTex.Reset();
+        previewSharedTex->Reset();
 
         const logging::LogField fields[] = {
             {"sdr_white_level_nits", std::to_string(sessionDisplayFacts.sdr_white_level_nits)},
@@ -3381,7 +3964,9 @@ void VideoThread::Run() {
     auto tapPreviewSource = [&](ID3D11Texture2D* vpInput, uint64_t pts_ns) {
         if (!m_state.preview_shared_handle_cb)
             return; // no consumer registered -- zero cost beyond this check
-        if (previewSharedInitFailed || vpInput == nullptr || !previewTapPlan.tap_enabled)
+        if (activeGpuCompositor == reducedCompositor.get() && !previewAllowsReduced())
+            return;
+        if (previewSharedInitFailed || vpInput == nullptr)
             return;
         // Counted AFTER the cheap disqualifiers and BEFORE the gate: a zero here
         // says the tap never had a frame to offer, which is a different defect
@@ -3391,35 +3976,51 @@ void VideoThread::Run() {
             return; // throttle to ~30 Hz
         m_state.diagnostics.OnPreviewTapGatePass();
 
-        if (!previewSharedTex.Valid()) {
-            D3D11_TEXTURE2D_DESC srcDesc{};
-            vpInput->GetDesc(&srcDesc);
+        D3D11_TEXTURE2D_DESC srcDesc{};
+        vpInput->GetDesc(&srcDesc);
+        std::optional<PreviewSharedTexture::PublishResult> firstPublish;
+        double firstPublishMs = 0;
+        if (!previewSharedTex->Valid() || previewSharedTex->Width() != srcDesc.Width ||
+            previewSharedTex->Height() != srcDesc.Height || previewSharedTex->Format() != srcDesc.Format) {
+            auto replacement = std::make_unique<PreviewSharedTexture>();
             HANDLE ntHandle = nullptr;
             std::string err;
-            if (!previewSharedTex.Create(d3dDevice.get(), srcDesc.Width, srcDesc.Height, srcDesc.Format, &ntHandle,
-                                         err)) {
+            if (!replacement->Create(d3dDevice.get(), srcDesc.Width, srcDesc.Height, srcDesc.Format, &ntHandle, err)) {
                 previewSharedInitFailed = true;
                 logging::log(logging::LogLevel::Warn, "video_thread",
-                             "preview shared texture init failed; preview tap disabled for this session: " + err, {});
+                             "preview shared texture replacement failed: " + err, {});
                 return;
             }
-            // One-shot: ownership of the NT handle transfers to the consumer, which
-            // opens it on its render device and CloseHandle's it. Must return fast
-            // and must not touch D3D on this (video) thread.
-            m_state.preview_shared_handle_cb(ntHandle, srcDesc.Width, srcDesc.Height, previewTapPlan.desc);
+            if (reducedCompositor) {
+                const auto start = std::chrono::steady_clock::now();
+                firstPublish = replacement->TryPublish(d3dContext.get(), vpInput);
+                firstPublishMs =
+                    std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+            }
+            if (firstPublish && !firstPublish->published()) {
+                CloseHandle(ntHandle);
+                previewSharedInitFailed = true;
+                return;
+            }
+            previewSharedTex = std::move(replacement);
+            auto tap = previewTapPlan.desc;
+            tap.logical_width = sourceWidth;
+            tap.logical_height = sourceHeight;
+            m_state.preview_shared_handle_cb(ntHandle, srcDesc.Width, srcDesc.Height, tap);
             m_state.diagnostics.OnPreviewTapSharedTextureReady();
         }
-
         // Non-blocking publish of the composited frame (observation-only; the encode
         // path continues regardless of whether the preview picked up this frame).
         // Time the CPU submission cost of the copy; the display present itself runs
         // on the consumer's (UI) render thread, outside this engine path.
         const auto prev_t0 = std::chrono::steady_clock::now();
-        const PreviewSharedTexture::PublishResult publish = previewSharedTex.TryPublish(d3dContext.get(), vpInput);
+        const PreviewSharedTexture::PublishResult publish =
+            firstPublish ? *firstPublish : previewSharedTex->TryPublish(d3dContext.get(), vpInput);
         const bool published = publish.published();
         const auto prev_t1 = std::chrono::steady_clock::now();
-        m_state.diagnostics.OnPreviewCopy(prev_t1,
-                                          std::chrono::duration<double, std::milli>(prev_t1 - prev_t0).count());
+        m_state.diagnostics.OnPreviewCopy(
+            prev_t1,
+            firstPublish ? firstPublishMs : std::chrono::duration<double, std::milli>(prev_t1 - prev_t0).count());
         m_state.diagnostics.OnPreviewTapPublish(publish.acquire, publish.released_ok);
         // Logged once per session, not per frame: an abandoned keyed mutex or a
         // failed release does not recover, so every later tick would repeat it.
@@ -3467,6 +4068,12 @@ void VideoThread::Run() {
         HRESULT ivHr = videoDevice->CreateVideoProcessorInputView(vpInput, videoEnum.get(), &ivDesc, view.put());
         if (FAILED(ivHr) || view == nullptr)
             return nullptr;
+        if (reducedCompositor) {
+            D3D11_TEXTURE2D_DESC inputDesc{};
+            vpInput->GetDesc(&inputDesc);
+            const RECT inputRect{0, 0, static_cast<LONG>(inputDesc.Width), static_cast<LONG>(inputDesc.Height)};
+            videoContext->VideoProcessorSetStreamSourceRect(videoProcessor.get(), 0, TRUE, &inputRect);
+        }
         cachedInputView = view;
         cachedInputViewTex = vpInput;
         return cachedInputView.get();
@@ -3558,8 +4165,10 @@ void VideoThread::Run() {
         };
         std::vector<CaptureRingEntry> captureRing;
         size_t ringHead = 0;                // next physical slot to overwrite (round-robin)
-        uint64_t lastEmittedPresentQpc = 0; // present-QPC of the last frame handed to the encoder
-        bool phaseRingHasFrame = false;     // true once any live entry exists since last reset
+        uint64_t lastEmittedPresentQpc = 0; // Selection watermark, including a deferred composition.
+        uint64_t lastCompositedPresentQpc = 0;
+        bool selectedDesktopPending = false;
+        bool phaseRingHasFrame = false; // true once any live entry exists since last reset
         // Reused scratch for linearising the round-robin ring into ascending present
         // order each tick — hoisted out of the hot loop so the two vectors are
         // allocated once (reserved to the ring size) and only cleared per tick.
@@ -3595,7 +4204,11 @@ void VideoThread::Run() {
             }
         }
 
-        while (!m_state.stop_requested.load()) {
+        while (!m_state.stop_requested.load() && (!runtime || !runtime->stopping())) {
+            if (!maintainVisualScene())
+                goto end_encode_loop;
+            if (runtime)
+                native->Poll();
             const uint64_t workerWake100ns = Qpc100ns(qpcFreq);
             if (!useOdCapture) {
                 MSG msg{};
@@ -3726,6 +4339,10 @@ void VideoThread::Run() {
                         if (diag_recording)
                             m_state.diagnostics.OnPhaseRingCursorOnlyEventIgnored();
                     }
+                    if (runtime && info.LastPresentTime.QuadPart != 0)
+                        native->TryExport(
+                            *runtime, rawTex,
+                            {QpcTicksTo100ns(static_cast<uint64_t>(info.LastPresentTime.QuadPart), qpcFreq)});
                     rawTex->Release();
                     if (info.PointerShapeBufferSize > 0 && m_state.config.capture_cursor) {
                         if (odSrc.GetFramePointerShape(&odCursorShapeInfo, odCursorBitmap)) {
@@ -3828,6 +4445,9 @@ void VideoThread::Run() {
                                 // Copy out of the pool while the frame object is
                                 // still alive — the pool recycles this surface as
                                 // soon as the frame is released (see wgcCapturedTex).
+                                if (runtime)
+                                    native->TryExport(*runtime, tex.get(),
+                                                      {static_cast<uint64_t>(frame.SystemRelativeTime().count())});
                                 ID3D11Texture2D* const copied = copyWgcFrame(tex.get(), heldWgcTex.get());
                                 if (copied == nullptr) {
                                     // copyWgcFrame already recorded the failure.
@@ -3956,25 +4576,33 @@ void VideoThread::Run() {
             // burst workload after process suspension.
             uint64_t catchUpFrames = 0;
             while (currentElapsed100ns >= next_tick_100ns && catchUpFrames < kMaxCatchUpFrames) {
+                if (!maintainVisualScene())
+                    goto end_encode_loop;
                 // Whole-tick frame-time bracket (composite + tonemap + VP-Blt +
                 // encode + route). Emitted only on the emit path below, so dropped
                 // ticks are not counted as frame-time samples.
                 const auto tick_t0 = std::chrono::steady_clock::now();
                 const uint64_t pts_ns = cfr_frame_idx * frame_interval_ns;
 
-                int32_t slot = encoder->AcquireFreeSlot();
-                if (slot < 0) {
+                auto acquired = encoder->AcquireInputSlot();
+                if (acquired.status == EncoderInputSlotStatus::Busy) {
                     // No free input slot: give the async encoder a bounded chance to
                     // reap a completion and free one before counting a drop.
                     if (!reapAndRoute(kSlotWaitMs))
                         goto end_encode_loop;
-                    slot = encoder->AcquireFreeSlot();
+                    acquired = encoder->AcquireInputSlot();
                 }
-                if (slot < 0) {
+                if (acquired.status == EncoderInputSlotStatus::Invalid) {
+                    m_state.RecordFailure(E_FAIL, ErrorPhase::VideoEncode,
+                                          "Video encoder returned an invalid input slot");
+                    goto end_encode_loop;
+                }
+                if (acquired.status == EncoderInputSlotStatus::Busy) {
                     ++slotStallCount;
                     m_state.diagnostics.OnSlotStall();
                     break; // retry this tick next outer iteration once a slot is free
                 }
+                const int32_t slot = acquired.index;
 
                 bool frameWritten = false;
                 uint64_t selectedPresentNs = 0;
@@ -4018,6 +4646,11 @@ void VideoThread::Run() {
                         m_state.diagnostics.OnFrameDroppedCoalesced();
                     freshSelection = dec.emit;
                     if (dec.emit) {
+                        if (selectedDesktopPending) {
+                            ++droppedFrames;
+                            m_state.diagnostics.OnFrameDroppedCoalesced();
+                        }
+                        selectedDesktopPending = true;
                         lastEmittedPresentQpc = presentQpcsAscending[dec.index];
                         // Consume the emitted entry and every skipped/older one so they
                         // are not re-selected or counted again as eviction drops.
@@ -4034,10 +4667,7 @@ void VideoThread::Run() {
                         // No fresh frame near this slot -> existing duplicate / CFR-skip path.
                         rawSourceTex = nullptr;
                     }
-                    if (lastEmittedPresentQpc != 0) {
-                        selectedPresentNs = (lastEmittedPresentQpc / qpcFreq) * 1000000000ULL +
-                                            (lastEmittedPresentQpc % qpcFreq) * 1000000000ULL / qpcFreq;
-                    }
+
                     // Seed: until a reference NV12 exists (session start) the
                     // ring may be empty while odCapturedTex already holds the
                     // first frame from the wait loop — use it so a static
@@ -4051,71 +4681,45 @@ void VideoThread::Run() {
                         useOdCapture ? (odCapturedTexValid ? odCapturedTex.get() : nullptr) : pendingWgcTex.get();
                 }
 
-                // A screen capture only yields a frame when the screen changes, but the
-                // webcam does not stop moving with it. Without this, a still desktop
-                // duplicates the last composited frame and the picture-in-picture freezes
-                // inside the recording. Composite the live webcam onto the held screen
-                // instead and encode it as a real frame.
-                //
-                // OD recovery: during a hold the drain is skipped, so rawSourceTex is null
-                // and the CFR duplicate path below re-emits the last frame (frozen) until
-                // Reopen() succeeds. Re-compositing is forbidden there — it touches
-                // display-tied GPU resources while the captured output is gone.
                 ID3D11Texture2D* const heldScreenTex = useOdCapture ? odCapturedTex.get() : heldWgcTex.get();
-                // Sampled before the key is taken, so a pointer move or overlay
-                // edit lands in this tick's key instead of the next one's.
                 sampleWgcCursor();
-                const WebcamOverlayLive overlay = sampleOverlay();
-                const VisualFrameKey currentVisualKey = observeWebcam(overlay);
-                const bool cursorOverlayMoved =
+                VisualSceneConsumer::Frame visualFrame;
+                if (!odHolding && (rawSourceTex != nullptr || heldScreenTex != nullptr))
+                    visualFrame = sampleVisualScene(epochQpc100ns + cfr_frame_idx * frame_interval_100ns);
+                const VisualFrameKey currentVisualKey = MakeVisualFrameKey(visualGenerations);
+                const bool dynamicOverlayChanged =
                     !haveLastCompositedKey ||
                     currentVisualKey.cursor_generation != lastCompositedKey.cursor_generation ||
                     currentVisualKey.overlay_generation != lastCompositedKey.overlay_generation;
-                const bool webcamMoved = overlay.enabled && webcamProviderAvailable &&
-                                         (!haveLastCompositedKey ||
-                                          currentVisualKey.webcam_generation != lastCompositedKey.webcam_generation);
-                const bool dynamicOverlayChanged = cursorOverlayMoved || webcamMoved;
-                // Attributed, not pooled: cursorOverlayMoved is true for a pointer
-                // move as well, and a measurement of the overlay cannot use a
-                // count that a moving cursor also raises.
-                const bool overlayMoved = !haveLastCompositedKey ||
-                                          currentVisualKey.overlay_generation != lastCompositedKey.overlay_generation;
-                // The counter asks whether the camera moved, which the
-                // recomposition decision above does not: that one must also fire
-                // when there is no previous key, and counting the first composite
-                // would report motion on a session that had none.
-                if (GenerationAdvanced(haveLastCompositedKey, currentVisualKey.webcam_generation,
-                                       lastCompositedKey.webcam_generation)) {
-                    ++overlayTrace.webcam_generation_changes;
+                const bool visualDeferred = visualFrame.Deferred();
+                if (visualDeferred) {
+                    visualFrame = {};
+                    rawSourceTex = nullptr;
+                    freshSelection = false;
+                    selectedPresentNs = 0;
+                    if (useOdCapture)
+                        odCapturedTexValid = true;
                 }
-                // The same structural preconditions the decision below uses, with
-                // the overlay term taken from the sampler instead of the frame
-                // key. Without this a run on a source that never holds -- output
-                // duplication on this machine delivers at the encode cadence
-                // whether the desktop changes or not -- reports zero
-                // recompositions and looks identical to one whose edits never
-                // reached the key at all.
-                if (overlayChangedThisTick && rawSourceTex == nullptr && !odHolding && heldScreenTex != nullptr) {
-                    ++overlayTrace.hold_opportunities;
-                }
-                if (ShouldRecompositeHeldScreen(rawSourceTex != nullptr, odHolding, dynamicOverlayChanged,
-                                                heldScreenTex != nullptr)) {
-                    ++wgcCursorTrace.recomposited_for_overlay;
-                    if (overlayMoved) {
-                        ++overlayTrace.recomposited_for_overlay;
-                    }
+                if (!visualDeferred &&
+                    ShouldRecompositeHeldScreen(rawSourceTex != nullptr, odHolding, dynamicOverlayChanged,
+                                                heldScreenTex != nullptr, selectedDesktopPending)) {
+                    if (dynamicOverlayChanged)
+                        ++wgcCursorTrace.recomposited_for_overlay;
+                    if (visualFrame.Changed())
+                        ++visualTrace.held_recompositions;
                     rawSourceTex = heldScreenTex;
+                    freshSelection = usePhaseCorrect && selectedDesktopPending;
                 }
-
                 if (rawSourceTex != nullptr && hdrNativeActive) {
                     // Native HDR10: composite webcam/cursor in linear scRGB FP16,
                     // then convert straight into the P010 slot (colour + geometry).
                     const auto comp_t0 = std::chrono::steady_clock::now();
-                    ID3D11Texture2D* nativeSrc = compositeFrameGpu(rawSourceTex, overlay);
+                    ID3D11Texture2D* nativeSrc = compositeFrameGpu(rawSourceTex, visualFrame);
+                    visualFrame = {};
                     const auto comp_t1 = std::chrono::steady_clock::now();
                     m_state.diagnostics.OnCompositorSubmit(
                         comp_t1, std::chrono::duration<double, std::milli>(comp_t1 - comp_t0).count(),
-                        needsGpuCompositor);
+                        needsGpuCompositor || hdrPqInputIsPq);
                     if (nativeSrc == nullptr) {
                         encoder->ReleaseSlot(slot);
                         goto end_encode_loop;
@@ -4171,7 +4775,8 @@ void VideoThread::Run() {
                         encoder->ReleaseSlot(slot);
                         goto end_encode_loop;
                     }
-                    ID3D11Texture2D* vpInput = compositeFrameGpu(sdrSourceTex, overlay);
+                    ID3D11Texture2D* vpInput = compositeFrameGpu(sdrSourceTex, visualFrame);
+                    visualFrame = {};
                     const auto comp_t1 = std::chrono::steady_clock::now();
                     m_state.diagnostics.OnCompositorSubmit(
                         comp_t1, std::chrono::duration<double, std::milli>(comp_t1 - comp_t0).count(),
@@ -4272,6 +4877,17 @@ void VideoThread::Run() {
                     m_state.diagnostics.OnReusedYuvFrame();
                 }
 
+                visualFrame = {};
+                if (usePhaseCorrect) {
+                    if (frameWritten && rawSourceTex != nullptr) {
+                        lastCompositedPresentQpc = lastEmittedPresentQpc;
+                        selectedDesktopPending = false;
+                    }
+                    if (lastCompositedPresentQpc != 0) {
+                        selectedPresentNs = (lastCompositedPresentQpc / qpcFreq) * 1000000000ULL +
+                                            (lastCompositedPresentQpc % qpcFreq) * 1000000000ULL / qpcFreq;
+                    }
+                }
                 if (!frameWritten) {
                     // Release the slot and skip the tick. Two very different causes end
                     // up here and must not share a counter: a source frame was available
@@ -4309,21 +4925,16 @@ void VideoThread::Run() {
                 for (const EncodedVideoPacket& pkt : pkts)
                     reportPacketDiagnostics(pkt, enc_t1);
 
-                if (!encOk) {
-                    m_state.RecordFailure(E_FAIL, ErrorPhase::VideoEncode, "Video encoder encode (CFR): " + encErr);
+                if (encOk) {
+                    m_state.diagnostics.OnCfrOutput(enc_t1, idealSlotNs, selectedPresentNs,
+                                                    usePhaseCorrect ? freshSelection : frameWritten, ringOccupancy,
+                                                    frame_interval_ns, Qpc100ns(qpcFreq) * 100);
+                    ++videoFramesCaptured;
+                    lastVideoPts = pts_ns;
+                }
+
+                if (!routeEncoderPackets(encOk, pkts, encErr, "Video encoder encode (CFR): "))
                     goto end_encode_loop;
-                }
-
-                m_state.diagnostics.OnCfrOutput(enc_t1, idealSlotNs, selectedPresentNs,
-                                                usePhaseCorrect ? freshSelection : frameWritten, ringOccupancy,
-                                                frame_interval_ns, Qpc100ns(qpcFreq) * 100);
-                ++videoFramesCaptured;
-                lastVideoPts = pts_ns;
-
-                for (EncodedVideoPacket& pkt : pkts) {
-                    if (!routePacket(std::move(pkt)))
-                        goto end_encode_loop;
-                }
 
                 const auto tick_t1 = std::chrono::steady_clock::now();
                 m_state.diagnostics.OnVideoTickTime(
@@ -4356,8 +4967,32 @@ void VideoThread::Run() {
 
         // Present-cadence tap state (DXGI OD only): previous frame's LastPresentTime (QPC).
         uint64_t vfrLastPresentQpc = 0;
+        uint64_t vfrLastSubmissionNs = 0;
+        uint64_t vfrMuxProgressFloorNs = 0;
+        winrt::com_ptr<ID3D11Texture2D> vfrCachedPicture;
+        bool vfrCachedPictureValid = false;
+        winrt::com_ptr<ID3D11Texture2D> vfrHeldDesktop;
+        int64_t vfrHeldDesktopTicks100ns = 0;
+        uint64_t vfrHeldDesktopGeneration = 0;
+        bool vfrDesktopPending = false;
+        uint64_t vfrNextVisualSample100ns = 0;
+        {
+            D3D11_TEXTURE2D_DESC cacheDesc{};
+            nv12Textures.front()->GetDesc(&cacheDesc);
+            cacheDesc.BindFlags = 0;
+            const HRESULT cacheHr = CreateTrackedTexture2D(d3dDevice.get(), &cacheDesc, nullptr, vfrCachedPicture.put(),
+                                                           GpuSurfaceOwner::EncoderInputs);
+            if (FAILED(cacheHr)) {
+                m_state.RecordFailure(cacheHr, ErrorPhase::Prepare, "VFR encoder heartbeat picture allocation failed");
+                goto end_encode_loop;
+            }
+        }
 
-        while (!m_state.stop_requested.load()) {
+        while (!m_state.stop_requested.load() && (!runtime || !runtime->stopping())) {
+            if (!maintainVisualScene())
+                goto end_encode_loop;
+            if (runtime)
+                native->Poll();
             if (!useOdCapture) {
                 MSG msg{};
                 while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
@@ -4470,6 +5105,10 @@ void VideoThread::Run() {
                         if (diag_recording)
                             m_state.diagnostics.OnScreenGenerationChanged();
                     }
+                    if (runtime && info.LastPresentTime.QuadPart != 0)
+                        native->TryExport(
+                            *runtime, rawTex,
+                            {QpcTicksTo100ns(static_cast<uint64_t>(info.LastPresentTime.QuadPart), qpcFreq)});
                     rawTex->Release();
                     if (info.PointerShapeBufferSize > 0 && m_state.config.capture_cursor) {
                         if (odSrc.GetFramePointerShape(&odCursorShapeInfo, odCursorBitmap)) {
@@ -4492,8 +5131,8 @@ void VideoThread::Run() {
                     // meaningful for a real desktop present.
                     if (acquireKind == OdAcquireKind::DesktopPresent) {
                         const auto lpt = static_cast<uint64_t>(info.LastPresentTime.QuadPart);
-                        latestFrameTicks100ns =
-                            static_cast<int64_t>(lpt / qpcFreq * 10000000ULL + lpt % qpcFreq * 10000000ULL / qpcFreq);
+                        latestFrameTicks100ns = static_cast<int64_t>(QpcTicksTo100ns(lpt, qpcFreq));
+                        odCapturedFrameTicks100ns = latestFrameTicks100ns;
                     }
                     odSrc.ReleaseFrame();
                     if (diag_recording && acquireKind == OdAcquireKind::DesktopPresent)
@@ -4519,9 +5158,8 @@ void VideoThread::Run() {
                     }
                 }
                 if (odCapturedTexValid) {
-                    latestTex = odCapturedTex; // borrow — not released in loop
-                    if (latestFrameTicks100ns == 0)
-                        latestFrameTicks100ns = static_cast<int64_t>(Qpc100ns(qpcFreq));
+                    latestTex = odCapturedTex; // Retained engine-owned capture.
+                    latestFrameTicks100ns = odCapturedFrameTicks100ns;
                 }
             } else if (drainStep == CaptureDrainStep::DrainWgc) {
                 // WGC: drain frame pool — keep latest (always drain, even when paused)
@@ -4572,6 +5210,9 @@ void VideoThread::Run() {
                                 surface.as<::Windows::Graphics::DirectX::Direct3D11::IDirect3DDxgiInterfaceAccess>();
                             winrt::com_ptr<ID3D11Texture2D> tex;
                             if (SUCCEEDED(access->GetInterface(IID_PPV_ARGS(tex.put())))) {
+                                if (runtime)
+                                    native->TryExport(*runtime, tex.get(),
+                                                      {static_cast<uint64_t>(frame.SystemRelativeTime().count())});
                                 ID3D11Texture2D* const copied = copyWgcFrame(tex.get(), nullptr);
                                 if (copied == nullptr) {
                                     // copyWgcFrame already recorded the failure.
@@ -4637,239 +5278,325 @@ void VideoThread::Run() {
                 vfr_was_paused = false;
             }
 
-            if (latestTex != nullptr) {
-                // Establish video epoch (also published for the muxer's A/V
-                // alignment). The epoch is clamped so it never precedes the
-                // session start (plus any pause served before the first frame):
-                // a first DXGI frame can carry a LastPresentTime from before
-                // recording began (static desktop), and an origin in the past
-                // inflates every later frame's PTS by that idle gap — the
-                // published A/V epoch and the internal PTS origin must be the
-                // SAME clamped value, or audio shifts away from the picture by
-                // the gap.
-                if (!videoEpochSet) {
-                    videoEpochTicks100ns = ClampedVfrVideoEpochTicks100ns(latestFrameTicks100ns, vfrEpochFloor100ns);
-                    videoEpochSet = true;
-                    // Publish the epoch the PTS timeline is actually built on,
-                    // not the moment this frame happened to be processed. VFR
-                    // PTS is `frame timestamp - videoEpochTicks100ns`, and both
-                    // WGC SystemRelativeTime and DXGI LastPresentTime are QPC
-                    // readings in 100 ns units — the same axis as
-                    // session_start_qpc_100ns — so publishing "now" instead put
-                    // the A/V alignment out by the capture-to-process latency.
-                    // (The CFR path has no such split: it derives PTS from the
-                    // same epoch value it publishes.)
-                    m_state.video_epoch_qpc_100ns.store(static_cast<uint64_t>(videoEpochTicks100ns));
-                    // Which of the two the clamp produced decides what the epoch is
-                    // worth to a measurement: the frame's own timestamp is an
-                    // instant on the QPC axis, the floor is only a bound below it.
-                    const auto epochFields =
-                        VideoEpochLogFields(static_cast<uint64_t>(videoEpochTicks100ns), qpcFreq,
-                                            VfrVideoEpochSource(videoEpochTicks100ns, latestFrameTicks100ns));
-                    logging::log(logging::LogLevel::Info, "video_thread", kVideoEpochLogMessage, epochFields);
-                }
-
-                int64_t deltaTicks = latestFrameTicks100ns - videoEpochTicks100ns;
-                if (deltaTicks < 0)
-                    deltaTicks = 0;
-                uint64_t framePts_ns = static_cast<uint64_t>(deltaTicks) * 100ULL;
-                if (videoFramesCaptured > 0 && framePts_ns <= lastVideoPts) {
-                    framePts_ns = lastVideoPts + 1;
-                }
-                lastVideoPts = framePts_ns;
-
-                // Whole-tick frame-time bracket (VFR): from slot acquire to after
-                // the packet is routed. Emitted only on the emit paths below.
-                const auto tick_t0 = std::chrono::steady_clock::now();
-
-                // Acquire a free input slot
-                int32_t slot = encoder->AcquireFreeSlot();
-                if (slot < 0) {
-                    // No free input slot: give the async encoder a bounded chance to
-                    // reap a completion and free one before counting a drop.
+            const bool desktopArrived = latestTex != nullptr && (vfrHeldDesktop == nullptr ||
+                                                                 visualGenerations.screen != vfrHeldDesktopGeneration);
+            if (desktopArrived) {
+                vfrHeldDesktop = latestTex;
+                vfrHeldDesktopTicks100ns = latestFrameTicks100ns;
+                vfrHeldDesktopGeneration = visualGenerations.screen;
+                vfrDesktopPending = true;
+            }
+            const uint64_t visualNow100ns = Qpc100ns(qpcFreq);
+            if (vfrHeldDesktop != nullptr && !odHolding &&
+                (desktopArrived || visualNow100ns >= vfrNextVisualSample100ns)) {
+                vfrNextVisualSample100ns = visualNow100ns + frame_interval_100ns;
+                auto acquired = encoder->AcquireInputSlot();
+                if (acquired.status == EncoderInputSlotStatus::Busy && vfrDesktopPending) {
                     if (!reapAndRoute(kSlotWaitMs))
                         goto end_encode_loop;
-                    slot = encoder->AcquireFreeSlot();
+                    acquired = encoder->AcquireInputSlot();
                 }
-
-                if (slot >= 0 && hdrNativeActive) {
-                    // Native HDR10 (VFR): composite webcam/cursor in linear scRGB
-                    // FP16, then convert straight into the P010 slot.
-                    sampleWgcCursor();
-                    const WebcamOverlayLive overlay = sampleOverlay();
-                    observeWebcam(overlay);
-                    const auto comp_t0 = std::chrono::steady_clock::now();
-                    ID3D11Texture2D* nativeSrc = compositeFrameGpu(latestTex.get(), overlay);
-                    const auto comp_t1 = std::chrono::steady_clock::now();
-                    m_state.diagnostics.OnCompositorSubmit(
-                        comp_t1, std::chrono::duration<double, std::milli>(comp_t1 - comp_t0).count(),
-                        needsGpuCompositor);
-                    if (nativeSrc == nullptr) {
-                        encoder->ReleaseSlot(slot);
-                        goto end_encode_loop;
-                    }
-                    if (useOdCapture) {
+                if (acquired.status == EncoderInputSlotStatus::Invalid) {
+                    m_state.RecordFailure(E_FAIL, ErrorPhase::VideoEncode,
+                                          "Video encoder returned an invalid input slot");
+                    goto end_encode_loop;
+                }
+                if (acquired.status == EncoderInputSlotStatus::Busy) {
+                    if (vfrDesktopPending) {
+                        ++slotStallCount;
+                        m_state.diagnostics.OnSlotStall();
+                        m_state.diagnostics.OnFrameDroppedBackpressure();
+                        vfrDesktopPending = false;
                         odCapturedTexValid = false;
                     }
-
-                    // Live WYSIWYG preview tap: share the composited (or raw) FP16
-                    // scRGB frame; the preview tone-maps it for display (see CFR path).
-                    tapPreviewSource(nativeSrc, framePts_ns);
-
-                    const auto conv_t0 = std::chrono::steady_clock::now();
-                    if (!encodeNativeHdrSlot(nativeSrc, slot)) {
-                        encoder->ReleaseSlot(slot);
-                        goto end_encode_loop;
-                    }
-                    const auto conv_t1 = std::chrono::steady_clock::now();
-                    m_state.diagnostics.OnVpbltSubmit(
-                        conv_t1, std::chrono::duration<double, std::milli>(conv_t1 - conv_t0).count());
-                    latestTex = nullptr;
-
-                    lastRealFrameSlot = slot;
-                    performSnapshotIfRequested(nv12Textures[static_cast<size_t>(slot)].get());
-                    maybeArmSplit(framePts_ns);
-
-                    std::vector<EncodedVideoPacket> pkts;
-                    std::string encErr;
-                    m_state.diagnostics.OnEncodeSubmitted();
-                    const auto enc_t0 = std::chrono::steady_clock::now();
-                    bool encOk = encoder->EncodeFrame(slot, framePts_ns, encodeWidth, encodeHeight, pkts, encErr);
-                    const auto enc_t1 = std::chrono::steady_clock::now();
-                    m_state.diagnostics.OnEncodeSubmitCost(
-                        enc_t1, std::chrono::duration<double, std::milli>(enc_t1 - enc_t0).count());
-                    for (const EncodedVideoPacket& pkt : pkts)
-                        reportPacketDiagnostics(pkt, enc_t1);
-                    if (!encOk) {
-                        m_state.RecordFailure(E_FAIL, ErrorPhase::VideoEncode, "Video encoder encode: " + encErr);
-                        break;
-                    }
-                    ++videoFramesCaptured;
-                    for (EncodedVideoPacket& pkt : pkts) {
-                        if (!routePacket(std::move(pkt)))
-                            goto end_encode_loop;
-                    }
-                    const auto tick_t1 = std::chrono::steady_clock::now();
-                    m_state.diagnostics.OnVideoTickTime(
-                        tick_t1, std::chrono::duration<double, std::milli>(tick_t1 - tick_t0).count());
-                } else if (slot >= 0) {
-                    sampleWgcCursor();
-                    const WebcamOverlayLive overlay = sampleOverlay();
-                    observeWebcam(overlay);
-                    const auto comp_t0 = std::chrono::steady_clock::now();
-                    ID3D11Texture2D* sdrSourceTex = toneMapIfHdr(latestTex.get());
-                    if (sdrSourceTex == nullptr) {
-                        encoder->ReleaseSlot(slot);
-                        goto end_encode_loop;
-                    }
-                    ID3D11Texture2D* vpInput = compositeFrameGpu(sdrSourceTex, overlay);
-                    const auto comp_t1 = std::chrono::steady_clock::now();
-                    m_state.diagnostics.OnCompositorSubmit(
-                        comp_t1, std::chrono::duration<double, std::milli>(comp_t1 - comp_t0).count(),
-                        needsGpuCompositor);
-                    if (vpInput == nullptr) {
-                        encoder->ReleaseSlot(slot);
-                        goto end_encode_loop;
-                    }
-                    if (useOdCapture) {
-                        odCapturedTexValid = false;
+                    Sleep(1);
+                    continue;
+                }
+                const int32_t slot = acquired.index;
+                sampleWgcCursor();
+                latestFrameTicks100ns =
+                    vfrDesktopPending ? vfrHeldDesktopTicks100ns : static_cast<int64_t>(visualNow100ns);
+                auto visualFrame = sampleVisualScene(static_cast<uint64_t>(latestFrameTicks100ns));
+                const auto currentVisualKey = MakeVisualFrameKey(visualGenerations);
+                const bool overlayChanged = !haveLastCompositedKey ||
+                                            currentVisualKey.cursor_generation != lastCompositedKey.cursor_generation ||
+                                            currentVisualKey.overlay_generation != lastCompositedKey.overlay_generation;
+                if (visualFrame.Deferred() || (!vfrDesktopPending && !overlayChanged)) {
+                    visualFrame = {};
+                    encoder->ReleaseSlot(slot);
+                } else {
+                    if (!vfrDesktopPending)
+                        ++visualTrace.held_recompositions;
+                    latestTex = vfrHeldDesktop;
+                    // A static desktop may report a present time before recording began.
+                    // Packet timestamps and A/V alignment must use the same clamped epoch.
+                    if (!videoEpochSet) {
+                        videoEpochTicks100ns =
+                            ClampedVfrVideoEpochTicks100ns(latestFrameTicks100ns, vfrEpochFloor100ns);
+                        videoEpochSet = true;
+                        // Publish the epoch the PTS timeline is actually built on,
+                        // not the moment this frame happened to be processed. VFR
+                        // PTS is `frame timestamp - videoEpochTicks100ns`, and both
+                        // WGC SystemRelativeTime and DXGI LastPresentTime are QPC
+                        // readings in 100 ns units — the same axis as
+                        // session_start_qpc_100ns — so publishing "now" instead put
+                        // the A/V alignment out by the capture-to-process latency.
+                        // (The CFR path has no such split: it derives PTS from the
+                        // same epoch value it publishes.)
+                        m_state.video_epoch_qpc_100ns.store(static_cast<uint64_t>(videoEpochTicks100ns));
+                        // Which of the two the clamp produced decides what the epoch is
+                        // worth to a measurement: the frame's own timestamp is an
+                        // instant on the QPC axis, the floor is only a bound below it.
+                        const auto epochFields =
+                            VideoEpochLogFields(static_cast<uint64_t>(videoEpochTicks100ns), qpcFreq,
+                                                VfrVideoEpochSource(videoEpochTicks100ns, latestFrameTicks100ns));
+                        logging::log(logging::LogLevel::Info, "video_thread", kVideoEpochLogMessage, epochFields);
                     }
 
-                    // Live WYSIWYG preview tap: share the composited pre-encode frame
-                    // (works for 4:4:4 too; non-blocking, never stalls the encode below).
-                    tapPreviewSource(vpInput, framePts_ns);
+                    int64_t deltaTicks = latestFrameTicks100ns - videoEpochTicks100ns;
+                    if (deltaTicks < 0)
+                        deltaTicks = 0;
+                    uint64_t framePts_ns = static_cast<uint64_t>(deltaTicks) * 100ULL;
+                    if (videoFramesCaptured > 0)
+                        framePts_ns = VfrPicturePts(framePts_ns, lastVideoPts, vfrMuxProgressFloorNs);
+                    lastVideoPts = framePts_ns;
 
-                    // RGB -> NV12/P010 via VideoProcessorBlt into the selected slot's
-                    // view, reusing the per-tick-cached input view (see acquireInputView).
-                    ID3D11VideoProcessorInputView* inputView = acquireInputView(vpInput);
+                    // Whole-tick frame-time bracket (VFR): from slot acquire to after
+                    // the packet is routed. Emitted only on the emit paths below.
+                    const auto tick_t0 = std::chrono::steady_clock::now();
 
-                    if (inputView != nullptr) {
-                        D3D11_VIDEO_PROCESSOR_STREAM stream{};
-                        stream.Enable = TRUE;
-                        stream.pInputSurface = inputView;
-
-                        const auto vp_t0 = std::chrono::steady_clock::now();
-                        vpbltGpuTimer.Begin(d3dContext.get());
-                        hr = videoContext->VideoProcessorBlt(videoProcessor.get(), videoOutputViews[slot].get(), 0, 1,
-                                                             &stream);
-                        vpbltGpuTimer.End(d3dContext.get());
-                        const auto vp_t1 = std::chrono::steady_clock::now();
-                        m_state.diagnostics.OnVpbltSubmit(
-                            vp_t1, std::chrono::duration<double, std::milli>(vp_t1 - vp_t0).count());
-                        if (const auto vp_gpu_ms = vpbltGpuTimer.Poll(d3dContext.get())) {
-                            m_state.diagnostics.OnRgbToYuvGpuTime(vp_t1, *vp_gpu_ms);
-                        }
-
-                        latestTex = nullptr;
-
-                        std::string ayuvErr;
-                        if (SUCCEEDED(hr) && !finalizeEncodeSurface(slot, ayuvErr)) {
-                            m_state.RecordFailure(E_FAIL, ErrorPhase::VideoEncode, "RGB->AYUV convert: " + ayuvErr);
+                    if (slot >= 0 && hdrNativeActive) {
+                        // Native HDR10 (VFR): composite webcam/cursor in linear scRGB
+                        // FP16, then convert straight into the P010 slot.
+                        const auto comp_t0 = std::chrono::steady_clock::now();
+                        ID3D11Texture2D* nativeSrc = compositeFrameGpu(latestTex.get(), visualFrame);
+                        visualFrame = {};
+                        const auto comp_t1 = std::chrono::steady_clock::now();
+                        m_state.diagnostics.OnCompositorSubmit(
+                            comp_t1, std::chrono::duration<double, std::milli>(comp_t1 - comp_t0).count(),
+                            needsGpuCompositor || hdrPqInputIsPq);
+                        if (nativeSrc == nullptr) {
                             encoder->ReleaseSlot(slot);
                             goto end_encode_loop;
                         }
-                        if (SUCCEEDED(hr)) {
-                            // Capture frame snapshot on real frames (VFR path).
-                            lastRealFrameSlot = slot;
-                            performSnapshotIfRequested(nv12Textures[static_cast<size_t>(slot)].get());
+                        if (useOdCapture) {
+                            odCapturedTexValid = false;
+                        }
 
-                            // Arm a split boundary for this submission (see CFR path).
-                            maybeArmSplit(framePts_ns);
+                        // Live WYSIWYG preview tap: share the composited (or raw) FP16
+                        // scRGB frame; the preview tone-maps it for display (see CFR path).
+                        tapPreviewSource(nativeSrc, framePts_ns);
 
-                            std::vector<EncodedVideoPacket> pkts;
-                            std::string encErr;
-                            m_state.diagnostics.OnEncodeSubmitted();
-                            const auto enc_t0 = std::chrono::steady_clock::now();
-                            bool encOk =
-                                encoder->EncodeFrame(slot, framePts_ns, encodeWidth, encodeHeight, pkts, encErr);
-                            const auto enc_t1 = std::chrono::steady_clock::now();
-                            m_state.diagnostics.OnEncodeSubmitCost(
-                                enc_t1, std::chrono::duration<double, std::milli>(enc_t1 - enc_t0).count());
-                            for (const EncodedVideoPacket& pkt : pkts)
-                                reportPacketDiagnostics(pkt, enc_t1);
+                        const auto conv_t0 = std::chrono::steady_clock::now();
+                        if (!encodeNativeHdrSlot(nativeSrc, slot)) {
+                            encoder->ReleaseSlot(slot);
+                            goto end_encode_loop;
+                        }
+                        const auto conv_t1 = std::chrono::steady_clock::now();
+                        m_state.diagnostics.OnVpbltSubmit(
+                            conv_t1, std::chrono::duration<double, std::milli>(conv_t1 - conv_t0).count());
+                        latestTex = nullptr;
 
-                            if (!encOk) {
-                                m_state.RecordFailure(E_FAIL, ErrorPhase::VideoEncode,
-                                                      "Video encoder encode: " + encErr);
-                                break;
-                            }
+                        d3dContext->CopyResource(vfrCachedPicture.get(), nv12Textures[slot].get());
+                        vfrCachedPictureValid = true;
+                        lastRealFrameSlot = slot;
+                        performSnapshotIfRequested(nv12Textures[static_cast<size_t>(slot)].get());
+                        maybeArmSplit(framePts_ns);
 
+                        std::vector<EncodedVideoPacket> pkts;
+                        std::string encErr;
+                        m_state.diagnostics.OnEncodeSubmitted();
+                        const auto enc_t0 = std::chrono::steady_clock::now();
+                        bool encOk = encoder->EncodeFrame(slot, framePts_ns, encodeWidth, encodeHeight, pkts, encErr);
+                        const auto enc_t1 = std::chrono::steady_clock::now();
+                        m_state.diagnostics.OnEncodeSubmitCost(
+                            enc_t1, std::chrono::duration<double, std::milli>(enc_t1 - enc_t0).count());
+                        for (const EncodedVideoPacket& pkt : pkts)
+                            reportPacketDiagnostics(pkt, enc_t1);
+                        if (encOk) {
                             ++videoFramesCaptured;
+                            vfrLastSubmissionNs = framePts_ns;
+                        }
+                        if (!routeEncoderPackets(encOk, pkts, encErr, "Video encoder encode: "))
+                            goto end_encode_loop;
+                        const auto tick_t1 = std::chrono::steady_clock::now();
+                        m_state.diagnostics.OnVideoTickTime(
+                            tick_t1, std::chrono::duration<double, std::milli>(tick_t1 - tick_t0).count());
+                    } else if (slot >= 0) {
 
-                            for (EncodedVideoPacket& pkt : pkts) {
-                                if (!routePacket(std::move(pkt)))
-                                    goto end_encode_loop;
+                        const auto comp_t0 = std::chrono::steady_clock::now();
+                        ID3D11Texture2D* sdrSourceTex = toneMapIfHdr(latestTex.get());
+                        if (sdrSourceTex == nullptr) {
+                            encoder->ReleaseSlot(slot);
+                            goto end_encode_loop;
+                        }
+                        ID3D11Texture2D* vpInput = compositeFrameGpu(sdrSourceTex, visualFrame);
+                        visualFrame = {};
+                        const auto comp_t1 = std::chrono::steady_clock::now();
+                        m_state.diagnostics.OnCompositorSubmit(
+                            comp_t1, std::chrono::duration<double, std::milli>(comp_t1 - comp_t0).count(),
+                            needsGpuCompositor);
+                        if (vpInput == nullptr) {
+                            encoder->ReleaseSlot(slot);
+                            goto end_encode_loop;
+                        }
+                        if (useOdCapture) {
+                            odCapturedTexValid = false;
+                        }
+
+                        // Live WYSIWYG preview tap: share the composited pre-encode frame
+                        // (works for 4:4:4 too; non-blocking, never stalls the encode below).
+                        tapPreviewSource(vpInput, framePts_ns);
+
+                        // RGB -> NV12/P010 via VideoProcessorBlt into the selected slot's
+                        // view, reusing the per-tick-cached input view (see acquireInputView).
+                        ID3D11VideoProcessorInputView* inputView = acquireInputView(vpInput);
+
+                        if (inputView != nullptr) {
+                            D3D11_VIDEO_PROCESSOR_STREAM stream{};
+                            stream.Enable = TRUE;
+                            stream.pInputSurface = inputView;
+
+                            const auto vp_t0 = std::chrono::steady_clock::now();
+                            vpbltGpuTimer.Begin(d3dContext.get());
+                            hr = videoContext->VideoProcessorBlt(videoProcessor.get(), videoOutputViews[slot].get(), 0,
+                                                                 1, &stream);
+                            vpbltGpuTimer.End(d3dContext.get());
+                            const auto vp_t1 = std::chrono::steady_clock::now();
+                            m_state.diagnostics.OnVpbltSubmit(
+                                vp_t1, std::chrono::duration<double, std::milli>(vp_t1 - vp_t0).count());
+                            if (const auto vp_gpu_ms = vpbltGpuTimer.Poll(d3dContext.get())) {
+                                m_state.diagnostics.OnRgbToYuvGpuTime(vp_t1, *vp_gpu_ms);
                             }
 
-                            const auto tick_t1 = std::chrono::steady_clock::now();
-                            m_state.diagnostics.OnVideoTickTime(
-                                tick_t1, std::chrono::duration<double, std::milli>(tick_t1 - tick_t0).count());
+                            latestTex = nullptr;
+
+                            std::string ayuvErr;
+                            if (SUCCEEDED(hr) && !finalizeEncodeSurface(slot, ayuvErr)) {
+                                m_state.RecordFailure(E_FAIL, ErrorPhase::VideoEncode, "RGB->AYUV convert: " + ayuvErr);
+                                encoder->ReleaseSlot(slot);
+                                goto end_encode_loop;
+                            }
+                            if (SUCCEEDED(hr)) {
+                                d3dContext->CopyResource(vfrCachedPicture.get(), nv12Textures[slot].get());
+                                vfrCachedPictureValid = true;
+                                // Capture frame snapshot on real frames (VFR path).
+                                lastRealFrameSlot = slot;
+                                performSnapshotIfRequested(nv12Textures[static_cast<size_t>(slot)].get());
+
+                                // Arm a split boundary for this submission (see CFR path).
+                                maybeArmSplit(framePts_ns);
+
+                                std::vector<EncodedVideoPacket> pkts;
+                                std::string encErr;
+                                m_state.diagnostics.OnEncodeSubmitted();
+                                const auto enc_t0 = std::chrono::steady_clock::now();
+                                bool encOk =
+                                    encoder->EncodeFrame(slot, framePts_ns, encodeWidth, encodeHeight, pkts, encErr);
+                                const auto enc_t1 = std::chrono::steady_clock::now();
+                                m_state.diagnostics.OnEncodeSubmitCost(
+                                    enc_t1, std::chrono::duration<double, std::milli>(enc_t1 - enc_t0).count());
+                                for (const EncodedVideoPacket& pkt : pkts)
+                                    reportPacketDiagnostics(pkt, enc_t1);
+
+                                if (encOk) {
+                                    ++videoFramesCaptured;
+                                    vfrLastSubmissionNs = framePts_ns;
+                                }
+
+                                if (!routeEncoderPackets(encOk, pkts, encErr, "Video encoder encode: "))
+                                    goto end_encode_loop;
+
+                                const auto tick_t1 = std::chrono::steady_clock::now();
+                                m_state.diagnostics.OnVideoTickTime(
+                                    tick_t1, std::chrono::duration<double, std::milli>(tick_t1 - tick_t0).count());
+                            } else {
+                                // Acquired, never submitted: hand the slot back, or eight
+                                // such ticks leave the encoder with no free slot for the
+                                // rest of the session (the CFR path does the same, see
+                                // ClassifyCfrTickDrop).
+                                encoder->ReleaseSlot(slot);
+                                ++droppedFrames;
+                                m_state.diagnostics.OnFrameDroppedProcessingFailure();
+                            }
                         } else {
-                            // Acquired, never submitted: hand the slot back, or eight
-                            // such ticks leave the encoder with no free slot for the
-                            // rest of the session (the CFR path does the same, see
-                            // ClassifyCfrTickDrop).
+                            latestTex = nullptr;
                             encoder->ReleaseSlot(slot);
                             ++droppedFrames;
                             m_state.diagnostics.OnFrameDroppedProcessingFailure();
                         }
                     } else {
+                        // No free slot — drop the frame and skip
                         latestTex = nullptr;
-                        encoder->ReleaseSlot(slot);
-                        ++droppedFrames;
-                        m_state.diagnostics.OnFrameDroppedProcessingFailure();
+                        ++slotStallCount;
+                        m_state.diagnostics.OnSlotStall();
+                        m_state.diagnostics.OnFrameDroppedBackpressure();
                     }
-                } else {
-                    // No free slot — drop the frame and skip
-                    latestTex = nullptr;
-                    ++slotStallCount;
-                    m_state.diagnostics.OnSlotStall();
-                    m_state.diagnostics.OnFrameDroppedBackpressure();
-                }
 
-                anyWork = true;
+                    visualFrame = {};
+                    lastCompositedKey = currentVisualKey;
+                    haveLastCompositedKey = true;
+                    vfrDesktopPending = false;
+                    anyWork = true;
+                }
             }
 
+            if (videoEpochSet && !anyWork) {
+                const uint64_t now100ns = Qpc100ns(qpcFreq);
+                const uint64_t nowNs = now100ns > static_cast<uint64_t>(videoEpochTicks100ns)
+                                           ? (now100ns - static_cast<uint64_t>(videoEpochTicks100ns)) * 100
+                                           : 0;
+                if (NeedsVfrEncoderHeartbeat(encoder->PendingFrames(), vfrCachedPictureValid, nowNs,
+                                             vfrLastSubmissionNs)) {
+                    const auto acquired = encoder->AcquireInputSlot();
+                    if (acquired.status == EncoderInputSlotStatus::Invalid) {
+                        m_state.RecordFailure(E_FAIL, ErrorPhase::VideoEncode,
+                                              "Video encoder returned an invalid input slot");
+                        goto end_encode_loop;
+                    }
+                    if (acquired.status == EncoderInputSlotStatus::Available) {
+                        const int32_t slot = acquired.index;
+                        const auto tickStarted = std::chrono::steady_clock::now();
+                        // Read from an independent cache, never an input surface
+                        // whose ownership is still held by the encoder.
+                        d3dContext->CopyResource(nv12Textures[slot].get(), vfrCachedPicture.get());
+                        const uint64_t ptsNs = VfrPicturePts(nowNs, lastVideoPts, vfrMuxProgressFloorNs);
+                        maybeArmSplit(ptsNs);
+                        std::vector<EncodedVideoPacket> packets;
+                        std::string error;
+                        m_state.diagnostics.OnEncodeSubmitted();
+                        const auto started = std::chrono::steady_clock::now();
+                        const bool ok = encoder->EncodeFrame(slot, ptsNs, encodeWidth, encodeHeight, packets, error);
+                        const auto finished = std::chrono::steady_clock::now();
+                        m_state.diagnostics.OnEncodeSubmitCost(
+                            finished, std::chrono::duration<double, std::milli>(finished - started).count());
+                        for (const auto& packet : packets)
+                            reportPacketDiagnostics(packet, finished);
+                        if (ok) {
+                            ++videoFramesCaptured;
+                            m_state.diagnostics.OnVfrEncoderHeartbeat();
+                            lastVideoPts = vfrLastSubmissionNs = ptsNs;
+                        }
+                        if (!routeEncoderPackets(ok, packets, error, "VFR encoder heartbeat: "))
+                            goto end_encode_loop;
+                        m_state.diagnostics.OnVideoTickTime(
+                            finished, std::chrono::duration<double, std::milli>(finished - tickStarted).count());
+                        anyWork = true;
+                    }
+                } else if (videoPacketProduced && encoder->PendingFrames() == 0 && !split_armed &&
+                           nowNs >= vfrMuxProgressFloorNs + 250000000ULL) {
+                    // With no delayed picture, authorize idle audio progress.
+                    // Later capture PTS cannot precede this committed floor.
+                    const auto room = m_state.PushMuxItem(MuxItem{VideoProgressSentinel{nowNs}});
+                    if (room != MuxQueueWait::Ready) {
+                        if (room == MuxQueueWait::TimedOut)
+                            m_state.RecordFailure(E_OUTOFMEMORY, ErrorPhase::Mux,
+                                                  "Mux queue limit exceeded while publishing idle video progress");
+                        goto end_encode_loop;
+                    }
+                    vfrMuxProgressFloorNs = nowNs;
+                }
+            }
             if (!anyWork)
                 Sleep(1);
         }
@@ -4904,54 +5631,62 @@ end_encode_loop:
     }
 
     // --- Stop capture ---
-    if (useOdCapture) {
-        odSrc.Close();
-    } else {
-        try {
-            if (captureSession != nullptr) {
-                captureSession.Close();
-                captureSession = nullptr;
-            }
-            if (framePool != nullptr) {
-                framePool.Close();
-                framePool = nullptr;
-            }
+    if (!runtime || !runtime->HasRawReaders()) {
+        if (useOdCapture) {
+            native->od_open = false;
+            odSrc.Close();
+        } else {
             try {
-                item.Closed(closedToken);
-                closedToken = {};
+                if (captureSession != nullptr) {
+                    captureSession.Close();
+                    captureSession = nullptr;
+                }
+                if (framePool != nullptr) {
+                    framePool.Close();
+                    framePool = nullptr;
+                }
+                try {
+                    item.Closed(closedToken);
+                    closedToken = {};
+                } catch (...) {
+                    // Teardown, and deliberately silent: the session has already
+                    // ended, the file is finalized below, and a revoke/Close that
+                    // throws on a source that is already gone has nothing left to
+                    // report. Unlike the acquire paths above, nothing downstream can
+                    // mistake this for a running recording.
+                }
             } catch (...) {
-                // Teardown, and deliberately silent: the session has already
-                // ended, the file is finalized below, and a revoke/Close that
-                // throws on a source that is already gone has nothing left to
-                // report. Unlike the acquire paths above, nothing downstream can
-                // mistake this for a running recording.
+                // Same boundary as above, for Close() on the session or the pool.
             }
-        } catch (...) {
-            // Same boundary as above, for Close() on the session or the pool.
         }
     }
 
-    // Emitted for every WGC session with the cursor on, including the ones where
-    // nothing went wrong: the counters are only useful against a baseline, and a
-    // line that appears solely on failure has none. samples==0 means the sampler
-    // never ran, which is itself distinct from every outcome it can report.
-    // Emitted for both backends and for every session with a webcam attached,
-    // including the ones where nothing went wrong: a counter that appeared only on
-    // failure would have no baseline to be read against.
-    if (webcamProviderAvailable) {
+    if (visualRuntime) {
         const logging::LogField fields[] = {
-            {"samples", std::to_string(overlayTrace.samples)},
-            {"generation_changes", std::to_string(overlayTrace.generation_changes)},
-            {"webcam_generation_changes", std::to_string(overlayTrace.webcam_generation_changes)},
-            {"webcam_gpu_uploads", std::to_string(gpuCompositor.WebcamUploadCount())},
-            {"hold_opportunities", std::to_string(overlayTrace.hold_opportunities)},
-            {"recomposited_for_overlay", std::to_string(overlayTrace.recomposited_for_overlay)},
-            {"composited_with_overlay", std::to_string(overlayTrace.composited_with_overlay)},
+            {"samples", std::to_string(visualTrace.samples)},
+            {"changes", std::to_string(visualTrace.changes)},
+            {"images_updated", std::to_string(visualTrace.images_updated)},
+            {"history_busy", std::to_string(visualTrace.history_busy)},
+            {"history_missing", std::to_string(visualTrace.history_missing)},
+            {"held_recompositions", std::to_string(visualTrace.held_recompositions)},
+            {"composites", std::to_string(visualTrace.composites)},
+            {"image_gpu_uploads", std::to_string(gpuCompositor.WebcamUploadCount() +
+                                                 (reducedCompositor ? reducedCompositor->WebcamUploadCount() : 0))},
+            {"atlas_gpu_uploads",
+             std::to_string(gpuCompositor.SpriteAtlasUploadCount() +
+                            (reducedCompositor ? reducedCompositor->SpriteAtlasUploadCount() : 0))},
+            {"quads_drawn", std::to_string(gpuCompositor.SpriteQuadDrawCount() +
+                                           (reducedCompositor ? reducedCompositor->SpriteQuadDrawCount() : 0))},
+            {"plan_rebuilds", std::to_string(visualConsumer ? visualConsumer->PlanRebuildCount() : 0)},
+            {"plan_reuses", std::to_string(visualConsumer ? visualConsumer->PlanReuseCount() : 0)},
+            {"pipeline_binds", std::to_string(gpuCompositor.PipelineBindCount() +
+                                              (reducedCompositor ? reducedCompositor->PipelineBindCount() : 0))},
+            {"pipeline_reuses", std::to_string(gpuCompositor.PipelineReuseCount() +
+                                               (reducedCompositor ? reducedCompositor->PipelineReuseCount() : 0))},
             {"backend", useOdCapture ? "od" : "wgc"}};
-        logging::log(logging::LogLevel::Info, "video_thread", kWebcamOverlaySummaryLogMessage,
+        logging::log(logging::LogLevel::Info, "video_thread", "visual scene summary",
                      std::span<const logging::LogField>(fields, std::size(fields)));
     }
-
     if (!useOdCapture && m_state.config.capture_cursor) {
         const logging::LogField fields[] = {
             {"samples", std::to_string(wgcCursorTrace.samples)},
@@ -5012,23 +5747,14 @@ end_encode_loop:
             captureCodecPrivateFromKeyframe(pkt);
 
             {
-                std::unique_lock lk(m_state.premux_mutex);
-                bool bothReady = m_state.codec_private.VideoReady(m_state.config.video_codec) &&
-                                 m_state.codec_private.AudioAllReady(m_state.audio_track_count);
-                if (!bothReady) {
-                    if (m_state.video_premux.size() < SessionState::kVideoPremuxLimit) {
-                        m_state.video_premux.push_back(std::move(pkt));
-                    }
-                } else {
-                    lk.unlock();
+                const auto route = m_state.premux.Route(pkt, m_state.config.video_codec, m_state.audio_track_count);
+                if (route == PremuxRoute::Mux) {
                     MuxItem mi;
                     mi.payload = std::move(pkt);
-                    std::unique_lock mlk(m_state.mux_mutex);
                     // Bounded steady-state queue (same policy as the live loop):
                     // wait for room, then fail cleanly rather than grow unbounded.
-                    const MuxQueueWait room = m_state.WaitForMuxQueueSpace(mlk);
+                    const MuxQueueWait room = m_state.PushMuxItem(std::move(mi));
                     if (room != MuxQueueWait::Ready) {
-                        mlk.unlock();
                         // Only a genuine timeout is backpressure (see the live loop).
                         if (room == MuxQueueWait::TimedOut) {
                             m_state.RecordFailure(E_OUTOFMEMORY, ErrorPhase::Mux,
@@ -5039,7 +5765,6 @@ end_encode_loop:
                         }
                         break;
                     }
-                    m_state.PushMuxItemLocked(std::move(mi));
                 }
             }
 
@@ -5052,7 +5777,9 @@ end_encode_loop:
     }
 
     // --- Unregister encoder resources + destroy ---
-    encoder->Destroy();
+    encoderInputLifetime.Destroy();
+    if (output)
+        output->ReleaseEncoder();
 
     // --- Update final stats ---
     {
@@ -5064,11 +5791,15 @@ end_encode_loop:
     }
 
     // --- Push video EOS sentinel ---
-    {
-        MuxItem eos;
-        eos.payload = VideoEosSentinel{};
-        std::lock_guard lk(m_state.mux_mutex);
-        m_state.PushMuxItemLocked(std::move(eos)); // sentinel: bypasses the queue bound
+    m_state.mux_queue.PushSentinel(VideoEosSentinel{});
+    if (output) {
+        output->VideoDrained();
+        runtime->OutputDetached(output);
+    }
+    if (runtime && runtime->HasRawReaders()) {
+        if (!native->held_lease && odCapturedTex)
+            native->held = odCapturedTex;
+        PumpRawReaders(*native);
     }
 
     // Cleanup slot views and textures
@@ -5078,10 +5809,6 @@ end_encode_loop:
     }
     videoProcessor = nullptr;
     videoEnum = nullptr;
-    videoContext = nullptr;
-    videoDevice = nullptr;
-    d3dContext = nullptr;
-    d3dDevice = nullptr;
 }
 
 } // namespace exosnap::engine

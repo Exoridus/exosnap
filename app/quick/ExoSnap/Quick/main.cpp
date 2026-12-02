@@ -1,4 +1,5 @@
 #include <exosnap/engine/performance_measurements.h>
+#include <gamepad/gamepad.h>
 // Not inside the EXOSNAP_ENABLE_AUTO_RECORD_HARNESS block below, and that is
 // the whole contract: --pseudo-localize is armed by argv and by nothing else
 // (see PseudoLocalization.h), so its translator has to exist in every
@@ -9,6 +10,9 @@
 #include "QuickApplication.h"
 #include "QuickLiveVerifySource.h"
 #include "QuickWindowGeometry.h"
+#include "i18n/Language.h"
+#include "settings/AppSettingsStore.h"
+#include "settings/ConfigPaths.h"
 #if defined(EXOSNAP_ENABLE_AUTO_RECORD_HARNESS)
 #include "NotificationsAdapter.h"
 #include "QuickAutoEditHarness.h"
@@ -25,7 +29,6 @@
 #include "live_verify/LiveVerifyControlServer.h"
 #include "live_verify/LiveVerifyOptions.h"
 #include "observability/WindowIdentity.h"
-#include "services/ElevatedRelaunch.h"
 #include "services/RecordingCoordinator.h"
 #include "services/UpdateFeedOverride.h"
 #include "services/VerifyReinstallMode.h"
@@ -38,15 +41,18 @@
 #include <QApplication>
 #include <QCoreApplication>
 #include <QElapsedTimer>
+#include <QFileInfo>
 #include <QGuiApplication>
 #include <QIcon>
 #include <QImage>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QMessageBox>
 #include <QMetaMethod>
 #include <QMetaProperty>
 #include <QPainter>
+#include <QQmlListReference>
 #include <QQuickItem>
 #include <QQuickItemGrabResult>
 #include <QQuickStyle>
@@ -139,43 +145,58 @@ int visualCaptureDelayMs(const QStringList& arguments) {
     return delay_ok && delay_ms >= 0 ? delay_ms : default_delay_ms;
 }
 
-// A --visual-test capture grabs the moment its own timer fires, which races
-// AppShell's asynchronous page loaders: the active destination can still be
-// incubating, and the capture would silently photograph an empty page. Polled
-// rather than signal-driven, because AppShell::activeDestinationReady is a
-// plain QML expression with no notify signal reachable from outside the
-// engine -- this reads its current value on each tick instead.
-//
-// Bounded, and NOT silent on expiry: a capture that times out still fires
-// (the alternative is a harness run that hangs forever on a genuinely stuck
-// page), but says so, so the screenshot it produces is not mistaken for one
-// that waited successfully.
-void waitForActiveDestinationReady(QCoreApplication& app, QQuickWindow* root_window, int timeout_ms,
-                                   std::function<void()> then) {
-    QObject* shell =
-        root_window != nullptr ? root_window->findChild<QObject*>(QStringLiteral("quickAppShell")) : nullptr;
-    if (shell == nullptr) {
-        then();
-        return;
-    }
+// Visual captures fail if the requested surface never becomes ready. A valid
+// shell image cannot stand in for an absent page, dialog or asynchronous seed.
+void waitForVisualCondition(QCoreApplication& app, const QString& surface, int timeout_ms,
+                            std::function<bool(QString&)> ready, std::function<void()> then) {
+    auto* timer = new QTimer(&app);
+    timer->setInterval(20);
     auto deadline = std::make_shared<QElapsedTimer>();
     deadline->start();
-    auto continuation = std::make_shared<std::function<void()>>(std::move(then));
-    auto poll = std::make_shared<std::function<void()>>();
-    *poll = [&app, shell, deadline, timeout_ms, continuation, poll]() {
-        if (shell->property("activeDestinationReady").toBool()) {
-            (*continuation)();
-            return;
-        }
-        if (deadline->hasExpired(timeout_ms)) {
-            qWarning("--visual-test: the active page did not reach Loader.Ready within %d ms; capturing anyway",
-                     timeout_ms);
-            (*continuation)();
-            return;
-        }
-        QTimer::singleShot(20, &app, *poll);
-    };
-    (*poll)();
+    QObject::connect(timer, &QTimer::timeout, &app,
+                     [&app, timer, deadline, surface, timeout_ms, ready = std::move(ready), then = std::move(then)]() {
+                         QString error;
+                         const bool reached = ready(error);
+                         if (reached || !error.isEmpty() || deadline->hasExpired(timeout_ms)) {
+                             timer->stop();
+                             timer->deleteLater();
+                             if (reached) {
+                                 then();
+                                 return;
+                             }
+                             reportStartupError(
+                                 QStringLiteral("--visual-test: %1: %2")
+                                     .arg(surface, error.isEmpty() ? QStringLiteral("readiness timed out") : error));
+                             app.exit(2);
+                         }
+                     });
+    timer->start();
+}
+
+void waitForActiveDestinationReady(QCoreApplication& app, QQuickWindow* root_window, int timeout_ms,
+                                   std::function<void()> then) {
+    waitForVisualCondition(
+        app, QStringLiteral("active page"), timeout_ms,
+        [root_window](QString& error) {
+            QObject* shell =
+                root_window != nullptr ? root_window->findChild<QObject*>(QStringLiteral("quickAppShell")) : nullptr;
+            if (shell == nullptr) {
+                error = QStringLiteral("application shell is unavailable");
+                return false;
+            }
+            return shell->property("activeDestinationReady").toBool();
+        },
+        std::move(then));
+}
+
+bool hasVisiblePopup(QObject* root, const char* type) {
+    if (root == nullptr)
+        return false;
+    for (QObject* candidate : root->findChildren<QObject*>()) {
+        if (candidate->inherits(type) && candidate->property("visible").toBool())
+            return true;
+    }
+    return false;
 }
 
 // Scratch config directory a harness run is isolated into. Distinct per harness
@@ -297,18 +318,125 @@ HWND createPreviewPatternWindow() {
     return pattern;
 }
 
-// Grabs every visible capture-excluded overlay window alongside the main
-// --visual-test screenshot, one file per overlay, named after its objectName:
-//
-//     shell.png  ->  shell.quickOverlayRecording.png
-//
-// Written next to the main capture rather than into it: the overlays live on the
-// recorded monitor at their own positions and sizes, and compositing them into
-// the shell shot would fabricate a layout that never appears.
-//
-// Failure is silent on purpose. This is supplementary evidence; a scenario with
-// no overlay on screen must not turn the shell capture's exit code red.
-void saveOverlayWindowGrabs(const QString& screenshot_path) {
+QStringList expectedVisualOverlayNames(const QString& scenario) {
+    if (scenario == QLatin1String("region-selection-empty") || scenario == QLatin1String("region-selection-drawn"))
+        return {QStringLiteral("quickOverlayRegionSelection")};
+    if (scenario == QLatin1String("hud-countdown"))
+        return {QStringLiteral("quickOverlayCountdown")};
+    if (scenario.startsWith(QLatin1String("hud-"))) {
+        QStringList names{QStringLiteral("quickOverlayRecording")};
+        if (scenario == QLatin1String("hud-controls") || scenario == QLatin1String("hud-all"))
+            names.append(QStringLiteral("quickOverlayQuickControls"));
+        if (scenario == QLatin1String("hud-all"))
+            names.append(QStringLiteral("quickOverlayNotificationToast"));
+        return names;
+    }
+    if (scenario.startsWith(QLatin1String("toast-")) || scenario == QLatin1String("notifications"))
+        return {QStringLiteral("quickOverlayNotificationToast")};
+    return {};
+}
+
+bool overlayImageHasVisibleContent(const QImage& image) {
+    if (image.isNull())
+        return false;
+    if (!image.hasAlphaChannel())
+        return true;
+    const auto pixels = image.convertToFormat(QImage::Format_ARGB32);
+    for (int y = 0; y < pixels.height(); ++y) {
+        const auto* row = reinterpret_cast<const QRgb*>(pixels.constScanLine(y));
+        for (int x = 0; x < pixels.width(); ++x)
+            if (qAlpha(row[x]) > 0)
+                return true;
+    }
+    return false;
+}
+
+bool visualOverlayWindowsReady(const QStringList& names) {
+    for (const auto& name : names) {
+        QQuickWindow* found = nullptr;
+        for (auto* window : QGuiApplication::topLevelWindows())
+            if (window && window->objectName() == name) {
+                found = qobject_cast<QQuickWindow*>(window);
+                break;
+            }
+        if (!found || !found->property("compositionRequested").toBool() || !found->isVisible() || found->width() <= 0 ||
+            found->height() <= 0)
+            return false;
+        found->requestUpdate();
+        if (!found->isSceneGraphInitialized() || !overlayImageHasVisibleContent(found->grabWindow()))
+            return false;
+    }
+    return true;
+}
+
+bool prepareVisualRegionSelection(const QString& scenario) {
+    if (scenario != QLatin1String("region-selection-empty") && scenario != QLatin1String("region-selection-drawn"))
+        return true;
+    for (auto* window : QGuiApplication::topLevelWindows()) {
+        if (!window || window->objectName() != QLatin1String("quickOverlayRegionSelection"))
+            continue;
+        const QRectF selection =
+            scenario == QLatin1String("region-selection-drawn") ? QRectF(0.15, 0.18, 0.6, 0.6) : QRectF();
+        bool prepared = false;
+        return QMetaObject::invokeMethod(window, "prepareVisualSelection", Q_RETURN_ARG(bool, prepared),
+                                         Q_ARG(QRectF, selection)) &&
+               prepared;
+    }
+    return false;
+}
+
+bool visualReleaseNotesReady(QQuickWindow* root, const QString& scenario) {
+    if (scenario != QLatin1String("whats-new") && scenario != QLatin1String("whats-new-post-update"))
+        return true;
+    const auto* card = root ? root->findChild<QQuickItem*>(QStringLiteral("quickWhatsNewOverlay")) : nullptr;
+    return card && card->isVisible() && card->width() > 0 && card->height() > 0 &&
+           card->property("persistentVisible").toBool() == (scenario == QLatin1String("whats-new-post-update"));
+}
+
+bool visualNotificationPayloadReady(exosnap::quick::QuickApplication& application, const QString& scenario) {
+    using Type = exosnap::notifications::NotificationType;
+    QList<Type> expected;
+    if (scenario == QLatin1String("toast-success"))
+        expected = {Type::Saved};
+    else if (scenario == QLatin1String("toast-caution"))
+        expected = {Type::FramesDropped};
+    else if (scenario == QLatin1String("toast-error"))
+        expected = {Type::UnexpectedStop};
+    else if (scenario == QLatin1String("toast-info"))
+        expected = {Type::UpdateAvailable};
+    else if (scenario == QLatin1String("hud-all"))
+        expected = {Type::WindowCaptureStalled};
+    else if (scenario == QLatin1String("notifications"))
+        expected = {Type::LowStorage, Type::WindowCaptureStalled, Type::UpdateAvailable};
+    else
+        return true;
+
+    const auto& events = application.notificationsAdapter()->manager().VisibleEvents();
+    QStringList actual_payload;
+    QStringList expected_types;
+    for (const auto& event : events)
+        actual_payload.append(QStringLiteral("%1:%2").arg(event.sequence).arg(static_cast<int>(event.type)));
+    for (const auto type : expected)
+        expected_types.append(QString::number(static_cast<int>(type)));
+    const QString payload = scenario + QLatin1Char(' ') + actual_payload.join(QLatin1Char(','));
+    static QString previous_payload;
+    if (previous_payload != payload) {
+        previous_payload = payload;
+        qInfo("visual-notifications: expected types=%s; actual sequence:type=%s",
+              qPrintable(expected_types.join(QLatin1Char(','))), qPrintable(actual_payload.join(QLatin1Char(','))));
+    }
+    if (events.size() != expected.size())
+        return false;
+    for (const auto type : expected)
+        if (std::none_of(events.cbegin(), events.cend(), [type](const auto& event) { return event.type == type; }))
+            return false;
+    return true;
+}
+
+// Save each overlay separately. Compositing it into the main window would
+// invent a layout that never appears. Only explicitly requested overlay
+// compositions are required for the screenshot's success.
+bool saveOverlayWindowGrabs(const QString& screenshot_path, const QStringList& required_names = {}) {
     const int dot = screenshot_path.lastIndexOf(QLatin1Char('.'));
     const QString stem = dot > 0 ? screenshot_path.left(dot) : screenshot_path;
     const QString suffix = dot > 0 ? screenshot_path.mid(dot) : QStringLiteral(".png");
@@ -319,6 +447,7 @@ void saveOverlayWindowGrabs(const QString& screenshot_path) {
     // covered five -- the same failure the notification toast already caused
     // once by having no objectName at all.
     QSet<QString> seen;
+    QSet<QString> saved_names;
     for (QWindow* window : QGuiApplication::topLevelWindows()) {
         if (window == nullptr || !window->objectName().startsWith(QLatin1String("quickOverlay")))
             continue;
@@ -334,7 +463,14 @@ void saveOverlayWindowGrabs(const QString& screenshot_path) {
             continue;
         }
         const QString path = stem + QLatin1Char('.') + window->objectName() + suffix;
-        const bool saved = quick_window->grabWindow().save(path);
+        const auto image = quick_window->grabWindow();
+        if (!overlayImageHasVisibleContent(image)) {
+            qInfo("overlay-grab: %s skipped (no visible content)", qPrintable(window->objectName()));
+            continue;
+        }
+        const bool saved = image.save(path);
+        if (saved)
+            saved_names.insert(window->objectName());
         qInfo("overlay-grab: %s %s %dx%d", qPrintable(window->objectName()), saved ? "saved" : "SAVE FAILED",
               window->width(), window->height());
     }
@@ -348,6 +484,12 @@ void saveOverlayWindowGrabs(const QString& screenshot_path) {
             continue;
         qInfo("overlay-grab: %s skipped (not instantiated)", qPrintable(object_name));
     }
+    for (const auto& name : required_names)
+        if (!saved_names.contains(name)) {
+            qWarning("overlay-grab: required visual composition was not saved: %s", qPrintable(name));
+            return false;
+        }
+    return true;
 }
 
 // A --visual-test capture that acts on the loaded page first lets the page's
@@ -355,15 +497,9 @@ void saveOverlayWindowGrabs(const QString& screenshot_path) {
 constexpr int kHarnessPageSettleMs = 300;
 constexpr int kHarnessTransitionMs = 400;
 
-// Harness-only (--visual-expand-all): opens every collapsed element on the
-// visible part of the window, so a capture shows the content a reader would
-// otherwise have to click to reach. An element opts in through a writable
-// `expanded` property (ExoDisclosure and the cards built on it) or, where the
-// open state is not a property, through a `harnessExpand()` function.
-// Invisible subtrees are skipped: another destination's page and a collapsed
-// body are not part of what the capture shows. A nested element only becomes
-// visible once its parent opened, so the caller runs this more than once.
-int expandAllVisible(QQuickItem* item) {
+// Only visible disclosure opt-ins participate. Nested Loader bodies can
+// become visible after their parent opens, so the caller runs two passes.
+int setVisibleDisclosureState(QQuickItem* item, bool expand) {
     if (item == nullptr || !item->isVisible())
         return 0;
     int opened = 0;
@@ -371,37 +507,54 @@ int expandAllVisible(QQuickItem* item) {
     const int expanded_index = meta->indexOfProperty("expanded");
     if (expanded_index >= 0) {
         const QMetaProperty expanded = meta->property(expanded_index);
-        if (expanded.isWritable() && expanded.typeId() == QMetaType::Bool && !expanded.read(item).toBool()) {
-            expanded.write(item, true);
+        if (expanded.isWritable() && expanded.typeId() == QMetaType::Bool && expanded.read(item).toBool() != expand) {
+            expanded.write(item, expand);
             ++opened;
         }
     }
-    if (meta->indexOfMethod("harnessExpand()") >= 0 && QMetaObject::invokeMethod(item, "harnessExpand"))
-        ++opened;
+    if (meta->indexOfMethod("harnessExpand()") >= 0) {
+        if (expand) {
+            if (QMetaObject::invokeMethod(item, "harnessExpand"))
+                ++opened;
+        } else if (meta->indexOfMethod("harnessCollapse()") >= 0) {
+            if (QMetaObject::invokeMethod(item, "harnessCollapse"))
+                ++opened;
+        } else {
+            const int open_index = meta->indexOfProperty("open");
+            if (open_index >= 0) {
+                const QMetaProperty open = meta->property(open_index);
+                if (open.isWritable() && open.typeId() == QMetaType::Bool && open.write(item, false))
+                    ++opened;
+            }
+        }
+    }
     for (QQuickItem* child : item->childItems())
-        opened += expandAllVisible(child);
+        opened += setVisibleDisclosureState(child, expand);
     return opened;
 }
 
-// The page's own scroller: the widest visible Flickable with the most content.
+// The page scroller normally spans the shell. A requested recording profile
+// instead uses its narrower inspector scroller.
 // Nested lists and combo popups are narrower than the page and lose.
 QQuickItem* pageFlickable(QQuickWindow* window) {
     if (window == nullptr || window->contentItem() == nullptr)
         return nullptr;
     QQuickItem* best = nullptr;
     const qreal min_width = window->width() / 2.0;
-    const std::function<void(QQuickItem*)> visit = [&](QQuickItem* item) {
+    const bool profile = !qEnvironmentVariable("EXOSNAP_VISUAL_PROFILE_SECTION").isEmpty();
+    const std::function<void(QQuickItem*, bool)> visit = [&](QQuickItem* item, bool in_profile) {
         if (item == nullptr || !item->isVisible())
             return;
-        if (item->inherits("QQuickFlickable") && item->width() >= min_width &&
+        in_profile = in_profile || item->objectName() == QLatin1String("recordingProfileScroll");
+        if (item->inherits("QQuickFlickable") && (profile ? in_profile : item->width() >= min_width) &&
             (best == nullptr ||
              item->property("contentHeight").toDouble() > best->property("contentHeight").toDouble())) {
             best = item;
         }
         for (QQuickItem* child : item->childItems())
-            visit(child);
+            visit(child, in_profile);
     };
-    visit(window->contentItem());
+    visit(window->contentItem(), false);
     return best;
 }
 
@@ -415,8 +568,8 @@ void saveFullPage(QQuickWindow* window, const QString& path, std::function<void(
     auto* content = flickable != nullptr ? flickable->property("contentItem").value<QQuickItem*>() : nullptr;
     const QImage window_image = window->grabWindow();
     if (content == nullptr) {
-        qWarning("--visual-full-page: nothing on this page scrolls; saving the window instead");
-        done(window_image.save(path));
+        qWarning("--visual-full-page: no requested scrollable content was found");
+        done(qEnvironmentVariable("EXOSNAP_VISUAL_PROFILE_SECTION").isEmpty() && window_image.save(path));
         return;
     }
     const qreal ratio = window->effectiveDevicePixelRatio();
@@ -567,16 +720,82 @@ QObject* navTabAt(QObject* repeater, int index) {
     return item;
 }
 
-// The clip the QCR-001 assertions below run against. No master path, so nothing
-// is decoded, no keyframe scan starts and no export can run -- exactly the
-// fixture shape the visual harness uses. A duration is all `editOverlayOpen`
-// needs.
+// Missing media exercises resident workspace navigation without opening a decoder.
 exosnap::EditContext navigationTestEditContext() {
     exosnap::EditContext context;
-    context.output_path = QStringLiteral("qcr001-navigation-lifecycle.mkv");
+    context.output_path = QFileInfo(QStringLiteral("navigation-missing-media.mkv")).absoluteFilePath();
     context.duration = QStringLiteral("2:34");
     context.duration_seconds = 154.0;
     return context;
+}
+
+int checkLogsStartupLayout(QQuickWindow* window) {
+    auto* page = window->findChild<QQuickItem*>(QStringLiteral("quickLogsPage"));
+    auto* scroll = window->findChild<QQuickItem*>(QStringLiteral("quickStartupTraceScroll"));
+    if (page == nullptr || scroll == nullptr)
+        return failNavigationLifecycle("Logs startup trace surface is missing");
+
+    const QSize original_size = window->size();
+    const auto restore_size = qScopeGuard([window, original_size]() { window->resize(original_size); });
+    for (const QSize size : {QSize(1280, 820), QSize(window->minimumWidth(), window->minimumHeight())}) {
+        window->resize(size);
+        const auto frame = page->grabToImage();
+        if (!frame)
+            return failNavigationLifecycle("Logs frame capture could not start");
+        QElapsedTimer timer;
+        timer.start();
+        while (frame->image().isNull()) {
+            if (timer.hasExpired(5000))
+                return failNavigationLifecycle("Logs frame did not finish rendering");
+            QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+        }
+
+        const qreal available_width = scroll->property("availableWidth").toReal();
+        const qreal content_width = scroll->property("contentWidth").toReal();
+        const QQmlListReference children(scroll, "contentChildren");
+        auto* table = children.count() == 1 ? qobject_cast<QQuickItem*>(children.at(0)) : nullptr;
+        if (!(available_width > 0 && available_width <= scroll->width()) || table == nullptr ||
+            qAbs(content_width - available_width) > 0.5 || qAbs(table->width() - available_width) > 0.5)
+            return failNavigationLifecycle("Logs startup trace width does not fit its viewport");
+
+        auto* flickable = scroll->property("flickable").value<QQuickItem*>();
+        if (flickable == nullptr || !(flickable->height() > 0) || !page->isVisible() || !scroll->isVisible())
+            return failNavigationLifecycle("Logs startup trace viewport is not usable");
+        const qreal maximum = qMax(0.0, flickable->property("contentHeight").toReal() - flickable->height());
+        bool settled = false;
+        if (!QMetaObject::invokeMethod(scroll, "scrollToEnd", Q_RETURN_ARG(bool, settled)) || !settled ||
+            qAbs(flickable->property("contentY").toReal() - maximum) > 0.5)
+            return failNavigationLifecycle("Logs startup trace cannot scroll to its end");
+        if (!QMetaObject::invokeMethod(scroll, "scrollToHome", Q_RETURN_ARG(bool, settled)) || !settled ||
+            qAbs(flickable->property("contentY").toReal()) > 0.5)
+            return failNavigationLifecycle("Logs startup trace cannot scroll home");
+
+        for (const auto& entry : exosnap::diagnostics::AppLog::history()) {
+            if (entry.message.contains(QStringLiteral("binding loop"), Qt::CaseInsensitive) ||
+                entry.message.contains(QStringLiteral("polish loop"), Qt::CaseInsensitive) ||
+                entry.message.contains(QStringLiteral("polish() loop"), Qt::CaseInsensitive))
+                return failNavigationLifecycle(qPrintable(entry.message));
+        }
+        qInfo("logs-layout: width=%d content_width=%.1f rendered=1", size.width(), content_width);
+    }
+    return 0;
+}
+
+int runDiagnosticsPrewarmTest(QQuickWindow* window) {
+    auto* shell = window ? window->findChild<QObject*>(QStringLiteral("quickAppShell")) : nullptr;
+    if (!shell || findShellPage(window, "quickDiagnosticsPage"))
+        return failNavigationLifecycle("Diagnostics prewarm requires a cold shell");
+
+    constexpr int page = exosnap::quick::ShellAdapter::DiagnosticsPage;
+    if (!QMetaObject::invokeMethod(shell, "loadDestination", Q_ARG(int, page)) ||
+        !waitForDestinationReady(shell, page, 20000))
+        return failNavigationLifecycle("hidden Diagnostics did not finish loading");
+    auto* overview = qobject_cast<QQuickItem*>(findShellPage(window, "quickDiagnosticsPage"));
+    if (!overview || !overview->parentItem() || overview->parentItem()->inherits("QQuickLoader"))
+        return failNavigationLifecycle("Diagnostics overview is not part of the workspace's own incubation");
+    if (overview->isVisible() || findShellPage(window, "quickLogsPage"))
+        return failNavigationLifecycle("Diagnostics prewarm revealed the overview or loaded the Logs view");
+    return 0;
 }
 
 int runNavigationLifecycleTest(QQuickWindow* window, exosnap::quick::QuickApplication& application) {
@@ -587,9 +806,9 @@ int runNavigationLifecycleTest(QQuickWindow* window, exosnap::quick::QuickApplic
         return failNavigationLifecycle("no quickAppShell");
 
     const std::array<NavigationDestination, 3> destinations{{
-        {1, 1, "quickSettingsPage", "settings", application.settingsAdapter()},
-        {2, 2, "quickDiagnosticsPage", "diagnostics", application.diagnosticsAdapter()},
-        {4, 3, "quickAboutPage", "aboutViewModel", application.aboutViewModel()},
+        {1, 2, "quickSettingsPage", "settings", application.settingsAdapter()},
+        {2, 3, "quickDiagnosticsPage", "diagnostics", application.diagnosticsAdapter()},
+        {4, 4, "quickAboutPage", "aboutViewModel", application.aboutViewModel()},
     }};
 
     // Startup built the page the user is looking at, and nothing else.
@@ -620,6 +839,8 @@ int runNavigationLifecycleTest(QQuickWindow* window, exosnap::quick::QuickApplic
         if (shell->property("currentPage").toInt() != 2 ||
             shell->property("diagnosticsSection").toInt() != exosnap::quick::ShellAdapter::DiagnosticsLogs)
             return failNavigationLifecycle("a logs navigation did not normalize to Diagnostics + logs");
+        if (const int layout_result = checkLogsStartupLayout(window); layout_result != 0)
+            return layout_result;
         if (automation.Reveal(QStringLiteral("logs"), QStringLiteral("no-such-target"), &error) !=
             exosnap::live_verify::LiveVerifySource::RevealOutcome::UnknownTarget)
             return failNavigationLifecycle("an unknown reveal target right after navigation was not reported as such");
@@ -716,77 +937,164 @@ int runNavigationLifecycleTest(QQuickWindow* window, exosnap::quick::QuickApplic
     if (!waitForCurrentPage(shell, 1, 20000))
         return failNavigationLifecycle("navigateToSettingsRequested did not navigate");
 
-    // An edit session is an ephemeral workspace on Record, not a navigation
-    // destination or a modal blocker.
-    shell->setProperty("currentPage", 0);
-    exosnap::quick::EditSessionAdapter* session = application.editSessionAdapter();
-    exosnap::quick::EditExportAdapter* exporter = application.editExportAdapter();
-    if (session == nullptr || exporter == nullptr)
+    auto* session = application.editSessionAdapter();
+    auto* exporter = application.editExportAdapter();
+    if (!session || !exporter)
         return failNavigationLifecycle("no edit adapters");
-
     session->setEditContext(navigationTestEditContext());
-    if (!shell->property("editOverlayOpen").toBool())
-        return failNavigationLifecycle("a clip did not open the edit workspace");
-    QObject* workspace = findShellPage(window, "quickEditOverlay");
-    if (workspace == nullptr)
-        return failNavigationLifecycle("no quickEditOverlay after a clip opened");
-    // `visible` on a QQuickItem is EFFECTIVE visibility, so this is read off the
-    // workspace itself rather than off the shell's derived property: the point of
-    // the contract is what reaches the screen, not what the shell believes.
-    if (!shell->property("editOverlayVisible").toBool() || !workspace->property("visible").toBool())
-        return failNavigationLifecycle("the edit workspace is not visible on Record");
-
-    // The affordance itself, not only the edge behind it: this exact `enabled`
-    // binding is where the Quick port lost the Widgets shell's contract.
+    emit session->editPageRequested();
+    if (!waitForCurrentPage(shell, 5, 20000) || !waitForDestinationReady(shell, 5, 20000))
+        return failNavigationLifecycle("opening a recording did not land in Edit");
+    QObject* workspace = findShellPage(window, "quickEditPage");
+    if (!workspace || !workspace->property("visible").toBool())
+        return failNavigationLifecycle("Edit destination is not visible");
     QObject* nav_tabs = findShellPage(window, "quickNavTabs");
-    if (nav_tabs == nullptr)
-        return failNavigationLifecycle("no quickNavTabs repeater");
-    for (int tab = 0; tab <= 3; ++tab) {
-        QObject* delegate = navTabAt(nav_tabs, tab);
-        if (delegate == nullptr)
-            return failNavigationLifecycle("a navigation tab is missing");
-        if (!delegate->property("enabled").toBool())
-            return failNavigationLifecycle("a navigation tab is disabled during an edit session");
+    if (!nav_tabs)
+        return failNavigationLifecycle("no navigation tabs");
+    for (int tab = 0; tab < 5; ++tab) {
+        auto* delegate = navTabAt(nav_tabs, tab);
+        if (!delegate || !delegate->property("enabled").toBool())
+            return failNavigationLifecycle("Edit blocked navigation");
     }
-
-    // State the user would notice losing, set before leaving and compared after
-    // returning. Product state, not QML internals.
-    session->requestTrim(22000, 118000);
+    auto* nav_strip = window->findChild<QQuickItem*>(QStringLiteral("quickNavStrip"));
+    if (!nav_strip)
+        return failNavigationLifecycle("no scrollable navigation strip");
+    auto* navigation_brand = window->findChild<QQuickItem*>(QStringLiteral("quickBrandMark"));
+    auto* navigation_close = window->findChild<QQuickItem*>(QStringLiteral("quickCloseButton"));
+    if (!navigation_brand || !navigation_close)
+        return failNavigationLifecycle("fixed navigation chrome missing");
+    const QSize navigation_original_size = window->size();
+    const std::array<QString, 5> german_labels{QStringLiteral("Aufnehmen"), QStringLiteral("Bearbeiten"),
+                                               QStringLiteral("Einstellungen"), QStringLiteral("Diagnose"),
+                                               QString::fromUtf8("Über")};
+    std::array<QString, 5> original_labels;
+    for (int tab = 0; tab < 5; ++tab) {
+        auto* delegate = navTabAt(nav_tabs, tab);
+        original_labels[tab] = delegate->property("text").toString();
+        delegate->setProperty("text", german_labels[tab]);
+    }
+    const auto restore_navigation = qScopeGuard([&]() {
+        for (int tab = 0; tab < 5; ++tab)
+            navTabAt(nav_tabs, tab)->setProperty("text", original_labels[tab]);
+        window->resize(navigation_original_size);
+    });
+    const auto verify_navigation = [&](const QSize& size) -> int {
+        window->resize(size);
+        QPointF brand_position;
+        QPointF close_position;
+        for (int tab = 4; tab >= 0; --tab) {
+            auto* delegate = qobject_cast<QQuickItem*>(navTabAt(nav_tabs, tab));
+            if (!delegate)
+                return failNavigationLifecycle("missing navigation item");
+            delegate->forceActiveFocus(Qt::TabFocusReason);
+            QElapsedTimer navigation_timer;
+            navigation_timer.start();
+            bool fully_visible = false;
+            while (!fully_visible && !navigation_timer.hasExpired(3000)) {
+                QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+                const QPointF origin = delegate->mapToItem(nav_strip, QPointF());
+                fully_visible = delegate->hasActiveFocus() && origin.x() >= -0.5 &&
+                                origin.x() + delegate->width() <= nav_strip->width() + 0.5;
+            }
+            auto* label = delegate->property("contentItem").value<QQuickItem*>();
+            if (!fully_visible || !label || label->property("truncated").toBool() ||
+                label->width() + 0.5 < label->implicitWidth())
+                return failNavigationLifecycle("focused navigation destination is clipped or truncated");
+            if (tab == 4) {
+                brand_position = navigation_brand->mapToScene(QPointF());
+                close_position = navigation_close->mapToScene(QPointF());
+            } else if (navigation_brand->mapToScene(QPointF()) != brand_position ||
+                       navigation_close->mapToScene(QPointF()) != close_position) {
+                return failNavigationLifecycle("scrolling destinations moved fixed window chrome");
+            }
+            if (!QMetaObject::invokeMethod(delegate, "clicked"))
+                return failNavigationLifecycle("navigation action not invokable");
+            if (!delegate->property("selected").toBool())
+                return failNavigationLifecycle("navigation destination was not selected");
+        }
+        return 0;
+    };
+    auto* navigation_title = window->findChild<QQuickItem*>(QStringLiteral("quickTitleRow"));
+    auto* navigation_wordmark = window->findChild<QQuickItem*>(QStringLiteral("quickBrandWordmark"));
+    auto* navigation_left_fade = window->findChild<QQuickItem*>(QStringLiteral("quickNavLeftFade"));
+    auto* navigation_right_fade = window->findChild<QQuickItem*>(QStringLiteral("quickNavRightFade"));
+    if (!navigation_title || !navigation_wordmark || !navigation_left_fade || !navigation_right_fade)
+        return failNavigationLifecycle("responsive navigation surfaces missing");
+    const auto settle_navigation = [&]() {
+        const auto frame = nav_strip->grabToImage();
+        if (!frame)
+            return false;
+        QElapsedTimer timer;
+        timer.start();
+        while (frame->image().isNull() && !timer.hasExpired(3000))
+            QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+        return !frame->image().isNull();
+    };
+    const auto navigation_overflows = [&]() {
+        return nav_strip->property("contentWidth").toReal() > nav_strip->width() + 0.5;
+    };
+    for (const QSize size : {QSize(window->minimumWidth(), window->minimumHeight()), QSize(1280, 820)}) {
+        window->resize(size);
+        if (!settle_navigation() || verify_navigation(size) != 0)
+            return failNavigationLifecycle("German navigation reachability failed");
+        if (!navigation_brand->isVisible())
+            return failNavigationLifecycle("brand logo disappeared");
+        if (size.width() == 1280 && (!navigation_wordmark->isVisible() || navigation_overflows() ||
+                                     navigation_left_fade->isVisible() || navigation_right_fade->isVisible()))
+            return failNavigationLifecycle("wide navigation lost full brand or shows overflow affordances");
+    }
+    window->resize(window->minimumWidth(), window->minimumHeight());
+    if (!settle_navigation())
+        return failNavigationLifecycle("minimum navigation frame did not settle");
+    // Text expansion exercises overflow without violating the supported window minimum.
+    for (int expansion = 1; expansion <= 3 && !navigation_overflows(); ++expansion) {
+        for (int tab = 0; tab < 5; ++tab)
+            navTabAt(nav_tabs, tab)->setProperty("text", german_labels[tab].repeated(expansion + 1));
+        if (!settle_navigation())
+            return failNavigationLifecycle("expanded navigation frame did not settle");
+    }
+    if (!navigation_overflows() || navigation_wordmark->isVisible() || !navigation_brand->isVisible() ||
+        !navigation_title->property("compactBrand").toBool())
+        return failNavigationLifecycle("narrow navigation did not compact brand before scrolling");
+    if (verify_navigation(window->size()) != 0)
+        return failNavigationLifecycle("overflowed navigation reachability failed");
+    for (const bool at_end : {false, true}) {
+        nav_strip->setProperty("contentX",
+                               at_end ? nav_strip->property("contentWidth").toReal() - nav_strip->width() : 0);
+        if (!settle_navigation() || navigation_left_fade->isVisible() != at_end ||
+            navigation_right_fade->isVisible() == at_end)
+            return failNavigationLifecycle("navigation fades do not indicate the scroll direction");
+    }
+    for (int attempt = 0; attempt < 4 && navigation_overflows(); ++attempt) {
+        const int extra_width = static_cast<int>(nav_strip->property("contentWidth").toReal() - nav_strip->width()) + 8;
+        window->resize(window->width() + extra_width, window->height());
+        if (!settle_navigation())
+            return failNavigationLifecycle("intermediate navigation frame did not settle");
+    }
+    if (navigation_overflows() || navigation_wordmark->isVisible() || !navigation_brand->isVisible() ||
+        !navigation_title->property("compactBrand").toBool() || navigation_left_fade->isVisible() ||
+        navigation_right_fade->isVisible())
+        return failNavigationLifecycle("compact brand did not free width for complete navigation");
+    if (verify_navigation(window->size()) != 0)
+        return failNavigationLifecycle("compact navigation reachability failed");
+    const qreal settled_navigation_width = nav_strip->width();
+    for (int frame = 0; frame < 3; ++frame) {
+        if (!settle_navigation() || navigation_wordmark->isVisible() ||
+            !navigation_title->property("compactBrand").toBool() || nav_strip->width() != settled_navigation_width)
+            return failNavigationLifecycle("responsive brand layout oscillates");
+    }
     session->requestSeek(41000);
-    const qint64 trim_start = session->trimStartMs();
-    const qint64 trim_end = session->trimEndMs();
-    const qint64 position = session->positionMs();
-    if (trim_start != 22000 || trim_end != 118000 || position != 41000)
-        return failNavigationLifecycle("the fixture clip did not take the trim and the position");
-
-    // Every destination stays reachable. The Edit workspace is ephemeral:
-    // leaving Record closes it without a discard prompt and returning does not
-    // resurrect the clip. Page 3 is the legacy logs request: it must land on
-    // Diagnostics with the logs section, not on a fifth destination.
-    for (int page = 1; page <= 4; ++page) {
-        if (!invokeNavigateTo(shell, page))
-            return failNavigationLifecycle("navigateTo is not invokable");
-        const int expected_page = page == static_cast<int>(exosnap::quick::ShellAdapter::LogsPage)
-                                      ? static_cast<int>(exosnap::quick::ShellAdapter::DiagnosticsPage)
-                                      : page;
-        if (shell->property("currentPage").toInt() != expected_page)
-            return failNavigationLifecycle("a destination was refused during an edit session");
-        if (page == static_cast<int>(exosnap::quick::ShellAdapter::LogsPage) &&
-            shell->property("diagnosticsSection").toInt() != exosnap::quick::ShellAdapter::DiagnosticsLogs)
-            return failNavigationLifecycle("the legacy logs destination did not open the logs view");
-        if (shell->property("editOverlayOpen").toBool())
-            return failNavigationLifecycle("navigation kept the edit session open");
-        if (shell->property("editOverlayVisible").toBool() || workspace->property("visible").toBool())
-            return failNavigationLifecycle("the edit workspace stayed visible off Record");
+    const auto clips_before = session->workspace().clips();
+    for (int page = 0; page <= 4; ++page) {
+        if (!invokeNavigateTo(shell, page) || !waitForDestinationReady(shell, page, 20000))
+            return failNavigationLifecycle("navigation away from Edit failed");
+        if (session->workspace().clips() != clips_before || session->positionMs() != 41000)
+            return failNavigationLifecycle("navigation discarded workspace state");
     }
-
-    // Back on Record: no stale workspace or edit state is restored.
-    if (!invokeNavigateTo(shell, 0))
-        return failNavigationLifecycle("navigateTo is not invokable");
-    if (shell->property("editOverlayOpen").toBool() || shell->property("editOverlayVisible").toBool() ||
-        workspace->property("visible").toBool() || !session->clipPath().isEmpty())
-        return failNavigationLifecycle("returning to Record restored an ephemeral edit session");
-
+    if (!invokeNavigateTo(shell, 5) || !waitForDestinationReady(shell, 5, 20000))
+        return failNavigationLifecycle("returning to Edit failed");
+    if (workspace != findShellPage(window, "quickEditPage") || session->workspace().clips() != clips_before)
+        return failNavigationLifecycle("Edit page did not remain resident");
     // Export: a page change is not a cancel. The run lives on a thread the
     // adapter owns, so it is unaffected by which QML item is on screen -- this
     // pins that, using the harness state seam rather than a fake export.
@@ -813,8 +1121,7 @@ int runNavigationLifecycleTest(QQuickWindow* window, exosnap::quick::QuickApplic
         shell->property("diagnosticsSection").toInt() !=
             static_cast<int>(exosnap::quick::ShellAdapter::DiagnosticsLogs))
         return failNavigationLifecycle("the adapter navigation path did not reach the shell");
-    if (shell->property("editOverlayOpen").toBool() || shell->property("editOverlayVisible").toBool() ||
-        workspace->property("visible").toBool())
+    if (shell->property("editPageVisible").toBool() || workspace->property("visible").toBool())
         return failNavigationLifecycle("the adapter navigation path used a different edit contract");
 
     // A blocking surface still blocks — QCR-415 must not regress. Edit is not
@@ -833,18 +1140,20 @@ int runNavigationLifecycleTest(QQuickWindow* window, exosnap::quick::QuickApplic
     // value has no tab of its own; its normalized destination does.
     const auto tab_for_page = [](int page) {
         switch (page) {
-        case 1:
+        case 5:
             return 1;
+        case 1:
+            return 2;
         case 2:
         case 3:
-            return 2;
-        case 4:
             return 3;
+        case 4:
+            return 4;
         default:
             return 0;
         }
     };
-    for (int tab = 0; tab <= 3; ++tab) {
+    for (int tab = 0; tab < 5; ++tab) {
         QObject* delegate = navTabAt(nav_tabs, tab);
         if (delegate == nullptr)
             return failNavigationLifecycle("a navigation tab is missing");
@@ -867,10 +1176,41 @@ int runNavigationLifecycleTest(QQuickWindow* window, exosnap::quick::QuickApplic
         return failNavigationLifecycle("dismissing the blocking surface did not restore navigation");
 
     session->close();
-    if (shell->property("editOverlayOpen").toBool())
-        return failNavigationLifecycle("closing the session left the edit workspace open");
+    if (!session->workspace().clips().empty())
+        return failNavigationLifecycle("clearing the workspace retained clips");
 
-    shell->setProperty("currentPage", 0);
+    session->setEditContext(navigationTestEditContext());
+    if (session->workspace().clips().empty())
+        return failNavigationLifecycle("review navigation requires an existing editor timeline");
+    if (!invokeNavigateTo(shell, 0) || !waitForDestinationReady(shell, 0, 5000))
+        return failNavigationLifecycle("Record is unavailable for review navigation");
+    auto* record_page = findShellPage(window, "quickRecordPage");
+    auto* review = qobject_cast<exosnap::quick::RecordingReviewAdapter*>(
+        record_page->property("recordingReview").value<QObject*>());
+    if (!review)
+        return failNavigationLifecycle("Record has no review adapter");
+    review->open(navigationTestEditContext());
+    review->session()->requestSeek(1234);
+    const auto editor_revision = session->workspace().revision();
+    const auto editor_selection = session->selectedClipIds();
+    const auto editor_history = session->workspace().historyBytes();
+    for (const auto destination : {exosnap::quick::ShellAdapter::SettingsPage, exosnap::quick::ShellAdapter::EditPage,
+                                   exosnap::quick::ShellAdapter::DiagnosticsPage}) {
+        if (!invokeNavigateTo(shell, destination) || !waitForCurrentPage(shell, destination, 5000) ||
+            !waitForDestinationReady(shell, destination, 5000))
+            return failNavigationLifecycle("review navigation failed");
+        if (!review->active() || review->session()->positionMs() != 1234 || review->player()->playing())
+            return failNavigationLifecycle("navigation lost or resumed the review session");
+        if (session->workspace().revision() != editor_revision || session->selectedClipIds() != editor_selection ||
+            session->workspace().historyBytes() != editor_history)
+            return failNavigationLifecycle("normal navigation modified the editor workspace");
+        if (!invokeNavigateTo(shell, 0) || !waitForCurrentPage(shell, 0, 5000))
+            return failNavigationLifecycle("returning to the review failed");
+        if (!review->active() || review->session()->positionMs() != 1234 || review->player()->playing())
+            return failNavigationLifecycle("returning to Record replaced the paused review");
+    }
+    review->close();
+    session->close();
     return 0;
 }
 
@@ -898,6 +1238,24 @@ int main(int argc, char* argv[]) {
     pre_application_arguments.reserve(argc);
     for (int i = 0; i < argc; ++i)
         pre_application_arguments.push_back(QString::fromLocal8Bit(argv[i]));
+
+    const bool isolated_edit_qualification = pre_application_arguments.contains(QStringLiteral("--auto-edit-qualify"));
+    if (isolated_edit_qualification) {
+#if defined(EXOSNAP_ENABLE_AUTO_RECORD_HARNESS)
+        for (int i = 1; i < pre_application_arguments.size(); ++i) {
+            const auto& argument = pre_application_arguments.at(i);
+            if (argument.startsWith(QLatin1Char('-')) && !argument.startsWith(QStringLiteral("--auto-edit"))) {
+                reportStartupError(QStringLiteral("--auto-edit-qualify accepts only --auto-edit options"));
+                return 2;
+            }
+        }
+        qputenv("QT_QPA_PLATFORM", "offscreen");
+        qputenv("QT_QUICK_BACKEND", "software");
+#else
+        reportStartupError(QStringLiteral("--auto-edit-qualify requires a harness-enabled build"));
+        return 2;
+#endif
+    }
 
 #if defined(EXOSNAP_ENABLE_AUTO_RECORD_HARNESS)
     if (pre_application_arguments.contains(QStringLiteral("--auto-record-bare"))) {
@@ -935,7 +1293,8 @@ int main(int argc, char* argv[]) {
     }
 #endif
 
-    QQuickWindow::setGraphicsApi(QSGRendererInterface::Direct3D11);
+    QQuickWindow::setGraphicsApi(isolated_edit_qualification ? QSGRendererInterface::Software
+                                                             : QSGRendererInterface::Direct3D11);
 
     // No DWM redirection bitmap for this process's windows.
     //
@@ -957,7 +1316,20 @@ int main(int argc, char* argv[]) {
     if (!qEnvironmentVariableIsSet("QT_QPA_DISABLE_REDIRECTION_SURFACE"))
         qputenv("QT_QPA_DISABLE_REDIRECTION_SURFACE", "1");
 
+#if defined(EXOSNAP_ENABLE_AUTO_RECORD_HARNESS) && !defined(QT_NO_DEBUG)
+    if (qEnvironmentVariableIntValue("EXOSNAP_QML_PREVIEW") == 1) {
+        QQmlDebuggingEnabler::enableDebugging(true);
+    }
+#endif
     QApplication app(argc, argv);
+    exosnap::gamepad::RegisterInputMainThread();
+#if defined(EXOSNAP_ENABLE_AUTO_RECORD_HARNESS) && !defined(QT_NO_DEBUG)
+    if (qEnvironmentVariableIntValue("EXOSNAP_QML_PREVIEW") == 1) {
+        // Qt snapshots debugger arguments on the first service-list assignment.
+        QQmlDebuggingEnabler::setServices(
+            {QStringLiteral("QmlPreview"), QStringLiteral("CanvasFrameRate"), QStringLiteral("EventReplay")});
+    }
+#endif
 #if defined(EXOSNAP_ENABLE_AUTO_RECORD_HARNESS)
     if (qEnvironmentVariableIntValue("EXOSNAP_QML_PROFILE") == 1) {
         QQmlDebuggingEnabler::setServices(QQmlDebuggingEnabler::profilerServices());
@@ -1013,6 +1385,29 @@ int main(int argc, char* argv[]) {
         }
     }
 
+    if (arguments.contains(QStringLiteral("--visual-expand-all")) &&
+        arguments.contains(QStringLiteral("--visual-collapse-all"))) {
+        reportStartupError(QStringLiteral("--visual-expand-all and --visual-collapse-all are mutually exclusive"));
+        return 2;
+    }
+    const QString profile_section = qEnvironmentVariable("EXOSNAP_VISUAL_PROFILE_SECTION");
+    if (!visualOutputPath(arguments).isEmpty() && !profile_section.isEmpty() &&
+        !QStringList{QStringLiteral("preset"), QStringLiteral("format"), QStringLiteral("quality"),
+                     QStringLiteral("audio"), QStringLiteral("microphone"), QStringLiteral("audio-encoding"),
+                     QStringLiteral("output"), QStringLiteral("webcam")}
+             .contains(profile_section)) {
+        reportStartupError(QStringLiteral("--visual-test: unknown recording profile section %1").arg(profile_section));
+        return 2;
+    }
+    const QString record_panel = qEnvironmentVariable("EXOSNAP_VISUAL_RECORD_PANEL");
+    if (!visualOutputPath(arguments).isEmpty() && !record_panel.isEmpty() &&
+        !QStringList{QStringLiteral("overlay-menu"), QStringLiteral("gamepad"), QStringLiteral("gamepad-hidden"),
+                     QStringLiteral("gamepad-menu"), QStringLiteral("gamepad-device-menu"),
+                     QStringLiteral("review-audio"), QStringLiteral("review-edit")}
+             .contains(record_panel)) {
+        reportStartupError(QStringLiteral("--visual-test: unknown recording panel %1").arg(record_panel));
+        return 2;
+    }
     // The Live Verify control channel. Explicit argv opt-in and nothing else: no
     // Debug default, no environment variable, no "looks like a developer
     // machine" heuristic. A malformed option is fatal rather than ignored — a
@@ -1080,7 +1475,9 @@ int main(int argc, char* argv[]) {
     constexpr bool auto_record_requested = false;
     constexpr bool auto_edit_requested = false;
 #endif
-    const bool navigation_lifecycle_test = arguments.contains(QStringLiteral("--navigation-lifecycle-test"));
+    const bool diagnostics_prewarm_test = arguments.contains(QStringLiteral("--diagnostics-prewarm-test"));
+    const bool navigation_lifecycle_test =
+        diagnostics_prewarm_test || arguments.contains(QStringLiteral("--navigation-lifecycle-test"));
     // Isolated and exempt from the single-instance guard like every other
     // harness, but NOT started no-activate: the state it drives is the window
     // state, and a window Windows was told not to activate is not the window the
@@ -1105,6 +1502,12 @@ int main(int argc, char* argv[]) {
     // tree alone. The QML engine's cache is the one thing EXOSNAP_CONFIG_DIR
     // does not reach on its own. Must precede QuickApplication, which owns the
     // engine.
+    const QString config_error = exosnap::settings::InitializePortableDataDir(QCoreApplication::applicationDirPath());
+    if (!config_error.isEmpty()) {
+        reportStartupError(config_error);
+        QMessageBox::critical(nullptr, QCoreApplication::applicationName(), config_error);
+        return 2;
+    }
     (void)exosnap::bootstrap::AlignQmlDiskCacheWithConfigDir();
 
     exosnap::bootstrap::BootstrapOptions bootstrap_options;
@@ -1144,25 +1547,15 @@ int main(int argc, char* argv[]) {
     // pass (QCR-511). Installed BEFORE the engine loads, so every qsTr() in QML
     // resolves through it on its first evaluation and no retranslate() call is
     // needed. argv-only by design — see PseudoLocalization.h.
+    const int language_argument = arguments.indexOf(QStringLiteral("--ui-language"));
+    const QString language = language_argument >= 0 && language_argument + 1 < arguments.size()
+                                 ? arguments.at(language_argument + 1)
+                                 : exosnap::AppSettingsStore().Load().ui_language;
+    exosnap::i18n::InstallLanguage(app, language);
     if (arguments.contains(QStringLiteral("--pseudo-localize")))
         installPseudoLocalization(app);
 
     exosnap::quick::QuickApplication quick_application;
-    // the handoff a prior elevated self-relaunch put in our own argv.
-    // Applied before load() so the shell's landing page is decided once, rather
-    // than navigating away from Record after the first frame. Verification reinstall: the
-    // verification-reinstall arming is argv-only and never persisted.
-    const exosnap::services::RelaunchHandoff startup_handoff = exosnap::services::ParseRelaunchArgs(arguments);
-    quick_application.applyStartupRelaunchHandoff(startup_handoff.page_name, startup_handoff.reenable_present_diag);
-    // Elevation handoff. The frontend decides WHETHER to restart (it
-    // owns the close guards) and WHAT to carry across; the bootstrap owns WHEN,
-    // which is after exec() returns -- the successor cannot take the
-    // single-instance mutex or the log file while this process still holds them.
-    // Only the handoff arguments travel: this process's own argv may carry
-    // harness and automation options that must not survive into a user-facing
-    // elevated launch.
-    quick_application.setElevatedRelaunchHandler(
-        [&bootstrap](const QStringList& relaunch_args) { bootstrap.requestElevatedRelaunch(relaunch_args); });
     quick_application.applyVerifyUpdateReinstallMode(exosnap::services::HasVerifyUpdateReinstallRequest(arguments));
     quick_application.applyUpdateFeedOverride(update_feed_override.base_url);
     // The child updater gets an automation endpoint ONLY when this process has
@@ -1179,6 +1572,9 @@ int main(int argc, char* argv[]) {
     quick_application.applyTraySuppression(preview_mode || auto_record_requested || auto_edit_requested ||
                                            navigation_lifecycle_test ||
                                            arguments.contains(QStringLiteral("--visual-test")));
+
+    if (isolated_edit_qualification)
+        quick_application.applyIsolatedEditHarness();
 
     if (!quick_application.load(diagnostic_mode && !maximize_cycle))
         return -1;
@@ -1401,7 +1797,8 @@ int main(int argc, char* argv[]) {
     // Harness-only: selects which navigation destination a --visual-test capture
     // renders. Nav indices follow the canonical product order (Record, Settings,
     // Diagnostics, Logs, About).
-    const QString visual_page = optionValue(arguments, QStringLiteral("--visual-page"));
+    const QString visual_page = profile_section.isEmpty() ? optionValue(arguments, QStringLiteral("--visual-page"))
+                                                          : QString::number(exosnap::quick::ShellAdapter::SettingsPage);
     if (!visual_page.isEmpty()) {
         bool page_ok = false;
         const int page_index = visual_page.toInt(&page_ok);
@@ -1420,30 +1817,47 @@ int main(int argc, char* argv[]) {
     // to avoid. Queued, so the shell has finished its first layout — the picker
     // measures itself against the overlay it centres in.
     const QString visual_popup = optionValue(arguments, QStringLiteral("--visual-popup"));
-    if (!visual_popup.isEmpty()) {
-        QTimer::singleShot(0, &app, [root_window, &quick_application, visual_popup]() {
-            const bool picker_popup = visual_popup == QLatin1String("source-picker") ||
-                                      visual_popup == QLatin1String("source-picker-windows") ||
-                                      visual_popup == QLatin1String("source-picker-search");
-            if (picker_popup) {
-                if (auto* page = root_window != nullptr
-                                     ? root_window->findChild<QObject*>(QStringLiteral("quickRecordPage"))
-                                     : nullptr) {
-                    QMetaObject::invokeMethod(page, "openSourcePicker");
-                    if (auto* picker = root_window->findChild<QObject*>(QStringLiteral("recordSourcePicker"))) {
-                        if (visual_popup != QLatin1String("source-picker"))
-                            picker->setProperty("currentTab", 1);
-                        if (visual_popup == QLatin1String("source-picker-search"))
-                            picker->setProperty("windowQuery", QStringLiteral("Task"));
-                    }
-                }
-            } else if (visual_popup == QLatin1String("notification-hub")) {
-                if (auto* notifications = quick_application.notificationsAdapter())
-                    notifications->openHub();
-            }
-        });
-    }
-
+    const auto open_visual_popup = [root_window, &quick_application, visual_popup](QString& error) {
+        if (visual_popup.isEmpty())
+            return true;
+        const bool picker_popup = visual_popup == QLatin1String("source-picker") ||
+                                  visual_popup == QLatin1String("source-picker-windows") ||
+                                  visual_popup == QLatin1String("source-picker-search") ||
+                                  visual_popup == QLatin1String("source-picker-filters");
+        if (picker_popup) {
+            auto* page =
+                root_window != nullptr ? root_window->findChild<QObject*>(QStringLiteral("quickRecordPage")) : nullptr;
+            if (page == nullptr)
+                return false;
+            QMetaObject::invokeMethod(page, "openSourcePicker");
+            auto* picker = root_window->findChild<QObject*>(QStringLiteral("recordSourcePicker"));
+            if (picker == nullptr || !picker->property("visible").toBool())
+                return false;
+            if (visual_popup != QLatin1String("source-picker"))
+                QMetaObject::invokeMethod(picker, "selectTab", Q_ARG(int, 1));
+            if (visual_popup == QLatin1String("source-picker-search"))
+                picker->setProperty("windowQuery", QStringLiteral("Task"));
+            if (visual_popup == QLatin1String("source-picker-filters"))
+                QMetaObject::invokeMethod(picker, "openWindowFilters");
+            bool ready = false;
+            return QMetaObject::invokeMethod(picker, "visibleThumbnailsReady", Q_RETURN_ARG(bool, ready)) && ready;
+        }
+        if (visual_popup == QLatin1String("notification-hub")) {
+            auto* notifications = quick_application.notificationsAdapter();
+            if (notifications == nullptr)
+                return false;
+            notifications->openHub();
+            return notifications->hubOpen() && hasVisiblePopup(root_window, "QQuickPopup");
+        }
+        if (visual_popup == QLatin1String("gamepad")) {
+            auto* popup = root_window != nullptr
+                              ? root_window->findChild<QObject*>(QStringLiteral("gamepadOverlayPopup"))
+                              : nullptr;
+            return popup != nullptr && QMetaObject::invokeMethod(popup, "open") && popup->property("visible").toBool();
+        }
+        error = QStringLiteral("unknown popup %1").arg(visual_popup);
+        return false;
+    };
     // Harness-only: raises one of the modal surfaces that nothing but an
     // interaction reaches. Without it the confirm and preset dialogs could only
     // be reviewed by reading their source, which is how a Qt default dialog --
@@ -1455,17 +1869,26 @@ int main(int argc, char* argv[]) {
     // preset dialogs is loader-built, and a fixed delay loses to a slow load, so
     // the capture photographed the page with no dialog on it.
     const QString visual_dialog = optionValue(arguments, QStringLiteral("--visual-dialog"));
-    const auto open_visual_dialog = [root_window, visual_dialog]() {
-        if (visual_dialog.isEmpty() || root_window == nullptr)
-            return;
-        // Settings owns its own dialogs; everything else on this list belongs
-        // to the shell, which is the root object itself.
-        QObject* host = visual_dialog.startsWith(QLatin1String("preset-"))
-                            ? root_window->findChild<QObject*>(QStringLiteral("quickSettingsPage"))
-                            : static_cast<QObject*>(root_window);
+    const auto open_visual_dialog = [root_window, visual_dialog](QString& error) {
+        if (visual_dialog.isEmpty())
+            return true;
+        if (root_window == nullptr)
+            return false;
+        if (!QStringList{QStringLiteral("preset-delete"), QStringLiteral("preset-rename"),
+                         QStringLiteral("preset-save-as"), QStringLiteral("close-guard")}
+                 .contains(visual_dialog)) {
+            error = QStringLiteral("unknown dialog %1").arg(visual_dialog);
+            return false;
+        }
+        const bool profile_dialog = visual_dialog.startsWith(QLatin1String("preset-"));
+        if (profile_dialog) {
+            if (auto* shell = root_window->findChild<QObject*>(QStringLiteral("quickAppShell")))
+                shell->setProperty("currentPage", static_cast<int>(exosnap::quick::ShellAdapter::SettingsPage));
+        }
+        QObject* host = profile_dialog ? root_window->findChild<QObject*>(QStringLiteral("quickSettingsPage"))
+                                       : static_cast<QObject*>(root_window);
         if (host == nullptr) {
-            qWarning("--visual-dialog: no Settings page; is --visual-page set to Settings?");
-            return;
+            return false;
         }
         // Typed args, not QVariant: a QML function declared with a typed
         // signature registers a typed meta-method, and a QVariant call
@@ -1473,8 +1896,9 @@ int main(int argc, char* argv[]) {
         // anything.
         bool opened = false;
         QMetaObject::invokeMethod(host, "openHarnessDialog", Q_RETURN_ARG(bool, opened), Q_ARG(QString, visual_dialog));
-        if (!opened)
-            qWarning("--visual-dialog: no dialog named %s", qPrintable(visual_dialog));
+        const bool name_popup =
+            visual_dialog == QLatin1String("preset-save-as") || visual_dialog == QLatin1String("preset-rename");
+        return opened && hasVisiblePopup(root_window, name_popup ? "QQuickPopup" : "QQuickDialog");
     };
 
     // Harness-only: renders a --visual-test capture in the named appearance and
@@ -1633,9 +2057,17 @@ int main(int argc, char* argv[]) {
     // it without a real crash or a real failed recording on this machine.
     const QString overlay_visual_state = optionValue(arguments, QStringLiteral("--overlay-visual-state"));
     if (!overlay_visual_state.isEmpty()) {
-        QTimer::singleShot(0, &app, [&quick_application, overlay_visual_state]() {
-            if (!quick_application.applyOverlayVisualScenario(overlay_visual_state))
+        const bool visual_capture = arguments.contains(QStringLiteral("--visual-test"));
+        QTimer::singleShot(0, &app, [&app, &quick_application, overlay_visual_state, visual_capture]() {
+            if (!quick_application.applyOverlayVisualScenario(overlay_visual_state)) {
+                if (visual_capture) {
+                    reportStartupError(
+                        QStringLiteral("--overlay-visual-state: no state named %1").arg(overlay_visual_state));
+                    app.exit(2);
+                    return;
+                }
                 qWarning("--overlay-visual-state: no state named %s", qPrintable(overlay_visual_state));
+            }
         });
     }
 
@@ -1647,8 +2079,9 @@ int main(int argc, char* argv[]) {
     // but Record exists" — running before that completes would test a half-built
     // shell and pass for the wrong reason.
     if (navigation_lifecycle_test) {
-        QTimer::singleShot(0, &app, [&app, root_window, &quick_application]() {
-            app.exit(runNavigationLifecycleTest(root_window, quick_application));
+        QTimer::singleShot(0, &app, [&app, root_window, &quick_application, diagnostics_prewarm_test]() {
+            app.exit(diagnostics_prewarm_test ? runDiagnosticsPrewarmTest(root_window)
+                                              : runNavigationLifecycleTest(root_window, quick_application));
         });
     }
 
@@ -1906,9 +2339,9 @@ int main(int argc, char* argv[]) {
             // Every navigation destination, because the pages are built on first
             // use: an audit that only ever sees Record reports on a fifth of the
             // product's controls and calls that clean.
-            const QStringList page_names{QStringLiteral("record"), QStringLiteral("settings"),
+            const QStringList page_names{QStringLiteral("record"),      QStringLiteral("settings"),
                                          QStringLiteral("diagnostics"), QStringLiteral("logs"),
-                                         QStringLiteral("about")};
+                                         QStringLiteral("about"),       QStringLiteral("edit")};
             for (int page = 0; page < page_names.size(); ++page) {
                 if (shell != nullptr)
                     shell->setProperty("currentPage", page);
@@ -2354,13 +2787,20 @@ int main(int argc, char* argv[]) {
                         report.insert(QStringLiteral("preview_rate"),
                                       quick_application.recordPreviewAdapter()->previewFrameRate());
                         QJsonObject surfaces;
+                        QJsonObject unknown_surface_counts;
+                        bool surface_bytes_complete = true;
                         for (size_t i = 0; i < exosnap::engine::kGpuSurfaceOwnerNames.size(); ++i) {
                             const auto usage =
                                 exosnap::engine::ReadGpuSurfaceUsage(static_cast<exosnap::engine::GpuSurfaceOwner>(i));
                             surfaces.insert(QLatin1String(exosnap::engine::kGpuSurfaceOwnerNames[i]),
                                             static_cast<double>(usage.bytes));
+                            unknown_surface_counts.insert(QLatin1String(exosnap::engine::kGpuSurfaceOwnerNames[i]),
+                                                          static_cast<double>(usage.unknown_byte_surfaces));
+                            surface_bytes_complete = surface_bytes_complete && usage.unknown_byte_surfaces == 0;
                         }
                         report.insert(QStringLiteral("logical_surface_bytes"), surfaces);
+                        report.insert(QStringLiteral("logical_surface_unknown_byte_counts"), unknown_surface_counts);
+                        report.insert(QStringLiteral("logical_surface_bytes_complete"), surface_bytes_complete);
                         report.insert(QStringLiteral("scene_graph_api"), QStringLiteral("Direct3D 11"));
                         report.insert(QStringLiteral("qt_version"), QString::fromLatin1(qVersion()));
                         report.insert(QStringLiteral("child_hwnd_count"),
@@ -2642,82 +3082,124 @@ int main(int argc, char* argv[]) {
 
     const QString screenshot_path = visualOutputPath(arguments);
     if (!screenshot_path.isEmpty()) {
-        // Harness-only, same class of hook as --preview-visual-test's metrics
-        // overlay: opens the Record button's countdown menu so the capture can
-        // photograph it. A menu is otherwise only reachable by hovering or
-        // clicking the chevron, and this harness synthesises no input.
-        const bool open_countdown_menu = arguments.contains(QStringLiteral("--record-visual-menu"));
-        // The active page's asynchronous Loader has to have reached Ready before
-        // any of this grabs -- see waitForActiveDestinationReady above.
-        constexpr int kActiveDestinationReadyTimeoutMs = 8000;
+        constexpr int kVisualReadyTimeoutMs = 8000;
         const bool full_page = arguments.contains(QStringLiteral("--visual-full-page"));
         const bool expand_all = arguments.contains(QStringLiteral("--visual-expand-all"));
-        const auto grab = [&app, root_window, screenshot_path, full_page]() {
+        const bool collapse_all = arguments.contains(QStringLiteral("--visual-collapse-all"));
+        const bool open_countdown_menu = arguments.contains(QStringLiteral("--record-visual-menu"));
+        const auto required_overlays = expectedVisualOverlayNames(overlay_visual_state);
+        const auto grab = [&app, root_window, screenshot_path, full_page, required_overlays]() {
             if (full_page && root_window != nullptr) {
-                saveFullPage(root_window, screenshot_path, [&app](bool saved) { app.exit(saved ? 0 : 2); });
+                saveFullPage(root_window, screenshot_path, [&app, screenshot_path, required_overlays](bool saved) {
+                    const bool overlays_saved = saveOverlayWindowGrabs(screenshot_path, required_overlays);
+                    app.exit(saved && overlays_saved ? 0 : 2);
+                });
                 return;
             }
             const bool saved = root_window != nullptr && root_window->grabWindow().save(screenshot_path);
-            // The capture-excluded overlays are separate top-level windows, so
-            // the root grab above cannot contain them -- and a desktop capture
-            // cannot either, by design. QQuickWindow::grabWindow renders the
-            // scene graph directly, which is not what SetWindowDisplayAffinity
-            // suppresses, so it is the one way to photograph these at all.
-            saveOverlayWindowGrabs(screenshot_path);
-            app.exit(saved ? 0 : 2);
+            const bool overlays_saved = saveOverlayWindowGrabs(screenshot_path, required_overlays);
+            app.exit(saved && overlays_saved ? 0 : 2);
         };
-        // Requests that act on the loaded page run once its loader is Ready:
-        // first a settle interval for the page's own layout passes, then the
-        // expansion, scroll or dialog, then the grab after their transitions.
-        const bool scrolls = !visual_scroll.isEmpty() || settings_visual_bottom;
-        const bool has_dialog = !visual_dialog.isEmpty();
-        const auto act_on_page = [&app, root_window, grab, scrolls, has_dialog, full_page, expand_all,
-                                  apply_visual_scroll, settings_visual_bottom, apply_settings_bottom,
-                                  open_visual_dialog]() {
-            if (!scrolls && !has_dialog && !full_page && !expand_all) {
-                grab();
-                return;
-            }
-            const auto act = [&app, grab, apply_visual_scroll, settings_visual_bottom, apply_settings_bottom,
-                              open_visual_dialog]() {
-                apply_visual_scroll();
-                if (settings_visual_bottom)
-                    apply_settings_bottom();
-                open_visual_dialog();
-                QTimer::singleShot(kHarnessTransitionMs, &app, grab);
-            };
-            if (!expand_all || root_window == nullptr) {
-                QTimer::singleShot(kHarnessPageSettleMs, &app, act);
-                return;
-            }
-            // Two passes: a nested element only becomes visible, and therefore
-            // reachable, once the element around it has opened and laid out.
-            QTimer::singleShot(kHarnessPageSettleMs, &app, [&app, root_window, act]() {
-                expandAllVisible(root_window->contentItem());
-                QTimer::singleShot(kHarnessTransitionMs, &app, [&app, root_window, act]() {
-                    expandAllVisible(root_window->contentItem());
-                    QTimer::singleShot(kHarnessTransitionMs, &app, act);
+        const auto prepare = [&app, &quick_application, root_window, profile_section, record_panel, expand_all,
+                              open_visual_popup, open_visual_dialog, open_countdown_menu, apply_visual_scroll,
+                              settings_visual_bottom, apply_settings_bottom, grab, required_overlays,
+                              overlay_visual_state]() {
+            auto countdown_opened = std::make_shared<bool>(false);
+            waitForVisualCondition(
+                app, QStringLiteral("requested visual state"), kVisualReadyTimeoutMs,
+                [&quick_application, root_window, profile_section, record_panel, expand_all, open_visual_popup,
+                 open_visual_dialog, open_countdown_menu, countdown_opened, required_overlays,
+                 overlay_visual_state](QString& error) {
+                    if (!prepareVisualRegionSelection(overlay_visual_state) ||
+                        !visualReleaseNotesReady(root_window, overlay_visual_state) ||
+                        !visualNotificationPayloadReady(quick_application, overlay_visual_state))
+                        return false;
+                    if (!visualOverlayWindowsReady(required_overlays))
+                        return false;
+                    if (!quick_application.applyEditVisualLayout()) {
+                        error = quick_application.editVisualScenarioError();
+                        return false;
+                    }
+                    if (!record_panel.isEmpty()) {
+                        QObject* page = root_window != nullptr
+                                            ? root_window->findChild<QObject*>(QStringLiteral("quickRecordPage"))
+                                            : nullptr;
+                        if (page == nullptr)
+                            return false;
+                        bool prepared = false;
+                        if (!QMetaObject::invokeMethod(page, "prepareRecordingPanelVisual",
+                                                       Q_RETURN_ARG(bool, prepared), Q_ARG(QString, record_panel))) {
+                            error = QStringLiteral("recording workspace preparation is unavailable");
+                            return false;
+                        }
+                        if (!prepared)
+                            return false;
+                    }
+                    if (!profile_section.isEmpty()) {
+                        QObject* page = root_window != nullptr
+                                            ? root_window->findChild<QObject*>(QStringLiteral("quickSettingsPage"))
+                                            : nullptr;
+                        if (page == nullptr)
+                            return false;
+                        bool prepared = false;
+                        if (!QMetaObject::invokeMethod(page, "prepareProfileVisual", Q_RETURN_ARG(bool, prepared),
+                                                       Q_ARG(bool, expand_all))) {
+                            error = QStringLiteral("recording profile preparation is unavailable");
+                            return false;
+                        }
+                        if (!prepared)
+                            return false;
+                        int revealed = 0;
+                        if (!QMetaObject::invokeMethod(page, "revealAutomationTarget", Q_RETURN_ARG(int, revealed),
+                                                       Q_ARG(QString, profile_section)) ||
+                            revealed < 0) {
+                            error = QStringLiteral("recording profile section is unavailable: %1").arg(profile_section);
+                            return false;
+                        }
+                        if (revealed != 1)
+                            return false;
+                    }
+                    if (!open_visual_popup(error) || !open_visual_dialog(error))
+                        return false;
+                    if (open_countdown_menu && !*countdown_opened) {
+                        auto* split = root_window != nullptr
+                                          ? root_window->findChild<QObject*>(QStringLiteral("quickRecordSplitButton"))
+                                          : nullptr;
+                        if (split == nullptr)
+                            return false;
+                        if (!QMetaObject::invokeMethod(split, "openCountdownMenu")) {
+                            error = QStringLiteral("recording countdown menu is unavailable");
+                            return false;
+                        }
+                        *countdown_opened = true;
+                    }
+                    return !open_countdown_menu || hasVisiblePopup(root_window, "QQuickMenu");
+                },
+                [&app, apply_visual_scroll, settings_visual_bottom, apply_settings_bottom, grab]() {
+                    apply_visual_scroll();
+                    if (settings_visual_bottom)
+                        apply_settings_bottom();
+                    QTimer::singleShot(kHarnessTransitionMs, &app, grab);
+                });
+        };
+        const auto act_on_page = [&app, root_window, expand_all, collapse_all, prepare]() {
+            QTimer::singleShot(kHarnessPageSettleMs, &app, [&app, root_window, expand_all, collapse_all, prepare]() {
+                if ((!expand_all && !collapse_all) || root_window == nullptr) {
+                    prepare();
+                    return;
+                }
+                setVisibleDisclosureState(root_window->contentItem(), expand_all);
+                // Nested bodies may be Loader-built and need a second layout pass.
+                QTimer::singleShot(kHarnessTransitionMs, &app, [&app, root_window, expand_all, prepare]() {
+                    setVisibleDisclosureState(root_window->contentItem(), expand_all);
+                    QTimer::singleShot(kHarnessTransitionMs, &app, prepare);
                 });
             });
         };
-        const auto capture = [&app, root_window, act_on_page]() {
-            waitForActiveDestinationReady(app, root_window, kActiveDestinationReadyTimeoutMs, act_on_page);
-        };
-        QTimer::singleShot(visualCaptureDelayMs(arguments), &app, [&app, root_window, open_countdown_menu, capture]() {
-            if (!open_countdown_menu) {
-                capture();
-                return;
-            }
-            if (root_window != nullptr) {
-                if (QObject* split = root_window->findChild<QObject*>(QStringLiteral("quickRecordSplitButton")))
-                    QMetaObject::invokeMethod(split, "openCountdownMenu");
-            }
-            // The popup has an enter transition; grabbing in
-            // the same tick photographs it mid-fade.
-            QTimer::singleShot(400, &app, capture);
+        QTimer::singleShot(visualCaptureDelayMs(arguments), &app, [&app, root_window, act_on_page]() {
+            waitForActiveDestinationReady(app, root_window, 20000, act_on_page);
         });
     }
-
     const int exit_code = app.exec();
     return exit_code;
 }

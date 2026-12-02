@@ -1,12 +1,28 @@
 #include "mux_thread.h"
+#include "recording_media_index.h"
+#include <exosnap/engine/audio_limits.h>
+#include <exosnap/engine/recording_media_types.h>
 
 #include "annexb_to_avcc.h"
 #include "annexb_to_hvcc.h"
 #include "av_epoch_align.h"
+#include "encoded_opus_preroll.h"
+#include "exosnap/engine/audio_track_model.h"
+#include "exosnap/engine/codec_types.h"
+#include "exosnap/engine/error_types.h"
+#include "exosnap/engine/recorder_session.h"
+#include "exosnap/engine/split_trigger_source.h"
 #include "matroska_stream_writer.h"
+#include "mux_audio_hold.h"
+#include "mux_queue.h"
+#include "pipeline_diagnostics_aggregator.h"
+#include "premux_state.h"
+#include "recording_audio_manifest.h"
 #include "session_internal.h"
 #include "split_sentinel_policy.h"
 
+#include <atomic>
+#include <cstdint>
 #include <exosnap/engine/logging/logging.h>
 #include <exosnap/engine/packet_types.h>
 
@@ -14,9 +30,11 @@
 #include <array>
 #include <chrono>
 #include <cstdio>
-#include <cstring>
-#include <deque>
 #include <filesystem>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <ratio>
 #include <span>
 #include <string>
 #include <type_traits>
@@ -64,14 +82,12 @@ bool MuxThread::Join(unsigned timeout_ms) {
 }
 
 // ---------------------------------------------------------------------------
-// Run — streaming MKV write (constant-RAM via bounded reorder window) with
-// in-place segment splitting (SPLIT-RECORDING-R1).
+// Run - streaming MKV write with bounded packet holds and segment splitting.
 //
 // A split is a SplitSentinel in the mux queue (emitted by VideoThread right
-// before the forced-keyframe that begins the new segment). On the sentinel the
-// current MatroskaStreamWriter is Finalize()d (drain window, Cues, Duration,
-// SeekHead, Segment size, close) and the segment's metadata is reported via the
-// segment callback. The next video packet's session PTS becomes the new
+// before the forced-keyframe that begins the new segment). The keyframe PTS
+// partitions held audio before finalizing the current writer and reporting its
+// metadata through the segment callback. The keyframe's session PTS becomes the new
 // segment's epoch; every packet is rebased to segment-local time (PTS - epoch)
 // before Push. Because each writer owns exactly one file and frees clusters as
 // it goes, a failure opening/writing segment N cannot touch segments 1..N-1.
@@ -92,31 +108,15 @@ uint64_t QueryFileSizeBytes(const std::filesystem::path& path) {
 
 void MuxThread::Run() {
     // --- Step 1: Wait for codec private data to be ready ---
-    uint32_t track_count = 0;
-    {
-        std::unique_lock lk(m_state.premux_mutex);
-        m_state.premux_cv.wait(lk, [&] {
-            return (m_state.codec_private.VideoReady(m_state.config.video_codec) &&
-                    m_state.codec_private.AudioAllReady(m_state.audio_track_count)) ||
-                   m_state.stop_requested.load();
-        });
-
-        if (!(m_state.codec_private.VideoReady(m_state.config.video_codec) &&
-              m_state.codec_private.AudioAllReady(m_state.audio_track_count))) {
-            lk.unlock();
-            // The only exit from the wait without headers is a stop, so the mux is
-            // never the reason they are missing: it is simply the first worker to
-            // notice. Recording a Mux failure here latched that misattribution as
-            // the session's outcome, and a capture that delivered nothing (or a
-            // stop that arrived before capture started) was reported as a mux
-            // problem. Leave the outcome to the session, which knows both.
-            logging::log(logging::LogLevel::Info, "mux_thread",
-                         "stopped before any codec private data arrived; no file written", {});
-            return;
-        }
-
-        track_count = m_state.audio_track_count;
+    if (!m_state.premux.WaitReady(m_state.config.video_codec, m_state.audio_track_count,
+                                  [&] { return m_state.stop_requested.load(); })) {
+        // Only stop releases a waiter before codec readiness. The session owns
+        // the outcome for a capture that produced no headers or stopped early.
+        logging::log(logging::LogLevel::Info, "mux_thread",
+                     "stopped before any codec private data arrived; no file written", {});
+        return;
     }
+    const uint32_t track_count = m_state.audio_track_count;
 
     if (track_count > CodecPrivateData::kMaxAudioTracks) {
         m_state.RecordFailure(E_INVALIDARG, ErrorPhase::Mux, "Audio track count exceeds maximum supported");
@@ -127,23 +127,23 @@ void MuxThread::Run() {
     std::vector<uint8_t> video_codec_private;
     std::array<AudioCodecPrivateSlot, CodecPrivateData::kMaxAudioTracks> audioCp{};
     {
-        std::lock_guard lk(m_state.premux_mutex);
+        const auto codec_private = m_state.premux.CodecSnapshot();
         if (m_state.config.video_codec == VideoCodec::H264) {
-            if (!annexb::BuildAvccFromAnnexBSpsAndPps(m_state.codec_private.h264_sps_pps, video_codec_private)) {
+            if (!annexb::BuildAvccFromAnnexBSpsAndPps(codec_private.h264_sps_pps, video_codec_private)) {
                 m_state.RecordFailure(E_FAIL, ErrorPhase::Mux, "Failed to build AVCC from H.264 SPS/PPS for Matroska");
                 return;
             }
         } else if (m_state.config.video_codec == VideoCodec::Hevc) {
-            if (!annexb::BuildHvccFromAnnexBVpsSpsPps(m_state.codec_private.hevc_vps_sps_pps, video_codec_private)) {
+            if (!annexb::BuildHvccFromAnnexBVpsSpsPps(codec_private.hevc_vps_sps_pps, video_codec_private)) {
                 m_state.RecordFailure(E_FAIL, ErrorPhase::Mux,
                                       "Failed to build hvcC from HEVC VPS/SPS/PPS for Matroska");
                 return;
             }
         } else {
-            video_codec_private = m_state.codec_private.av1_codec_private;
+            video_codec_private = codec_private.av1_codec_private;
         }
         for (uint32_t i = 0; i < track_count; ++i) {
-            audioCp[i] = m_state.codec_private.audio_codec_private[i];
+            audioCp[i] = codec_private.audio_codec_private[i];
         }
     }
 
@@ -196,6 +196,14 @@ void MuxThread::Run() {
     sw_config_template.opus_frame_samples =
         static_cast<uint32_t>(OpusFrameSizeSamples(m_state.config.opus_frame_duration));
     sw_config_template.audio_track_count = track_count;
+    const uint32_t video_fps = static_cast<uint32_t>(
+        (static_cast<uint64_t>(m_state.config.frame_rate_num) + m_state.config.frame_rate_den - 1) /
+        m_state.config.frame_rate_den);
+    const uint64_t packet_duration_ns =
+        m_state.config.audio_codec == AudioCodec::Opus
+            ? static_cast<uint64_t>(sw_config_template.opus_frame_samples) * 1000000000ULL / 48000
+            : kMinimumAudioPacketDurationNs;
+    sw_config_template.reorder_window_max_packets = ReorderPacketLimit(track_count, video_fps, packet_duration_ns);
     for (uint32_t i = 0; i < track_count; ++i) {
         sw_config_template.audio_tracks[i].codec_private = audioCp[i].bytes;
         sw_config_template.audio_tracks[i].codec_delay_samples = audioCp[i].codec_delay_samples;
@@ -204,7 +212,9 @@ void MuxThread::Run() {
         // single-loopback-track path (see recorder_session.cpp) has no
         // ResolvedAudioTrack to name, so that track is left unnamed rather than
         // guessed at.
-        if (i < m_state.config.audio_track_plan.tracks.size()) {
+        if (m_state.config.resolved_audio_plan && i < m_state.config.resolved_audio_plan->tracks.size()) {
+            sw_config_template.audio_tracks[i].name = m_state.config.resolved_audio_plan->tracks[i].name;
+        } else if (i < m_state.config.audio_track_plan.tracks.size()) {
             sw_config_template.audio_tracks[i].name = DeriveAudioTrackName(m_state.config.audio_track_plan.tracks[i]);
         }
     }
@@ -222,27 +232,41 @@ void MuxThread::Run() {
     // --- Segment state ---
     struct SegmentState {
         std::unique_ptr<MatroskaStreamWriter> writer;
+        std::shared_ptr<const AudioManifest1> audio_manifest;
         std::filesystem::path path;
         uint32_t index = 0;
         // session PTS at which this segment began (epoch for segment-local rebasing)
         uint64_t epoch_session_pts_ns = 0;
+        uint64_t content_start_r_ns = 0;
         bool epoch_set = false;
-        // largest segment-local PTS emitted into this segment (for duration report)
-        uint64_t max_local_pts_ns = 0;
+        std::array<uint64_t, CodecPrivateData::kMaxAudioTracks> codec_delay_ns{};
     };
     SegmentState seg;
+    const auto recording_id = NewId<RecordingId>();
+    const uint64_t output_generation = m_state.file_output ? m_state.file_output->generation().value : 1;
+    auto journal_path = base_output_path;
+    journal_path += L".exosnap.index";
+    auto media_index = std::make_shared<RecordingMediaIndex>(journal_path, m_state.background_io_admission);
+    auto commit_sequence = std::make_shared<std::atomic<uint64_t>>(0);
+    std::array<AudioEncoderInstanceId, CodecPrivateData::kMaxAudioTracks> encoder_instances{};
+    std::array<AudioTrackId, CodecPrivateData::kMaxAudioTracks> legacy_track_ids{};
+    std::array<std::vector<EncodedAudioPacket>, CodecPrivateData::kMaxAudioTracks> opus_history;
+    std::array<std::optional<OpusPrerollSelection>, CodecPrivateData::kMaxAudioTracks> split_preroll;
+    for (uint32_t track = 0; track < track_count; ++track) {
+        encoder_instances[track] = NewId<AudioEncoderInstanceId>();
+        legacy_track_ids[track] = NewId<AudioTrackId>();
+    }
+    {
+        std::lock_guard lock(m_state.attachment_mutex);
+        m_state.media_index = media_index;
+    }
 
     bool write_error = false;
     bool any_segment_opened = false;
+    uint64_t finalized_output_bytes = 0;
     // Live-diagnostics baselines for per-segment write deltas (reset on each open).
     uint64_t diag_prev_bytes = 0;
     uint64_t diag_prev_flush = 0;
-    uint64_t frame_dur_ns = 0;
-    if (m_state.config.frame_rate_num > 0 && m_state.config.frame_rate_den > 0) {
-        frame_dur_ns = static_cast<uint64_t>(m_state.config.frame_rate_den) * 1000000000ULL /
-                       static_cast<uint64_t>(m_state.config.frame_rate_num);
-    }
-
     const auto open_segment = [&](uint32_t index, uint64_t epoch_session_pts_ns, bool epoch_set) -> bool {
         const SegmentPathResult path_result = DeriveSegmentPath(base_output_path, index);
         if (!path_result.success) {
@@ -259,8 +283,8 @@ void MuxThread::Run() {
         seg.path = path_result.path;
         seg.index = index;
         seg.epoch_session_pts_ns = epoch_session_pts_ns;
+        seg.content_start_r_ns = epoch_session_pts_ns;
         seg.epoch_set = epoch_set;
-        seg.max_local_pts_ns = 0;
         seg.writer = std::make_unique<MatroskaStreamWriter>();
         // Publish cluster-flush progress into SessionState so the shutdown sequence
         // can tell a slow-but-progressing finalize from a stalled one. A new writer
@@ -269,6 +293,69 @@ void MuxThread::Run() {
 
         MatroskaStreamConfig cfg = sw_config_template;
         cfg.output_path = seg.path.string();
+        for (uint32_t track = 0; track < track_count; ++track) {
+            auto& encoded = cfg.audio_tracks[track];
+            if (split_preroll[track]) {
+                const auto discard = split_preroll[track]->decoder_discard_samples;
+                encoded.codec_private[10] = static_cast<uint8_t>(discard & 0xff);
+                encoded.codec_private[11] = static_cast<uint8_t>(discard >> 8);
+                encoded.codec_delay_samples = discard;
+            }
+            seg.codec_delay_ns[track] = static_cast<uint64_t>(encoded.codec_delay_samples) * 1000000000ULL /
+                                        std::max<uint32_t>(1u, cfg.audio_sample_rate);
+        }
+        if (m_state.config.resolved_audio_plan) {
+            auto manifest = BuildRecordingAudioManifest(*m_state.config.resolved_audio_plan, cfg, recording_id,
+                                                        epoch_session_pts_ns);
+            if (!manifest.succeeded()) {
+                m_state.RecordFailure(E_INVALIDARG, ErrorPhase::Mux, manifest.error()->context);
+                seg.writer.reset();
+                return false;
+            }
+            cfg.audio_manifest = std::move(*manifest.value());
+            for (auto& track : cfg.audio_manifest->tracks) {
+                const auto mux_index = track.container.stream_index.value;
+                track.container.encoder_instance_id = encoder_instances[mux_index];
+                track.container.encoder_reset = index == 0;
+                if (split_preroll[mux_index]) {
+                    const uint64_t audible_r_ns = split_preroll[mux_index]->audible_start_r_ns;
+                    track.container.first_decoded_sample_r =
+                        static_cast<int64_t>((audible_r_ns / 1000000000ULL) * cfg.audio_sample_rate +
+                                             (audible_r_ns % 1000000000ULL) * cfg.audio_sample_rate / 1000000000ULL);
+                }
+                if (cfg.audio_codec == StreamAudioCodec::Opus) {
+                    track.container.packet_duration_ns = packet_duration_ns;
+                    track.container.preroll_ns = 80'000'000;
+                }
+            }
+        }
+        RecordingMediaDescriptor descriptor;
+        descriptor.recording_id = recording_id;
+        descriptor.writer_generation = output_generation;
+        descriptor.descriptor_revision = static_cast<uint64_t>(index) + 1;
+        descriptor.segment_origin_r_ns = static_cast<int64_t>(epoch_session_pts_ns);
+        descriptor.continuity_group = 1;
+        descriptor.audio_tracks.resize(track_count);
+        for (uint32_t track = 0; track < track_count; ++track) {
+            descriptor.audio_tracks[track].track_id = legacy_track_ids[track];
+            descriptor.audio_tracks[track].encoder_instance_id = encoder_instances[track];
+            descriptor.audio_tracks[track].encoder_reset = index == 0;
+            if (split_preroll[track]) {
+                const auto audible_r_ns = split_preroll[track]->audible_start_r_ns;
+                descriptor.audio_tracks[track].first_decoded_sample_r =
+                    static_cast<int64_t>((audible_r_ns / 1000000000ULL) * cfg.audio_sample_rate +
+                                         (audible_r_ns % 1000000000ULL) * cfg.audio_sample_rate / 1000000000ULL);
+            }
+        }
+        if (m_state.config.resolved_audio_plan)
+            descriptor.source_timeline_revision = m_state.config.resolved_audio_plan->revision.value;
+        cfg.media_descriptor = std::move(descriptor);
+        seg.audio_manifest = cfg.audio_manifest ? std::make_shared<const AudioManifest1>(*cfg.audio_manifest) : nullptr;
+        cfg.initial_commit_sequence = commit_sequence->load(std::memory_order_relaxed);
+        cfg.publish_committed = [media_index, commit_sequence](CommittedMediaReceipt receipt) {
+            commit_sequence->store(receipt.commit_sequence, std::memory_order_relaxed);
+            return media_index->PublishCommitted(std::move(receipt));
+        };
         cfg.fail_io = m_state.output_io_failure;
         // Only segment 0 keeps the base path the caller reserved; DeriveSegmentPath
         // mints every later one, so those are the writer's to create exclusively.
@@ -281,6 +368,7 @@ void MuxThread::Run() {
             return false;
         }
         any_segment_opened = true;
+        media_index->RegisterDescriptor(seg.writer->media_descriptor());
         m_state.diagnostics.OnSegmentOpened(index);
         diag_prev_bytes = 0;
         diag_prev_flush = 0;
@@ -290,10 +378,9 @@ void MuxThread::Run() {
         return true;
     };
 
-    // Finalize the current segment and report it via the segment callback.
-    const auto finalize_segment = [&](bool session_end) {
+    const auto finalize_segment = [&](bool session_end) -> std::optional<CompletedSegment> {
         if (!seg.writer)
-            return;
+            return std::nullopt;
         // Read as late as possible, because both only rise: the last observation
         // before the header is patched is the one that covers the most frames.
         // A split session finalises its earlier segments mid-recording, so those
@@ -302,6 +389,9 @@ void MuxThread::Run() {
                                           m_state.measured_max_fall_nits.load(std::memory_order_relaxed));
         const auto finalize_t0 = std::chrono::steady_clock::now();
         const bool ok = seg.writer->Finalize();
+        const auto media_descriptor = seg.writer->media_descriptor();
+        const auto measured_content_end_ns = seg.writer->measured_content_end_ns();
+        const auto seal = seg.writer->finalized_segment_seal();
         const double finalize_ms =
             std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - finalize_t0).count();
         const std::string err = seg.writer->error();
@@ -319,25 +409,30 @@ void MuxThread::Run() {
         seg.writer.reset();
         m_state.diagnostics.OnSegmentFinalized(finalize_ms, ok);
 
-        // The trailing frame duration represents the last *video* frame's on-screen
-        // interval. A segment that never received a video frame (epoch never set — an
-        // audio-only flush) has no such frame, so adding a video frame's worth would
-        // overstate its duration; use the audio PTS span as-is.
-        const uint64_t tail_ns = (seg.max_local_pts_ns > 0 && seg.epoch_set) ? frame_dur_ns : 0;
-        const uint64_t local_duration_ns = seg.max_local_pts_ns + tail_ns;
         // Query the real on-disk size regardless of `ok`: a failed Finalize()
         // still leaves the file on disk (see below), and any clusters flushed
         // before the failure are genuine bytes, not zero.
         const uint64_t file_bytes = QueryFileSizeBytes(seg.path);
+        // The completion callback may move the segment before the session ends.
+        finalized_output_bytes += file_bytes;
 
         CompletedSegment info;
         info.path = seg.path;
         info.index = seg.index;
-        info.session_start_ms = seg.epoch_session_pts_ns / 1000000ULL;
-        info.duration_ms = local_duration_ns / 1000000ULL;
+        const uint64_t preroll_duration_ns = seg.content_start_r_ns - seg.epoch_session_pts_ns;
+        const uint64_t content_duration_ns = measured_content_end_ns && *measured_content_end_ns > preroll_duration_ns
+                                                 ? *measured_content_end_ns - preroll_duration_ns
+                                                 : 0;
+        info.session_start_ms = seg.content_start_r_ns / 1000000ULL;
+        info.duration_ms = content_duration_ns / 1000000ULL;
         info.file_size_bytes = file_bytes;
         info.succeeded = ok;
         info.session_end = session_end;
+        info.audio_manifest = seg.audio_manifest;
+        info.media_descriptor = media_descriptor;
+        info.session_start_ns = seg.content_start_r_ns;
+        info.duration_ns = content_duration_ns;
+        info.seal = seal;
 
         if (!ok) {
             write_error = true;
@@ -363,9 +458,12 @@ void MuxThread::Run() {
                          std::span<const logging::LogField>(fields, std::size(fields)));
         }
 
-        if (m_state.segment_callback) {
-            m_state.segment_callback(info);
-        }
+        return info;
+    };
+
+    const auto report_completed = [&](std::optional<CompletedSegment> completed) {
+        if (completed && m_state.segment_callback)
+            m_state.segment_callback(*completed);
     };
 
     // --- Open the first segment (index 0 keeps the base path) ---
@@ -376,7 +474,9 @@ void MuxThread::Run() {
     // --- A/V timestamp alignment, resolved incrementally (see header note) ---
     bool epoch_resolved = false;
     uint64_t video_epoch_100ns = 0;
-    std::deque<EncodedAudioPacket> pending_audio;
+    const MuxAudioHold::Limits audio_hold_limits{kAudioPremuxPayloadBytes, kAudioHoldHorizonNs,
+                                                 AudioHoldPacketLimit(track_count)};
+    MuxAudioHold pending_audio(audio_hold_limits);
 
     auto resolve_epoch = [&]() {
         if (epoch_resolved)
@@ -435,37 +535,55 @@ void MuxThread::Run() {
     // and the audio queue is independent -- so audio can arrive first, and
     // writing it before the epoch exists is what put ten-minute timestamps in a
     // freshly-opened file.
-    std::deque<EncodedAudioPacket> segment_pending_audio;
+    MuxAudioHold segment_pending_audio(audio_hold_limits);
     // Audio that belonged to a segment already closed. Counted, not just dropped.
     uint64_t trimmed_audio_packets = 0;
-    // Highest aligned session PTS actually WRITTEN per audio track, so the
-    // duration reported for audio describes the file rather than the encoder.
+    MuxAudioHold audio_hold(audio_hold_limits);
     std::array<uint64_t, CodecPrivateData::kMaxAudioTracks> aligned_audio_end_ns{};
-
-    std::array<uint64_t, CodecPrivateData::kMaxAudioTracks> audio_codec_delay_ns{};
-    for (uint32_t i = 0; i < track_count; ++i) {
-        audio_codec_delay_ns[i] = static_cast<uint64_t>(audioCp[i].codec_delay_samples) * 1000000000ULL /
-                                  std::max<uint32_t>(1u, m_state.config.audio_sample_rate);
-    }
-    auto push_audio = [&](EncodedAudioPacket&& payload) {
-        if (write_error || !seg.writer)
+    bool aligned_audio_advanced = false;
+    uint64_t published_video_progress_ns = 0;
+    const auto publish_timeline_progress = [&]() {
+        const uint64_t video_progress_ns = audio_hold.video_watermark().value_or(0);
+        if (!aligned_audio_advanced && video_progress_ns == published_video_progress_ns)
             return;
+        std::lock_guard lk(m_state.stats_mutex);
+        m_state.stats.mux_video_progress_ns = video_progress_ns;
+        m_state.stats.aligned_audio_duration_ns = aligned_audio_end_ns;
+        published_video_progress_ns = video_progress_ns;
+        aligned_audio_advanced = false;
+    };
+    std::optional<SplitSentinel> pending_split;
+
+    auto align_audio = [&](EncodedAudioPacket& payload) -> bool {
+        if (write_error || !seg.writer)
+            return false;
         if (payload.track_id >= track_count || payload.track_id >= CodecPrivateData::kMaxAudioTracks) {
             std::fprintf(stderr, "MuxThread: skipping audio packet with out-of-range track_id=%u (track_count=%u)\n",
                          payload.track_id, track_count);
-            return;
+            return false;
         }
         uint64_t shifted_pts_ns = payload.pts_ns;
         if (!ShiftAudioPts(payload.pts_ns, audio_shift_for(payload.track_id), shifted_pts_ns)) {
-            return; // this audio predates the first video frame — trimmed, not written at 0
+            return false; // audio predates the first video frame
         }
         payload.pts_ns = shifted_pts_ns;
+        return true;
+    };
+    auto push_audio = [&](EncodedAudioPacket&& payload) {
+        if (write_error || !seg.writer)
+            return;
         const SegmentLocalPts placed = PlaceOnSegmentTimeline(payload.pts_ns, seg.epoch_set, seg.epoch_session_pts_ns);
         if (placed.placement == SegmentPlacement::Defer) {
             // No epoch yet: hold it rather than write a session PTS into a
             // segment-local timeline. Drained by drain_segment_pending_audio as
             // soon as the first video packet of this segment sets the epoch.
-            segment_pending_audio.push_back(std::move(payload));
+            if (!segment_pending_audio.Push(std::move(payload))) {
+                write_error = true;
+                m_state.diagnostics.OnMuxFailure();
+                m_state.RecordFailure(
+                    E_OUTOFMEMORY, ErrorPhase::Mux,
+                    "Audio waiting for the segment epoch exceeded the mux packet, payload or media-time limit");
+            }
             return;
         }
         if (placed.placement == SegmentPlacement::Trim) {
@@ -478,27 +596,29 @@ void MuxThread::Run() {
         // Matroska stores audio block timestamps offset by the track's CodecDelay
         // (the reader subtracts it), so the first audible sample -- not the
         // encoder's priming -- lands where the timeline says it does.
-        const uint64_t local = placed.local_pts_ns + audio_codec_delay_ns[payload.track_id];
+        const uint64_t local = placed.local_pts_ns + seg.codec_delay_ns[payload.track_id];
+        if (sw_config_template.audio_codec == StreamAudioCodec::Opus) {
+            auto& history = opus_history[payload.track_id];
+            const size_t maximum_packets = 3840 / sw_config_template.opus_frame_samples;
+            if (history.size() == maximum_packets)
+                history.erase(history.begin());
+            history.push_back(payload);
+        }
         MuxPacket mp;
         mp.pts_ns = local;
         mp.track_num = 2 + payload.track_id;
         mp.is_key = true;
         mp.bytes = std::move(payload.bytes);
-        if (local > seg.max_local_pts_ns)
-            seg.max_local_pts_ns = local;
         if (!seg.writer->Push(std::move(mp))) {
             write_error = true;
             m_state.diagnostics.OnMuxFailure();
             return;
         }
-        // The end of the audio this file actually contains, on the same aligned
-        // timeline the video duration is on. The audio thread's own last PTS is
-        // on the capture timeline and differs from this by the track's shift, so
-        // comparing that against the video duration reported the epoch offset as
-        // drift.
-        const uint64_t aligned_end = payload.pts_ns + audio_codec_delay_ns[payload.track_id];
-        if (aligned_end > aligned_audio_end_ns[payload.track_id])
-            aligned_audio_end_ns[payload.track_id] = aligned_end;
+        // CodecDelay offsets the stored block timestamp. Compare the session PTS heard after it is subtracted.
+        if (payload.pts_ns > aligned_audio_end_ns[payload.track_id]) {
+            aligned_audio_end_ns[payload.track_id] = payload.pts_ns;
+            aligned_audio_advanced = true;
+        }
     };
 
     auto push_video = [&](EncodedVideoPacket&& payload) {
@@ -510,12 +630,12 @@ void MuxThread::Run() {
         // in here, because that drain goes back through push_audio.
         if (!seg.epoch_set) {
             seg.epoch_session_pts_ns = payload.pts_ns;
+            seg.content_start_r_ns = payload.pts_ns;
             seg.epoch_set = true;
         }
         // The epoch was just set from this packet when it is the segment's first,
         // so Write is the only outcome here; Defer cannot happen and a video
-        // packet before its own segment's epoch would be a re-ordered stream the
-        // encoder does not produce.
+        // packet before its own segment's IDR epoch violates a closed GOP.
         const SegmentLocalPts placed = PlaceOnSegmentTimeline(payload.pts_ns, seg.epoch_set, seg.epoch_session_pts_ns);
         if (placed.placement != SegmentPlacement::Write) {
             write_error = true;
@@ -528,6 +648,8 @@ void MuxThread::Run() {
         MuxPacket mp;
         mp.pts_ns = local;
         mp.track_num = 1;
+        if (payload.dts_ns)
+            mp.dts_ns = *payload.dts_ns - static_cast<int64_t>(seg.epoch_session_pts_ns);
         mp.is_key = payload.keyframe;
         // H.264/HEVC samples must be length-prefixed to match the avcC/hvcC
         // CodecPrivate written into the Tracks element. A failed conversion used
@@ -559,42 +681,68 @@ void MuxThread::Run() {
         } else {
             mp.bytes = std::move(payload.bytes);
         }
-        if (local > seg.max_local_pts_ns)
-            seg.max_local_pts_ns = local;
         if (!seg.writer->Push(std::move(mp))) {
             write_error = true;
             m_state.diagnostics.OnMuxFailure();
             return;
         }
+        audio_hold.AdvanceVideo(payload.pts_ns);
     };
 
+    auto drain_audio_hold = [&](bool all) {
+        while (!write_error) {
+            auto packet = all ? audio_hold.Pop() : audio_hold.PopEligible();
+            if (!packet)
+                break;
+            push_audio(std::move(*packet));
+        }
+    };
+    auto hold_audio = [&](EncodedAudioPacket&& payload) {
+        if (!align_audio(payload))
+            return;
+        if (!audio_hold.Push(std::move(payload))) {
+            write_error = true;
+            m_state.diagnostics.OnMuxFailure();
+            m_state.RecordFailure(E_OUTOFMEMORY, ErrorPhase::Mux,
+                                  "Audio waiting for video exceeded the mux packet, payload or media-time limit");
+        }
+    };
+    auto buffer_pending_audio = [&](EncodedAudioPacket&& payload) {
+        if (!pending_audio.Push(std::move(payload))) {
+            write_error = true;
+            m_state.diagnostics.OnMuxFailure();
+            m_state.RecordFailure(
+                E_OUTOFMEMORY, ErrorPhase::Mux,
+                "Audio waiting for the video epoch exceeded the mux packet, payload or media-time limit");
+        }
+    };
     auto drain_pending_audio = [&]() {
         if (!epoch_resolved)
             return;
-        while (!pending_audio.empty() && !write_error) {
-            push_audio(std::move(pending_audio.front()));
-            pending_audio.pop_front();
+        while (!write_error) {
+            auto packet = pending_audio.Pop();
+            if (!packet)
+                break;
+            hold_audio(std::move(*packet));
         }
     };
 
     // Called once the current segment's epoch is known. Each held packet goes
-    // back through push_audio, which now places it -- written or trimmed. Moved
-    // out of the deque first so a packet that defers again (it cannot, the epoch
-    // is set) could not loop forever.
+    // back through push_audio on its already aligned timeline.
     auto drain_segment_pending_audio = [&]() {
-        if (!seg.epoch_set || segment_pending_audio.empty())
+        if (!seg.epoch_set)
             return;
-        std::deque<EncodedAudioPacket> held;
-        held.swap(segment_pending_audio);
-        while (!held.empty() && !write_error) {
-            push_audio(std::move(held.front()));
-            held.pop_front();
+        while (!write_error) {
+            auto packet = segment_pending_audio.Pop();
+            if (!packet)
+                break;
+            push_audio(std::move(*packet));
         }
     };
 
-    // Begin a new segment at a SplitSentinel: finalize the current segment, then
-    // open the next. The new epoch is captured from the next video packet.
-    auto begin_new_segment = [&](const SplitSentinel& s) {
+    // The adjacent keyframe provides the actual split boundary. Audio may have
+    // arrived ahead of this delayed video output and still belongs to either file.
+    auto begin_new_segment = [&](const SplitSentinel& s, uint64_t boundary_ns) {
         if (write_error)
             return;
         // Flush any buffered pre-epoch audio into the OLD segment first -- both
@@ -602,21 +750,75 @@ void MuxThread::Run() {
         // the recording) and anything held for this segment, which still has its
         // own epoch and can therefore still place it.
         drain_pending_audio();
+        while (!write_error) {
+            auto packet = audio_hold.PopBefore(boundary_ns);
+            if (!packet)
+                break;
+            push_audio(std::move(*packet));
+        }
         drain_segment_pending_audio();
-        finalize_segment(/*session_end=*/false);
+        auto completed = finalize_segment(/*session_end=*/false);
         // finalize_segment() sets write_error on a finalize/I-O failure (failure
         // isolation: quarantine the incomplete current file, keep prior segments).
         // cppcheck cannot see the captured-by-ref mutation through the lambda call.
         // cppcheck-suppress identicalConditionAfterEarlyExit
-        if (write_error)
+        if (write_error) {
+            report_completed(std::move(completed));
             return;
-        // Open the next segment with epoch unset; push_video sets it from the
-        // first video packet (the forced keyframe that follows the sentinel).
+        }
+        // The keyframe boundary also freezes the origin in the immutable header
+        // and index descriptor before any segment media is published.
         m_state.diagnostics.OnSplitTransition(ToDiagnosticsSplitTrigger(s.trigger));
         // Reset size-split guard so the new segment can trigger if it also exceeds
         // the threshold.
         m_state.size_split_armed.store(false);
-        open_segment(s.new_segment_index, /*epoch*/ 0, /*epoch_set*/ false);
+        uint64_t segment_origin_ns = boundary_ns;
+        if (sw_config_template.audio_codec == StreamAudioCodec::Opus) {
+            for (uint32_t track = 0; track < track_count; ++track) {
+                const auto& history = opus_history[track];
+                if (history.empty() || history.back().pts_ns > UINT64_MAX - packet_duration_ns) {
+                    write_error = true;
+                    m_state.RecordFailure(E_FAIL, ErrorPhase::Mux, "Opus split has no contiguous decoder preroll");
+                    report_completed(std::move(completed));
+                    return;
+                }
+                split_preroll[track] = SelectOpusPreroll(history, track, history.back().pts_ns + packet_duration_ns,
+                                                         sw_config_template.opus_frame_samples);
+                if (!split_preroll[track] || sw_config_template.audio_tracks[track].codec_private.size() < 12) {
+                    write_error = true;
+                    m_state.RecordFailure(E_FAIL, ErrorPhase::Mux, "Opus split has insufficient decoder preroll");
+                    report_completed(std::move(completed));
+                    return;
+                }
+                segment_origin_ns = (std::min)(segment_origin_ns, split_preroll[track]->origin_r_ns);
+            }
+        }
+        const bool opened = open_segment(s.new_segment_index, segment_origin_ns, true);
+        if (opened && completed)
+            completed->next_path = seg.path;
+        // Recovery must see the writer's own path before the first media packet is pushed.
+        report_completed(std::move(completed));
+        if (!opened) {
+            write_error = true;
+            return;
+        }
+        seg.content_start_r_ns = boundary_ns;
+        for (uint32_t track = 0; track < track_count; ++track) {
+            if (!split_preroll[track])
+                continue;
+            for (const auto& packet : opus_history[track]) {
+                MuxPacket preroll;
+                preroll.track_num = 2 + track;
+                preroll.pts_ns = packet.pts_ns - segment_origin_ns + seg.codec_delay_ns[track];
+                preroll.is_key = true;
+                preroll.bytes = packet.bytes;
+                if (!seg.writer->Push(std::move(preroll))) {
+                    write_error = true;
+                    m_state.diagnostics.OnMuxFailure();
+                    return;
+                }
+            }
+        }
     };
 
     // A single dispatch for a queued MuxItem payload.
@@ -627,8 +829,19 @@ void MuxThread::Run() {
             if (!payload.bytes.empty()) {
                 m_state.diagnostics.OnMuxPacket(payload.bytes.size());
                 resolve_epoch();
+                if (pending_split) {
+                    if (!payload.keyframe) {
+                        write_error = true;
+                        m_state.diagnostics.OnMuxFailure();
+                        m_state.RecordFailure(E_FAIL, ErrorPhase::Mux, "Split boundary video is not a keyframe");
+                        return;
+                    }
+                    begin_new_segment(*pending_split, payload.pts_ns);
+                    pending_split.reset();
+                }
                 push_video(std::move(payload));
                 drain_pending_audio();
+                drain_audio_hold(false);
                 drain_segment_pending_audio();
             }
         } else if constexpr (std::is_same_v<T, EncodedAudioPacket>) {
@@ -637,15 +850,36 @@ void MuxThread::Run() {
                 resolve_epoch();
                 if (epoch_resolved) {
                     drain_pending_audio();
-                    push_audio(std::move(payload));
+                    hold_audio(std::move(payload));
+                    drain_audio_hold(video_eos && !pending_split);
                 } else {
-                    pending_audio.push_back(std::move(payload));
+                    buffer_pending_audio(std::move(payload));
                 }
             }
+        } else if constexpr (std::is_same_v<T, VideoProgressSentinel>) {
+            if (pending_split) {
+                write_error = true;
+                m_state.diagnostics.OnMuxFailure();
+                m_state.RecordFailure(E_FAIL, ErrorPhase::Mux, "Video progress interrupted a split boundary");
+                return;
+            }
+            if (!write_error && audio_hold.video_watermark().has_value())
+                audio_hold.AdvanceVideo(payload.safe_before_pts_ns);
+            drain_pending_audio();
+            drain_audio_hold(false);
         } else if constexpr (std::is_same_v<T, SplitSentinel>) {
-            begin_new_segment(payload);
+            if (pending_split) {
+                write_error = true;
+                m_state.diagnostics.OnMuxFailure();
+                m_state.RecordFailure(E_FAIL, ErrorPhase::Mux, "Split boundary has no adjacent keyframe");
+                return;
+            }
+            pending_split = payload;
         } else if constexpr (std::is_same_v<T, VideoEosSentinel>) {
             video_eos = true;
+            drain_pending_audio();
+            if (!pending_split)
+                drain_audio_hold(true);
         } else if constexpr (std::is_same_v<T, AudioEosSentinel>) {
             if (payload.track_id < track_count && payload.track_id < CodecPrivateData::kMaxAudioTracks)
                 audio_eos[payload.track_id] = true;
@@ -654,28 +888,29 @@ void MuxThread::Run() {
 
     // 2a. Drain premux buffers (packets captured before tracks were initialized).
     {
-        std::lock_guard lk(m_state.premux_mutex);
-        for (auto& pkt : m_state.video_premux) {
+        auto pending = m_state.premux.TakePending();
+        for (auto& pkt : pending.video) {
             if (pkt.bytes.empty())
                 continue;
             resolve_epoch();
             push_video(std::move(pkt));
             drain_pending_audio();
+            drain_audio_hold(false);
             drain_segment_pending_audio();
         }
-        for (auto& pkt : m_state.audio_premux) {
+        for (auto& pkt : pending.audio) {
             if (pkt.bytes.empty())
                 continue;
             resolve_epoch();
             if (epoch_resolved) {
                 drain_pending_audio();
-                push_audio(std::move(pkt));
+                hold_audio(std::move(pkt));
+                drain_audio_hold(false);
             } else {
-                pending_audio.push_back(std::move(pkt));
+                buffer_pending_audio(std::move(pkt));
             }
         }
-        m_state.video_premux.clear();
-        m_state.audio_premux.clear();
+        publish_timeline_progress();
     }
 
     // Size-split threshold (SPLIT-BY-SIZE-R1): 0 means disabled.
@@ -738,32 +973,25 @@ void MuxThread::Run() {
         if (m_state.HasFailure() || write_error)
             break;
 
-        std::unique_lock lk(m_state.mux_mutex);
-        m_state.mux_cv.wait_for(lk, std::chrono::milliseconds(5),
-                                [&] { return !m_state.mux_queue.empty() || m_state.stop_requested.load(); });
-        const uint32_t mux_queue_depth = static_cast<uint32_t>(m_state.mux_queue.size());
+        m_state.mux_queue.WaitForItems([&] { return m_state.stop_requested.load(); });
+        const auto mux_queue = m_state.mux_queue.ReadMeasurements();
         if (m_state.HasFailure())
             break;
 
         const auto mux_t0 = std::chrono::steady_clock::now();
         bool processed_any = false;
-        while (!m_state.mux_queue.empty()) {
-            MuxItem item = std::move(m_state.mux_queue.front());
-            m_state.mux_queue.pop_front();
-            m_state.OnMuxItemPopped(item); // free room; wakes bound-blocked producers
-            lk.unlock();
+        while (auto item = m_state.mux_queue.Pop()) {
             std::visit([&](auto&& payload) { handle_payload(std::move(payload), videoEos, audioEosReceived); },
-                       item.payload);
-            lk.lock();
+                       item->payload);
             processed_any = true;
         }
-        lk.unlock();
+        publish_timeline_progress();
         if (processed_any) {
             const auto mux_t1 = std::chrono::steady_clock::now();
             m_state.diagnostics.OnMuxLatency(mux_t1,
                                              std::chrono::duration<double, std::milli>(mux_t1 - mux_t0).count());
         }
-        m_state.diagnostics.OnVideoQueueDepth(mux_queue_depth);
+        m_state.diagnostics.OnMuxQueueDepth(mux_queue);
         sample_mux_diagnostics();
     }
 
@@ -772,43 +1000,38 @@ void MuxThread::Run() {
         // Same shape as the main loop: a split sentinel here finalizes a file
         // and runs the segment callback, and a producer that is still pushing
         // its own EOS must not wait on the queue lock for that.
-        std::unique_lock lk(m_state.mux_mutex);
-        while (!m_state.mux_queue.empty()) {
-            MuxItem item = std::move(m_state.mux_queue.front());
-            m_state.mux_queue.pop_front();
-            m_state.OnMuxItemPopped(item);
-            lk.unlock();
+        while (auto item = m_state.mux_queue.Pop()) {
             std::visit([&](auto&& payload) { handle_payload(std::move(payload), videoEos, audioEosReceived); },
-                       item.payload);
-            lk.lock();
+                       item->payload);
         }
     }
 
     // If the epoch never resolved (no video frame at all), flush whatever audio
     // was buffered un-rebased so it is not silently lost.
     if (!epoch_resolved) {
-        while (!pending_audio.empty() && !write_error) {
-            push_audio(std::move(pending_audio.front()));
-            pending_audio.pop_front();
+        while (!write_error) {
+            auto packet = pending_audio.Pop();
+            if (!packet)
+                break;
+            if (align_audio(*packet))
+                push_audio(std::move(*packet));
         }
     }
+    if (pending_split && !write_error) {
+        write_error = true;
+        m_state.diagnostics.OnMuxFailure();
+        m_state.RecordFailure(E_FAIL, ErrorPhase::Mux, "Split boundary ended before its keyframe arrived");
+    }
+    drain_audio_hold(true);
     // Audio still held for the last segment. With an epoch it is placed as
     // usual; without one this segment never got a video packet, so there is no
     // timeline to place it on and it is counted as trimmed rather than written
     // at a timestamp that means nothing.
     drain_segment_pending_audio();
-    if (!segment_pending_audio.empty()) {
-        trimmed_audio_packets += segment_pending_audio.size();
-        segment_pending_audio.clear();
-    }
+    while (segment_pending_audio.Pop())
+        ++trimmed_audio_packets;
 
-    // The aligned audio ends, published where the collector can compare them
-    // against the video duration on the same timeline.
-    {
-        std::lock_guard lk(m_state.stats_mutex);
-        for (uint32_t i = 0; i < track_count && i < m_state.stats.aligned_audio_duration_ns.size(); ++i)
-            m_state.stats.aligned_audio_duration_ns[i] = aligned_audio_end_ns[i];
-    }
+    publish_timeline_progress();
 
     // What the splits cost, stated once. Audio the muxer could not place is
     // audio the file does not contain; a report that said nothing about it would
@@ -825,7 +1048,7 @@ void MuxThread::Run() {
     }
 
     // --- Step 3: Finalize the final segment ---
-    finalize_segment(/*session_end=*/true);
+    report_completed(finalize_segment(/*session_end=*/true));
 
     if (write_error || !any_segment_opened) {
         if (!m_state.HasFailure()) {
@@ -833,13 +1056,9 @@ void MuxThread::Run() {
         }
     }
 
-    // Update output file size in stats from the (final) base segment if present.
     {
-        const uint64_t sz = QueryFileSizeBytes(base_output_path);
-        if (sz > 0) {
-            std::lock_guard lk(m_state.stats_mutex);
-            m_state.stats.output_file_bytes = sz;
-        }
+        std::lock_guard lk(m_state.stats_mutex);
+        m_state.stats.output_file_bytes = finalized_output_bytes;
     }
 }
 

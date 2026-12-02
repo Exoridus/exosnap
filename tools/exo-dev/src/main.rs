@@ -8,7 +8,7 @@ use exo_dev::benchmark::run::Frontend;
 use exo_dev::executor::{Context, DryRunExecutor, RealExecutor};
 use exo_dev::git::Git;
 use exo_dev::plan::{self, Event, PlanInput};
-use exo_dev::process::StepRunner;
+use exo_dev::process::{OutputMode, StepRunner};
 use exo_dev::profile::Profile;
 use exo_dev::report::{self, ReceiptFacts};
 use exo_dev::run::{self, Executor};
@@ -25,6 +25,21 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Apply a dependency patch, accepting an already patched source tree.
+    ApplyDependencyPatch {
+        #[arg(long)]
+        source: PathBuf,
+        #[arg(long)]
+        patch: PathBuf,
+        #[arg(long)]
+        patch_sha256: Option<String>,
+    },
+
+    /// Provision pinned analysis tools for CI.
+    Setup {
+        #[arg(value_parser = ["cppcheck"])]
+        tool: String,
+    },
     /// Run a verification profile: the local contracts or a CI job's gate.
     Verify(Box<VerifyArgs>),
     /// Git hook entry points, called by the scripts in .githooks.
@@ -42,6 +57,17 @@ enum Command {
     Lint {
         #[command(subcommand)]
         command: LintCommand,
+    },
+    /// Report Qt's native QML compilation coverage and retain per-function details.
+    QmlAotStats {
+        #[arg(long, default_value = "build/windows-x64-ninja-release")]
+        build_dir: PathBuf,
+        #[arg(long, default_value = "Release")]
+        config: String,
+        #[arg(long, default_value_t = 2)]
+        jobs: usize,
+        #[arg(long)]
+        report_path: Option<PathBuf>,
     },
     /// Build one CMake tree and run its CTest suite in an isolated
     /// environment: a throwaway EXOSNAP_CONFIG_DIR, offscreen Qt and the
@@ -96,11 +122,19 @@ enum Command {
     /// Recomputes encode-latency and frame-time percentiles from an
     /// engine.jsonl perf log, and, given a second log, a before/after delta.
     PerfAnalyze(PerfAnalyzeArgs),
+    /// Compiler, linker and compiler-cache A/B measurements: timed builds,
+    /// translation-unit probes and cargo with sccache. Dev-only, never run in CI.
+    ToolchainBench {
+        #[command(subcommand)]
+        bench: exo_dev::toolchain_bench::ToolchainBenchCommand,
+    },
     /// Sweeps NVENC preset/rate-control combinations through
     /// probe_encode_file, scores each encode with ffmpeg/libvmaf and reports
     /// BD-rate across the sweep. Dev-only: needs real NVENC hardware and a
     /// local ffmpeg build with libvmaf, never run in CI.
     EncoderQualityMatrix(exo_dev::encoder_quality_matrix::MatrixArgs),
+    /// Resumable P4 advanced NVENC qualification with frozen inputs.
+    EncoderQualityCampaign(exo_dev::encoder_quality_matrix::campaign::CampaignArgs),
     /// Reads a crash minidump and resolves the faulting instruction, the
     /// crashed thread's stack scan and every module's PDB identity.
     ReadCrashDump(CrashDumpArgs),
@@ -131,6 +165,27 @@ enum Command {
         /// stale.
         #[arg(long)]
         check: bool,
+    },
+    /// Import Controller Lab asset packs pinned by controller-packs.lock.json, or
+    /// re-derive and check every output from the committed Lab files.
+    #[cfg(feature = "dev-tools")]
+    ImportControllerPacks {
+        /// Extracted `controller-packs-<commit>` artifact of the pinned Lab commit.
+        #[arg(long, conflicts_with = "check")]
+        from: Option<PathBuf>,
+        /// Report drifted outputs without writing them.
+        #[arg(long)]
+        check: bool,
+    },
+    /// Export controller layers without modifying their editable SVG sources.
+    #[cfg(feature = "dev-tools")]
+    GenerateGamepadAssets {
+        /// Report stale exports without writing them.
+        #[arg(long)]
+        check: bool,
+        /// Optimize exports with this SVGO 4.1.0 JavaScript CLI, using Node.js.
+        #[arg(long)]
+        svgo: Option<PathBuf>,
     },
 }
 
@@ -401,8 +456,8 @@ enum PrCommand {
         #[arg(long)]
         no_push: bool,
     },
-    /// Squash-merges a pull request with the exact subject the changelog cut
-    /// reads. Without --confirm, prints the subject and merges nothing.
+    /// Merges a pull request with its validated Conventional Commit subject.
+    /// Without --confirm, prints the subject and merges nothing.
     Merge {
         /// The pull request to merge. Defaults to the one for the current
         /// branch.
@@ -411,17 +466,56 @@ enum PrCommand {
         /// Required to actually merge.
         #[arg(long)]
         confirm: bool,
+        /// Full SHA of the independently reviewed head.
+        #[arg(long, required_if_eq("confirm", "true"))]
+        expected_head: Option<String>,
         /// Delete the head branch after the merge.
         #[arg(long)]
         delete_branch: bool,
         /// Enable auto-merge instead of merging now.
         #[arg(long)]
         auto: bool,
+        /// Use a merge commit for release preparation that carries main into next.
+        #[arg(long)]
+        preserve_ancestry: bool,
+    },
+    /// Validates every member and atomically squash-merges a native stack.
+    /// Without --confirm, prints the exact subjects and merges nothing.
+    MergeStack {
+        /// Native GitHub stack number.
+        #[arg(long)]
+        number: u32,
+        /// Required to actually merge every member of this stack.
+        #[arg(long)]
+        confirm: bool,
+        /// Full SHA of the independently reviewed top member.
+        #[arg(long, required_if_eq("confirm", "true"))]
+        expected_head: Option<String>,
+    },
+    /// Previews or submits one merge update from the pull request's actual base.
+    UpdateBranch {
+        #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
+        number: u32,
+        #[arg(long)]
+        confirm: bool,
+        /// Full SHA of the head that was approved for this update.
+        #[arg(long, required_if_eq("confirm", "true"))]
+        expected_head: Option<String>,
+        /// Full SHA of the current target branch, rather than cached PR metadata.
+        #[arg(long, required_if_eq("confirm", "true"))]
+        expected_base: Option<String>,
+        /// Explicitly allow an acceptance update on a draft or with active/unknown CI.
+        #[arg(long)]
+        acceptance_update: bool,
     },
 }
 
 #[derive(Args)]
 struct TestArgs {
+    /// Build only these CMake targets before testing. Repeat for multiple
+    /// targets. Pass `auto` to build the executables of the selected tests.
+    #[arg(long = "build-target")]
+    build_targets: Vec<String>,
     /// CMake build tree to test, relative to the repository root. The tree
     /// `exo-dev verify` configures and builds by default, so the inner loop
     /// and the gate judge the same binaries.
@@ -471,6 +565,12 @@ enum PrivacyCommand {
 
 #[derive(Subcommand)]
 enum CheckCommand {
+    /// Reject standalone automation outside the external packaging adapter.
+    AutomationPolicy {
+        /// Validate index contents, including unstaged edits and deletions.
+        #[arg(long)]
+        staged: bool,
+    },
     /// The four build/Qt drift invariants: qt-version-consistency,
     /// setup-qt-centralized, no-qmake-project, qt-sdk-path-allowlist.
     Drift,
@@ -554,7 +654,7 @@ enum CheckCommand {
 #[derive(Subcommand)]
 enum LintCommand {
     /// Runs clang-tidy against the one canary fixture per blocking check
-    /// under scripts/tests/fixtures/lint-canaries, and fails if a check no
+    /// under tools/exo-dev/tests/fixtures/lint-canaries, and fails if a check no
     /// longer fires on its own canary.
     Canaries {
         /// Explicit path to clang-tidy.exe. Autodetected from PATH when
@@ -577,8 +677,13 @@ enum LintCommand {
         /// translation units are analysed. Omit for a full-tree pass.
         #[arg(long)]
         base: Option<String>,
-        /// Explicit path to clang-tidy.exe. Autodetected from the Visual
-        /// Studio LLVM toolset and then from PATH when omitted.
+        /// Check direct changed sources without global cache preparation.
+        /// This preflight requires an existing compilation database.
+        #[arg(long, requires = "base", conflicts_with_all = ["list_checks", "cache_dir", "profile_path"])]
+        quick: bool,
+        /// Explicit path to clang-tidy.exe. Autodetected when omitted: first
+        /// the LLVM toolset of the Visual Studio installation that compiled
+        /// the tree, then the VS 2022 LLVM toolset, then PATH.
         #[arg(long)]
         clang_tidy: Option<PathBuf>,
         /// Parallel clang-tidy processes. Defaults to the processor count.
@@ -595,6 +700,9 @@ enum LintCommand {
         /// Print the blocking check list and exit.
         #[arg(long)]
         list_checks: bool,
+        /// Write pipeline and per-translation-unit wall times as JSON.
+        #[arg(long)]
+        profile_path: Option<PathBuf>,
     },
     /// Runs the advisory clang-tidy check set (`.clang-tidy` minus
     /// `clang-analyzer-*`) and cppcheck over the project's own sources.
@@ -602,7 +710,7 @@ enum LintCommand {
     /// gate for clang-tidy, while cppcheck fails the run on any finding.
     Quality {
         /// Restrict to one pass. Both run when omitted.
-        #[arg(long, value_parser = ["cppcheck", "clang-tidy"])]
+        #[arg(long, value_parser = ["cppcheck", "cppcheck-unused-function", "clang-tidy"])]
         only: Option<String>,
         /// Directory containing compile_commands.json for the clang-tidy
         /// pass. Defaults to the Ninja debug then release preset.
@@ -619,6 +727,9 @@ enum LintCommand {
         /// carries a summary.
         #[arg(long)]
         report_path: Option<PathBuf>,
+        /// Use a clang-tidy compatible with the compilation database's compiler.
+        #[arg(long)]
+        clang_tidy: Option<PathBuf>,
     },
 }
 
@@ -732,10 +843,10 @@ struct VerifyArgs {
     /// may never be falsely safe.
     #[arg(long, conflicts_with_all = ["full", "profile"])]
     fast: bool,
-    /// The complete local blocking contract, at full scope.
+    /// The complete local blocking contract, with Rust selected by branch changes.
     #[arg(long, conflicts_with = "profile")]
     full: bool,
-    /// A named profile: pre-commit, pre-push, ci-lint, ci-guardrails, pr-policy,
+    /// A named profile: pre-commit, pre-push, qml-smoke, ci-lint, ci-guardrails, pr-policy,
     /// ci-dev-scripts, ci-build-debug, ci-build-release.
     #[arg(long)]
     profile: Option<String>,
@@ -761,7 +872,10 @@ struct VerifyArgs {
     /// verification workspace.
     #[arg(long)]
     result_path: Option<PathBuf>,
-    /// Lines of a failed step's log printed at the end.
+    /// Console output policy. Auto selects compact output in CI or when redirected.
+    #[arg(long, value_enum, default_value = "auto")]
+    output: OutputMode,
+    /// Maximum lines of a failed step's log to print.
     #[arg(long, default_value_t = 120)]
     failure_tail_lines: usize,
     /// Execute nothing: every applicable check passes unless named by
@@ -827,8 +941,41 @@ fn run_cli() -> anyhow::Result<ExitCode> {
     let cwd = std::env::current_dir()?;
     let repo_root = Git::discover(&cwd).context("not inside a git work tree")?;
     match cli.command {
+        Command::ApplyDependencyPatch {
+            source,
+            patch,
+            patch_sha256,
+        } => {
+            let result =
+                exo_dev::dependency_patch::apply(&source, &patch, patch_sha256.as_deref())?;
+            println!("dependency patch: {result:?}");
+            Ok(ExitCode::SUCCESS)
+        }
+
+        Command::Setup { .. } => {
+            exo_dev::setup::cppcheck()?;
+            Ok(ExitCode::SUCCESS)
+        }
         Command::Verify(args) => verify(&repo_root, *args),
         Command::Check { check } => match check {
+            CheckCommand::AutomationPolicy { staged } => {
+                let findings = if staged {
+                    Git::with_active_index(&repo_root, || {
+                        exo_dev::automation_policy::check_staged(&repo_root)
+                    })??
+                } else {
+                    exo_dev::automation_policy::check(&repo_root)?
+                };
+                for finding in &findings {
+                    eprintln!("{finding}");
+                }
+                if findings.is_empty() {
+                    println!("automation-policy: OK");
+                    Ok(ExitCode::SUCCESS)
+                } else {
+                    Ok(ExitCode::FAILURE)
+                }
+            }
             CheckCommand::Drift => check_drift(&repo_root),
             CheckCommand::SourceHygiene { base, all, only } => {
                 check_source_hygiene(&repo_root, base, all, only)
@@ -858,6 +1005,21 @@ fn run_cli() -> anyhow::Result<ExitCode> {
                 check_packaging_version(&repo_root, version)
             }
         },
+        Command::QmlAotStats {
+            build_dir,
+            config,
+            jobs,
+            report_path,
+        } => {
+            exo_dev::qml_aot::report(
+                &repo_root,
+                &build_dir,
+                &config,
+                jobs,
+                report_path.as_deref(),
+            )?;
+            Ok(ExitCode::SUCCESS)
+        }
         Command::Lint { command } => match command {
             LintCommand::Canaries { clang_tidy, only } => {
                 lint_canaries(&repo_root, clang_tidy, only)
@@ -870,6 +1032,8 @@ fn run_cli() -> anyhow::Result<ExitCode> {
                 cache_dir,
                 require_version,
                 list_checks,
+                profile_path,
+                quick,
             } => lint_clang_tidy(
                 &repo_root,
                 build_dir,
@@ -879,6 +1043,8 @@ fn run_cli() -> anyhow::Result<ExitCode> {
                 cache_dir,
                 require_version,
                 list_checks,
+                profile_path,
+                quick,
             ),
             LintCommand::Quality {
                 only,
@@ -886,7 +1052,16 @@ fn run_cli() -> anyhow::Result<ExitCode> {
                 base,
                 jobs,
                 report_path,
-            } => lint_quality(&repo_root, only, build_dir, base, jobs, report_path),
+                clang_tidy,
+            } => lint_quality(
+                &repo_root,
+                only,
+                build_dir,
+                base,
+                jobs,
+                report_path,
+                clang_tidy,
+            ),
         },
         Command::Test(args) => test(&repo_root, args),
         Command::Pr { pr } => match pr {
@@ -903,9 +1078,49 @@ fn run_cli() -> anyhow::Result<ExitCode> {
             PrCommand::Merge {
                 number,
                 confirm,
+                expected_head,
                 delete_branch,
                 auto,
-            } => pr_merge(&repo_root, number, confirm, delete_branch, auto),
+                preserve_ancestry,
+            } => pr_merge(
+                &repo_root,
+                number,
+                expected_head,
+                confirm,
+                delete_branch,
+                auto,
+                preserve_ancestry,
+            ),
+            PrCommand::MergeStack {
+                number,
+                confirm,
+                expected_head,
+            } => pr_merge_stack(&repo_root, number, expected_head, confirm),
+            PrCommand::UpdateBranch {
+                number,
+                confirm,
+                expected_head,
+                expected_base,
+                acceptance_update,
+            } => {
+                let request = exo_dev::pr::UpdateRequest {
+                    number,
+                    confirm,
+                    expected_head,
+                    expected_base,
+                    acceptance_update,
+                };
+                let outcome =
+                    exo_dev::pr::update_branch(&repo_root, &exo_dev::pr::RealGh::new(), &request)?;
+                print!("{}", exo_dev::pr::render_update(&outcome));
+                Ok(
+                    if matches!(outcome, exo_dev::pr::UpdateOutcome::Accepted { .. }) {
+                        ExitCode::from(2)
+                    } else {
+                        ExitCode::SUCCESS
+                    },
+                )
+            }
         },
         Command::Privacy { privacy } => match privacy {
             PrivacyCommand::NetworkEgress => privacy_network_egress(&repo_root),
@@ -1068,7 +1283,14 @@ fn run_cli() -> anyhow::Result<ExitCode> {
             }
         },
         Command::PerfAnalyze(args) => perf_analyze(args),
+        Command::ToolchainBench { bench } => {
+            exo_dev::toolchain_bench::run(&repo_root, bench)?;
+            Ok(ExitCode::SUCCESS)
+        }
         Command::EncoderQualityMatrix(args) => exo_dev::encoder_quality_matrix::run(&args),
+        Command::EncoderQualityCampaign(args) => {
+            exo_dev::encoder_quality_matrix::campaign::run(&args)
+        }
         Command::Hook { name } => match name.as_str() {
             "pre-commit" => {
                 let git = Git::new(&repo_root);
@@ -1089,15 +1311,17 @@ fn run_cli() -> anyhow::Result<ExitCode> {
                 verify(&repo_root, args)
             }
             _ => {
-                if !hook::pushes_a_branch(std::io::stdin().lock()) {
+                let updates = hook::branch_updates(std::io::stdin().lock())?;
+                if updates.is_empty() {
                     return Ok(ExitCode::SUCCESS);
                 }
+                let scope = hook::pre_push_scope(&Git::new(&repo_root), &updates)?;
                 let args = VerifyArgs {
                     full: true,
                     failure_tail_lines: 120,
                     ..VerifyArgs::default()
                 };
-                verify(&repo_root, args)
+                verify_with_scope(&repo_root, args, Some(scope))
             }
         },
         #[cfg(feature = "dev-tools")]
@@ -1167,6 +1391,39 @@ fn run_cli() -> anyhow::Result<ExitCode> {
         }
         #[cfg(feature = "dev-tools")]
         Command::GenerateBrandMarks { check } => generate_brand_marks(&repo_root, check),
+        #[cfg(feature = "dev-tools")]
+        Command::ImportControllerPacks { from, check } => {
+            let report = exo_dev::controller_packs::run(&repo_root, from.as_deref(), check)?;
+            for (id, reason) in &report.blocked {
+                eprintln!("blocked {id}: {reason}");
+            }
+            for path in &report.stale {
+                eprintln!("stale {}", path.display());
+            }
+            if !report.blocked.is_empty() || !report.stale.is_empty() {
+                return Ok(ExitCode::FAILURE);
+            }
+            println!(
+                "{} controller packs {}",
+                report.packs,
+                if check { "verified" } else { "imported" }
+            );
+            Ok(ExitCode::SUCCESS)
+        }
+        #[cfg(feature = "dev-tools")]
+        Command::GenerateGamepadAssets { check, svgo } => {
+            let report = exo_dev::gamepad_assets::generate(&repo_root, check, svgo.as_deref())?;
+            if !report.stale.is_empty() {
+                eprintln!("{} stale controller exports", report.stale.len());
+                return Ok(ExitCode::FAILURE);
+            }
+            println!(
+                "{} controller exports {}",
+                report.exported,
+                if check { "verified" } else { "generated" }
+            );
+            Ok(ExitCode::SUCCESS)
+        }
     }
 }
 
@@ -1348,6 +1605,18 @@ fn test(repo_root: &std::path::Path, args: TestArgs) -> anyhow::Result<ExitCode>
         runner,
     };
 
+    if args.build_targets.len() > 1
+        && args
+            .build_targets
+            .iter()
+            .any(|target| target == runner::AUTO_BUILD_TARGETS)
+    {
+        anyhow::bail!(
+            "--build-target {} cannot be combined with explicit targets",
+            runner::AUTO_BUILD_TARGETS
+        );
+    }
+
     let options = runner::Options {
         build_dir: args.build_dir,
         config: args.config,
@@ -1357,6 +1626,7 @@ fn test(repo_root: &std::path::Path, args: TestArgs) -> anyhow::Result<ExitCode>
         jobs: args.jobs,
         no_build: args.no_build,
         allow_stale: args.allow_stale,
+        build_targets: args.build_targets,
         ..runner::Options::new(repo_root)
     };
     let result = runner::run(&options, &RealHost::default(), &mut Console::live());
@@ -1882,7 +2152,13 @@ fn check_commit_policy(
 }
 
 fn check_format(repo_root: &std::path::Path, staged: bool, fix: bool) -> anyhow::Result<ExitCode> {
-    let report = exo_dev::lint::format::format(repo_root, staged, fix)?;
+    let report = if staged {
+        Git::with_active_index(repo_root, || {
+            exo_dev::lint::format::format(repo_root, staged, fix)
+        })??
+    } else {
+        exo_dev::lint::format::format(repo_root, staged, fix)?
+    };
     print!("{}", report.output);
 
     if report.files.is_empty() {
@@ -1978,19 +2254,48 @@ fn pr_open(
 fn pr_merge(
     repo_root: &std::path::Path,
     number: Option<u32>,
+    expected_head: Option<String>,
     confirm: bool,
     delete_branch: bool,
     auto: bool,
+    preserve_ancestry: bool,
 ) -> anyhow::Result<ExitCode> {
     let request = exo_dev::pr::MergeRequest {
         number,
+        expected_head,
         confirm,
         delete_branch,
         auto,
     };
-    let outcome = exo_dev::pr::merge(repo_root, &exo_dev::pr::RealGh::new(), &request)?;
+    let gh = exo_dev::pr::RealGh::new();
+    let outcome = if preserve_ancestry {
+        exo_dev::pr::merge_preserving_ancestry(repo_root, &gh, &request)?
+    } else {
+        exo_dev::pr::merge(repo_root, &gh, &request)?
+    };
     print!("{}", exo_dev::pr::render_merge(&outcome));
     Ok(ExitCode::SUCCESS)
+}
+
+fn pr_merge_stack(
+    repo_root: &std::path::Path,
+    number: u32,
+    expected_head: Option<String>,
+    confirm: bool,
+) -> anyhow::Result<ExitCode> {
+    let request = exo_dev::pr::MergeStackRequest {
+        number,
+        expected_head,
+        confirm,
+    };
+    let outcome = exo_dev::pr::merge_stack(repo_root, &exo_dev::pr::RealGh::new(), &request)?;
+    print!("{}", exo_dev::pr::render_merge_stack(&outcome));
+    Ok(match outcome {
+        exo_dev::pr::MergeStackOutcome::Preview { .. }
+        | exo_dev::pr::MergeStackOutcome::Merged { .. } => ExitCode::SUCCESS,
+        exo_dev::pr::MergeStackOutcome::Pending { .. }
+        | exo_dev::pr::MergeStackOutcome::Enqueued { .. } => ExitCode::from(2),
+    })
 }
 fn privacy_network_egress(repo_root: &std::path::Path) -> anyhow::Result<ExitCode> {
     let report = exo_dev::privacy::network_egress::check_network_egress(repo_root)?;
@@ -2322,12 +2627,51 @@ fn lint_clang_tidy(
     cache_dir: Option<PathBuf>,
     require_version: Option<String>,
     list_checks: bool,
+    profile_path: Option<PathBuf>,
+    quick: bool,
 ) -> anyhow::Result<ExitCode> {
     let build_dir = if build_dir.is_absolute() {
         build_dir
     } else {
         repo_root.join(build_dir)
     };
+    if quick {
+        let base = base.as_deref().context("--quick requires --base")?;
+        anyhow::ensure!(
+            build_dir.join("compile_commands.json").is_file(),
+            "clang-tidy preflight requires an existing compilation database at {}; configure and build the Ninja preset first",
+            build_dir.display()
+        );
+        let changed = Git::new(repo_root).scope_files(Some(base), false)?;
+        let environment = exo_dev::msvc::environment()?
+            .map(|(_, vars)| {
+                vars.into_iter()
+                    .map(|(key, value)| (key.into(), value.into()))
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        let _tree = host_lock::acquire(
+            host_lock::LockKind::Tree,
+            Some(&build_dir),
+            "clang-tidy preflight",
+        )?;
+        let _build = host_lock::acquire(host_lock::LockKind::Build, None, "clang-tidy preflight")?;
+        let report = exo_dev::lint::clang_tidy::run_quick(
+            repo_root,
+            &build_dir,
+            &changed,
+            jobs,
+            require_version.as_deref(),
+            clang_tidy.as_deref(),
+            &environment,
+        )?;
+        print!("{}", report.summary());
+        return Ok(if report.unconfigured.is_empty() {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::FAILURE
+        });
+    }
     let cache_dir =
         cache_dir.unwrap_or_else(|| exo_dev::evidence::tool_cache_dir("clang-tidy", &[], None));
 
@@ -2340,9 +2684,17 @@ fn lint_clang_tidy(
         require_version.as_deref(),
         list_checks,
         clang_tidy.as_deref(),
+        &[],
     )?;
     if list_checks {
         return Ok(ExitCode::SUCCESS);
+    }
+
+    if let Some(path) = profile_path {
+        let git = Git::new(repo_root);
+        let (_, head) = git.run(&["rev-parse", "HEAD"]);
+        let (_, status) = git.run(&["status", "--porcelain"]);
+        report.write_profile(&path, Some(head.trim()), !status.is_empty())?;
     }
 
     println!("clang-tidy      : {}", report.tool_path.display());
@@ -2354,8 +2706,8 @@ fn lint_clang_tidy(
         exo_dev::lint::canaries::BLOCKING_CHECKS.join(", ")
     );
     println!(
-        "scope           : {}, {} translation unit(s), {jobs} parallel job(s)",
-        report.scope, report.analyzed
+        "scope           : {}, {} translation unit(s), {} parallel job(s)",
+        report.scope, report.analyzed, report.timing.workers
     );
     if report.cache_enabled {
         println!(
@@ -2413,15 +2765,19 @@ fn lint_quality(
     base: Option<String>,
     jobs: usize,
     report_path: Option<PathBuf>,
+    clang_tidy: Option<PathBuf>,
 ) -> anyhow::Result<ExitCode> {
     let only = match only.as_deref() {
         None => None,
         Some("cppcheck") => Some(exo_dev::lint::quality::Only::CppCheck),
+        Some("cppcheck-unused-function") => {
+            Some(exo_dev::lint::quality::Only::CppCheckUnusedFunction)
+        }
         Some("clang-tidy") => Some(exo_dev::lint::quality::Only::ClangTidy),
         Some(other) => bail!("unknown --only '{other}'"),
     };
 
-    let report = match exo_dev::lint::quality::run(
+    let report = match exo_dev::lint::quality::run_with_tool(
         repo_root,
         build_dir.as_deref(),
         base.as_deref(),
@@ -2429,6 +2785,7 @@ fn lint_quality(
         jobs,
         report_path.as_deref(),
         None,
+        clang_tidy.as_deref(),
     ) {
         Ok(report) => report,
         Err(error) => return quality_tool_missing_exit(error),
@@ -2439,13 +2796,7 @@ fn lint_quality(
             "clang-tidy ADVISORY: {} translation unit(s) ({}) in {} batch(es), {} parallel job(s)",
             clang_tidy.analyzed, clang_tidy.scope, clang_tidy.batches, clang_tidy.jobs
         );
-        if clang_tidy.findings.is_empty() {
-            println!("clang-tidy: OK");
-        } else {
-            for finding in &clang_tidy.findings {
-                println!("{finding}");
-            }
-        }
+        print!("{}", clang_tidy.normalized.summary());
     } else if let Some(reason) = &report.clang_tidy_skip_reason {
         println!("clang-tidy: SKIP ({reason})");
     }
@@ -2471,6 +2822,17 @@ fn lint_quality(
 }
 
 fn verify(repo_root: &std::path::Path, args: VerifyArgs) -> anyhow::Result<ExitCode> {
+    if args.staged {
+        return Git::with_active_index(repo_root, || verify_with_scope(repo_root, args, None))?;
+    }
+    verify_with_scope(repo_root, args, None)
+}
+
+fn verify_with_scope(
+    repo_root: &std::path::Path,
+    args: VerifyArgs,
+    push_scope: Option<Scope>,
+) -> anyhow::Result<ExitCode> {
     let profile = if args.full {
         Profile::PrePush
     } else if let Some(name) = &args.profile {
@@ -2479,6 +2841,11 @@ fn verify(repo_root: &std::path::Path, args: VerifyArgs) -> anyhow::Result<ExitC
         Profile::PreCommit
     };
     let spec = profile.spec();
+    let output = if spec.ci {
+        args.output.resolve(true, false)
+    } else {
+        args.output.resolve_environment()
+    };
     let event = match (&args.event, spec.ci) {
         (Some(name), true) => Event::parse(name),
         (None, true) => bail!("profile '{}' is a CI job and needs --event", spec.name),
@@ -2487,14 +2854,22 @@ fn verify(repo_root: &std::path::Path, args: VerifyArgs) -> anyhow::Result<ExitC
     };
 
     let git = Git::new(repo_root);
+    if args.staged {
+        hook::ensure_staged_inputs_match(&git)?;
+    }
     let head = git.head();
     let dirty = git.dirty();
     let base = args
         .base
         .clone()
         .or_else(|| if spec.ci { None } else { git.default_base() });
-    let scope = if spec.scoped {
-        Scope::of(&git.changed_files(base.as_deref(), args.staged))
+    let scope = if let Some(scope) = push_scope {
+        scope
+    } else if spec.scoped || profile == Profile::PrePush {
+        match git.scope_files(base.as_deref(), args.staged) {
+            Ok(files) => Scope::of(&files),
+            Err(_) => Scope::of(&[]),
+        }
     } else {
         Scope::everything()
     };
@@ -2525,33 +2900,40 @@ fn verify(repo_root: &std::path::Path, args: VerifyArgs) -> anyhow::Result<ExitC
     let log_dir = repo_root.join(".workspace").join("verify");
     let mode = if spec.scoped { "Fast" } else { "Full" };
     let short_head = head.as_deref().map_or("?", |h| &h[..h.len().min(8)]);
-    println!();
-    println!(
-        "exo-dev verify ({}) - HEAD {short_head}{}",
-        spec.name,
-        if dirty { " +dirty" } else { "" }
-    );
-    if spec.scoped {
-        let categories = if scope.categories.is_empty() {
-            "nothing".to_string()
-        } else {
-            scope.categories.join(", ")
-        };
+    if !output.is_silent() {
+        println!();
         println!(
-            "  scope: {categories} ({} file(s))",
-            scope.changed_files.len()
+            "exo-dev verify ({}) - HEAD {short_head}{}",
+            spec.name,
+            if dirty { " +dirty" } else { "" }
         );
-        for reason in &scope.escalation_reasons {
-            println!("  escalated: {reason}");
+        if spec.scoped {
+            let categories = if scope.categories.is_empty() {
+                "nothing".to_string()
+            } else {
+                scope.categories.join(", ")
+            };
+            println!(
+                "  scope: {categories} ({} file(s))",
+                scope.changed_files.len()
+            );
+            for reason in &scope.escalation_reasons {
+                println!("  escalated: {reason}");
+            }
+        } else if profile == Profile::PrePush {
+            println!("  scope: complete guardrails; Rust selected from branch and working changes");
+            for reason in &scope.escalation_reasons {
+                println!("  escalated: {reason}");
+            }
+        } else {
+            println!("  scope: everything (this profile claims completeness)");
         }
-    } else {
-        println!("  scope: everything (this profile claims completeness)");
+        println!(
+            "  jobs: {jobs} of {} cores (cmake --build --parallel, ctest -j, clang-tidy -j)",
+            std::thread::available_parallelism().map_or(1, usize::from)
+        );
+        println!();
     }
-    println!(
-        "  jobs: {jobs} of {} cores (cmake --build --parallel, ctest -j, clang-tidy -j)",
-        std::thread::available_parallelism().map_or(1, usize::from)
-    );
-    println!();
 
     let mut executor: Box<dyn Executor> = if args.dry_run {
         Box::new(DryRunExecutor::new(
@@ -2576,36 +2958,20 @@ fn verify(repo_root: &std::path::Path, args: VerifyArgs) -> anyhow::Result<ExitC
             dirty,
             runner: StepRunner {
                 log_dir: log_dir.clone(),
-                stream: spec.ci,
+                output,
                 failure_tail_lines: args.failure_tail_lines,
                 env: Vec::new(),
             },
         };
-        Box::new(RealExecutor::new(ctx, &plan))
+        Box::new(RealExecutor::new(ctx))
     };
 
-    let result = run::run(&plan, executor.as_mut());
+    let result = run::run_with_output(&plan, executor.as_mut(), output);
 
-    println!();
-    for line in report::summary(&result) {
-        println!("{line}");
-    }
-    let failures = report::failure_report(&result);
-    if !failures.is_empty() {
-        println!();
-        println!("evidence:");
-        for line in failures {
-            println!("  {line}");
+    if output == OutputMode::Verbose {
+        for line in report::summary(&result) {
+            println!("{line}");
         }
-    }
-    if !result.tool_missing.is_empty() {
-        println!();
-        println!(
-            "exo-dev verify ({}) could not run: {}. Install the missing tool(s): a gate that never \
-             started is not a gate that passed.",
-            spec.name,
-            result.tool_missing.join(", ")
-        );
     }
 
     let document = report::receipt(
@@ -2625,14 +2991,19 @@ fn verify(repo_root: &std::path::Path, args: VerifyArgs) -> anyhow::Result<ExitC
         .unwrap_or_else(|| log_dir.join("latest.json"));
     report::save(&document, &result_path)
         .with_context(|| format!("could not write {}", result_path.display()))?;
-    println!();
-    println!("summary: {}", result_path.display());
+    if !output.is_silent() {
+        println!("summary: {}", result_path.display());
+    }
 
     if result.passed {
-        println!("exo-dev verify ({}): passed", spec.name);
+        if !output.is_silent() {
+            println!("exo-dev verify ({}): passed", spec.name);
+        }
         Ok(ExitCode::SUCCESS)
     } else {
-        println!("exo-dev verify ({}): FAILED", spec.name);
+        if !output.is_silent() {
+            println!("exo-dev verify ({}): FAILED", spec.name);
+        }
         Ok(ExitCode::FAILURE)
     }
 }
@@ -2640,6 +3011,79 @@ fn verify(repo_root: &std::path::Path, args: VerifyArgs) -> anyhow::Result<ExitC
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn confirmed_merges_require_a_caller_review_head_but_previews_do_not() {
+        for subcommand in ["merge", "merge-stack"] {
+            assert!(Cli::try_parse_from(["exo-dev", "pr", subcommand, "--number", "400"]).is_ok());
+            assert!(
+                Cli::try_parse_from(["exo-dev", "pr", subcommand, "--number", "400", "--confirm"])
+                    .is_err()
+            );
+            assert!(
+                Cli::try_parse_from([
+                    "exo-dev",
+                    "pr",
+                    subcommand,
+                    "--number",
+                    "400",
+                    "--confirm",
+                    "--expected-head",
+                    &"a".repeat(40)
+                ])
+                .is_ok()
+            );
+        }
+    }
+
+    #[test]
+    fn pr_update_cli_accepts_preview_and_requires_both_confirmation_shas() {
+        assert!(Cli::try_parse_from(["exo-dev", "pr", "update-branch", "--number", "400"]).is_ok());
+        assert!(
+            Cli::try_parse_from([
+                "exo-dev",
+                "pr",
+                "update-branch",
+                "--number",
+                "400",
+                "--confirm"
+            ])
+            .is_err()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "exo-dev",
+                "pr",
+                "update-branch",
+                "--number",
+                "400",
+                "--confirm",
+                "--expected-head",
+                &"a".repeat(40),
+                "--expected-base",
+                &"b".repeat(40),
+                "--acceptance-update"
+            ])
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn test_build_targets_are_repeatable() {
+        let cli = Cli::try_parse_from([
+            "exo-dev",
+            "test",
+            "--build-target",
+            "qml_tests",
+            "--build-target",
+            "adapters_tests",
+        ])
+        .unwrap();
+        let Command::Test(args) = cli.command else {
+            panic!("expected test command")
+        };
+        assert_eq!(args.build_targets, ["qml_tests", "adapters_tests"]);
+    }
 
     #[test]
     fn a_tool_missing_error_becomes_exit_code_3() {

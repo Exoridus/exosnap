@@ -1,4 +1,6 @@
 #include "WebcamService.h"
+#include "../../libs/engine/src/qpc_100ns.h"
+#include "WebcamReadCallback.h"
 
 #include "../diagnostics/StructuredLog.h"
 
@@ -9,6 +11,7 @@
 #include <mferror.h>
 #include <mfidl.h>
 #include <mfreadwrite.h>
+#include <strmif.h>
 
 #include <exosnap/engine/util/com_apartment.h>
 #include <exosnap/engine/util/mf_session.h>
@@ -19,6 +22,12 @@
 #include <algorithm>
 #include <cassert>
 #include <chrono>
+#include <condition_variable>
+#include <cstdint>
+#include <cstring>
+#include <format>
+#include <mutex>
+#include <optional>
 #include <thread>
 
 // MF libs are listed in CMakeLists.txt target_link_libraries and in the
@@ -57,12 +66,10 @@ std::string WcharToString(const WCHAR* w) {
     return s;
 }
 
-// Returns the smallest MFVideoFormat_* GUID that maps to BGRA output via MF.
-// We prefer MFVideoFormat_ARGB32 (= BGRA in memory on little-endian Windows).
-// Falls back to YUY2 when ARGB32 is unavailable; YUY2 is then converted to BGRA below.
-
-bool TrySetBgraOutputType(IMFSourceReader* reader, HRESULT* out_hr = nullptr) {
-    // Request ARGB32 output (BGRA in memory).
+// Asks the reader to deliver `subtype`. For a subtype the current native type
+// already has this is a pass-through; otherwise MF inserts its decoder/video
+// processor (MJPEG decode, colour conversion) on the CPU.
+bool TrySetOutputSubtype(IMFSourceReader* reader, const GUID& subtype, HRESULT* out_hr = nullptr) {
     winrt::com_ptr<IMFMediaType> type;
     HRESULT hr = MFCreateMediaType(type.put());
     if (FAILED(hr)) {
@@ -71,23 +78,7 @@ bool TrySetBgraOutputType(IMFSourceReader* reader, HRESULT* out_hr = nullptr) {
         return false;
     }
     type->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
-    type->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_ARGB32);
-    hr = reader->SetCurrentMediaType(kFirstVideoStream, nullptr, type.get());
-    if (out_hr)
-        *out_hr = hr;
-    return SUCCEEDED(hr);
-}
-
-bool TrySetYuy2OutputType(IMFSourceReader* reader, HRESULT* out_hr = nullptr) {
-    winrt::com_ptr<IMFMediaType> type;
-    HRESULT hr = MFCreateMediaType(type.put());
-    if (FAILED(hr)) {
-        if (out_hr)
-            *out_hr = hr;
-        return false;
-    }
-    type->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
-    type->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_YUY2);
+    type->SetGUID(MF_MT_SUBTYPE, subtype);
     hr = reader->SetCurrentMediaType(kFirstVideoStream, nullptr, type.get());
     if (out_hr)
         *out_hr = hr;
@@ -107,49 +98,188 @@ std::string SubtypeFourCc(const GUID& g) {
     return buf;
 }
 
-// Convert YUY2 → BGRA (row-major, in-place output buffer).
-void Yuy2ToBgra(const uint8_t* src, int width, int height, int src_stride, uint8_t* dst, int dst_stride) {
-    for (int y = 0; y < height; ++y) {
-        const uint8_t* row = src + y * src_stride;
-        uint8_t* out = dst + y * dst_stride;
-        for (int x = 0; x < width; x += 2) {
-            // YUY2: Y0 U0 Y1 V0
-            const int y0 = row[0], u = row[1], y1 = row[2], v = row[3];
-            row += 4;
+WebcamNativeEncoding NativeEncodingOf(const GUID& subtype) noexcept {
+    if (subtype == MFVideoFormat_NV12)
+        return WebcamNativeEncoding::Nv12;
+    if (subtype == MFVideoFormat_YUY2)
+        return WebcamNativeEncoding::Yuy2;
+    return WebcamNativeEncoding::Other;
+}
 
-            auto clamp = [](int v) -> uint8_t { return static_cast<uint8_t>(v < 0 ? 0 : (v > 255 ? 255 : v)); };
-            auto pixel = [&](int yy) -> std::tuple<uint8_t, uint8_t, uint8_t> {
-                const int c = yy - 16, d = u - 128, e = v - 128;
-                uint8_t r = clamp((298 * c + 409 * e + 128) >> 8);
-                uint8_t g = clamp((298 * c - 100 * d - 208 * e + 128) >> 8);
-                uint8_t b = clamp((298 * c + 516 * d + 128) >> 8);
-                return {r, g, b};
-            };
+const char* PixelFormatName(exosnap::engine::WebcamPixelFormat format) noexcept {
+    switch (format) {
+    case exosnap::engine::WebcamPixelFormat::Nv12:
+        return "NV12";
+    case exosnap::engine::WebcamPixelFormat::Yuy2:
+        return "YUY2";
+    case exosnap::engine::WebcamPixelFormat::Bgra:
+        return "BGRA";
+    }
+    return "unknown";
+}
 
-            auto [r0, g0, b0] = pixel(y0);
-            out[0] = b0;
-            out[1] = g0;
-            out[2] = r0;
-            out[3] = 255;
-            out += 4;
-            if (x + 1 < width) {
-                auto [r1, g1, b1] = pixel(y1);
-                out[0] = b1;
-                out[1] = g1;
-                out[2] = r1;
-                out[3] = 255;
-                out += 4;
-            }
+// MF leaves both attributes unset on most UVC types. BT.601 limited range is
+// what such cameras send, and what this reader assumed before it read them.
+void ReadYuvColorDescription(IMFMediaType* type, exosnap::engine::MatrixCoefficients& matrix,
+                             exosnap::engine::ColorRange& range) {
+    matrix = exosnap::engine::MatrixCoefficients::Bt601;
+    range = exosnap::engine::ColorRange::Limited;
+    UINT32 value = 0;
+    if (SUCCEEDED(type->GetUINT32(MF_MT_YUV_MATRIX, &value)) && value == MFVideoTransferMatrix_BT709)
+        matrix = exosnap::engine::MatrixCoefficients::Bt709;
+    if (SUCCEEDED(type->GetUINT32(MF_MT_VIDEO_NOMINAL_RANGE, &value)) && value == MFNominalRange_0_255)
+        range = exosnap::engine::ColorRange::Full;
+}
+
+// Where a UVC control lives on a Windows capture source: the processing unit
+// behind IAMVideoProcAmp or the camera terminal behind IAMCameraControl, and
+// the KS property id there. The DirectShow enums stop at gain; the power-line
+// frequency is the next KS id of the same property set and is reached through
+// the same interface.
+struct ControlBinding {
+    bool camera_terminal = false;
+    long id = 0;
+};
+
+ControlBinding BindingOf(WebcamControl control) noexcept {
+    switch (control) {
+    case WebcamControl::Brightness:
+        return {false, VideoProcAmp_Brightness};
+    case WebcamControl::Contrast:
+        return {false, VideoProcAmp_Contrast};
+    case WebcamControl::Hue:
+        return {false, VideoProcAmp_Hue};
+    case WebcamControl::Saturation:
+        return {false, VideoProcAmp_Saturation};
+    case WebcamControl::Sharpness:
+        return {false, VideoProcAmp_Sharpness};
+    case WebcamControl::Gamma:
+        return {false, VideoProcAmp_Gamma};
+    case WebcamControl::WhiteBalance:
+        return {false, VideoProcAmp_WhiteBalance};
+    case WebcamControl::BacklightCompensation:
+        return {false, VideoProcAmp_BacklightCompensation};
+    case WebcamControl::Gain:
+        return {false, VideoProcAmp_Gain};
+    case WebcamControl::PowerLineFrequency:
+        return {false, 13}; // KSPROPERTY_VIDEOPROCAMP_POWERLINE_FREQUENCY
+    case WebcamControl::Exposure:
+        return {true, CameraControl_Exposure};
+    case WebcamControl::Focus:
+        return {true, CameraControl_Focus};
+    case WebcamControl::Zoom:
+        return {true, CameraControl_Zoom};
+    case WebcamControl::Pan:
+        return {true, CameraControl_Pan};
+    case WebcamControl::Tilt:
+        return {true, CameraControl_Tilt};
+    }
+    return {};
+}
+
+// Both interfaces share one flag encoding: 1 = automatic, 2 = manual.
+constexpr long kControlFlagAuto = 0x1;
+constexpr long kControlFlagManual = 0x2;
+
+std::optional<WebcamControlRange> QueryControl(IMFMediaSource* source, WebcamControl control) {
+    const ControlBinding binding = BindingOf(control);
+    WebcamControlRange range;
+    range.control = control;
+    long caps = 0;
+    long flags = 0;
+    HRESULT hr = E_NOINTERFACE;
+    if (binding.camera_terminal) {
+        winrt::com_ptr<IAMCameraControl> camera;
+        if (source == nullptr || FAILED(source->QueryInterface(IID_PPV_ARGS(camera.put()))))
+            return std::nullopt;
+        hr = camera->GetRange(binding.id, &range.minimum, &range.maximum, &range.step, &range.default_value, &caps);
+        if (SUCCEEDED(hr) && FAILED(camera->Get(binding.id, &range.current, &flags)))
+            range.current = range.default_value;
+    } else {
+        winrt::com_ptr<IAMVideoProcAmp> proc_amp;
+        if (source == nullptr || FAILED(source->QueryInterface(IID_PPV_ARGS(proc_amp.put()))))
+            return std::nullopt;
+        hr = proc_amp->GetRange(binding.id, &range.minimum, &range.maximum, &range.step, &range.default_value, &caps);
+        if (SUCCEEDED(hr) && FAILED(proc_amp->Get(binding.id, &range.current, &flags)))
+            range.current = range.default_value;
+    }
+    if (FAILED(hr) || range.maximum < range.minimum)
+        return std::nullopt;
+    range.step = std::max(1L, range.step);
+    range.can_automatic = (caps & kControlFlagAuto) != 0;
+    range.can_manual = (caps & kControlFlagManual) != 0 || caps == 0;
+    range.current_automatic = (flags & kControlFlagAuto) != 0;
+    return range;
+}
+
+std::vector<WebcamControlRange> QueryControls(IMFMediaSource* source) {
+    std::vector<WebcamControlRange> ranges;
+    for (const WebcamControl control : kAllWebcamControls) {
+        if (auto range = QueryControl(source, control))
+            ranges.push_back(*range);
+    }
+    return ranges;
+}
+
+bool ApplyControl(IMFMediaSource* source, const WebcamControlRange& range, bool automatic, long value) {
+    const ControlBinding binding = BindingOf(range.control);
+    const bool use_auto = automatic && range.can_automatic;
+    const long flags = use_auto ? kControlFlagAuto : kControlFlagManual;
+    const long clamped = ClampWebcamControlValue(range, value);
+    if (binding.camera_terminal) {
+        winrt::com_ptr<IAMCameraControl> camera;
+        return SUCCEEDED(source->QueryInterface(IID_PPV_ARGS(camera.put()))) &&
+               SUCCEEDED(camera->Set(binding.id, clamped, flags));
+    }
+    winrt::com_ptr<IAMVideoProcAmp> proc_amp;
+    return SUCCEEDED(source->QueryInterface(IID_PPV_ARGS(proc_amp.put()))) &&
+           SUCCEEDED(proc_amp->Set(binding.id, clamped, flags));
+}
+
+// Brings the camera from `applied` to `desired`. A control that left the list
+// returns to the camera's default, automatic where the camera offers it.
+void ApplyControlChanges(IMFMediaSource* source, const std::vector<WebcamControlRange>& ranges,
+                         const std::vector<WebcamControlSetting>& applied,
+                         const std::vector<WebcamControlSetting>& desired) {
+    if (source == nullptr)
+        return;
+    for (const WebcamControlRange& range : ranges) {
+        const WebcamControlSetting* wanted = FindWebcamControlSetting(desired, range.control);
+        const WebcamControlSetting* before = FindWebcamControlSetting(applied, range.control);
+        if (wanted != nullptr) {
+            if (before == nullptr || !(*before == *wanted))
+                ApplyControl(source, range, wanted->automatic, wanted->value);
+        } else if (before != nullptr) {
+            ApplyControl(source, range, range.can_automatic, range.default_value);
         }
     }
 }
 
 struct ReaderContext {
+    ReaderContext() = default;
+    ReaderContext(ReaderContext&&) = default;
+    ReaderContext(const ReaderContext&) = delete;
+    ReaderContext& operator=(const ReaderContext&) = delete;
+    ~ReaderContext() {
+        if (callback)
+            callback->Close();
+        if (reader)
+            reader->Flush(kFirstVideoStream);
+        if (source)
+            source->Shutdown();
+    }
     winrt::com_ptr<IMFSourceReader> reader;
+    Microsoft::WRL::ComPtr<WebcamReadCallback> callback;
+    // The device itself, for the UVC controls the reader does not expose.
+    winrt::com_ptr<IMFMediaSource> source;
+    std::vector<WebcamControlRange> control_ranges;
     int width = 0;
     int height = 0;
-    int fps = 0;         // negotiated frame rate (rounded), 0 if unknown
-    bool is_bgra = true; // false = YUY2
+    int fps = 0; // negotiated frame rate (rounded), 0 if unknown
+    exosnap::engine::WebcamPixelFormat format = exosnap::engine::WebcamPixelFormat::Bgra;
+    exosnap::engine::MatrixCoefficients matrix = exosnap::engine::MatrixCoefficients::Bt601;
+    exosnap::engine::ColorRange range = exosnap::engine::ColorRange::Limited;
+    std::string native_fourcc;
 };
 
 // Try to open an IMFSourceReader on device_id (or first device if empty).
@@ -229,6 +359,12 @@ std::optional<ReaderContext> OpenReader(const std::string& device_id, int want_w
     if (FAILED(hr))
         return fail("MFCreateAttributes:readerAttrs", hr);
     readerAttrs->SetUINT32(MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING, TRUE);
+    auto callback = Microsoft::WRL::Make<WebcamReadCallback>();
+    if (!callback)
+        return fail("CreateSourceReaderCallback", E_OUTOFMEMORY);
+    hr = readerAttrs->SetUnknown(MF_SOURCE_READER_ASYNC_CALLBACK, callback.Get());
+    if (FAILED(hr))
+        return fail("SetSourceReaderCallback", hr);
 
     winrt::com_ptr<IMFSourceReader> reader;
     hr = MFCreateSourceReaderFromMediaSource(source.get(), readerAttrs.get(), reader.put());
@@ -269,6 +405,7 @@ std::optional<ReaderContext> OpenReader(const std::string& device_id, int want_w
         fmt.height = static_cast<int>(sz & 0xFFFFFFFF);
         fmt.fps_num = static_cast<int>(fr >> 32);
         fmt.fps_den = static_cast<int>(fr & 0xFFFFFFFF);
+        fmt.encoding = NativeEncodingOf(sub);
         native_formats.push_back(fmt);
         native_fourccs.push_back(SubtypeFourCc(sub));
     }
@@ -303,17 +440,47 @@ std::optional<ReaderContext> OpenReader(const std::string& device_id, int want_w
         // next-closest candidate.
     }
 
-    // Set output type to BGRA or YUY2.
-    HRESULT bgra_hr = S_OK;
-    HRESULT yuy2_hr = S_OK;
-    bool is_bgra = TrySetBgraOutputType(reader.get(), &bgra_hr);
-    if (!is_bgra && !TrySetYuy2OutputType(reader.get(), &yuy2_hr)) {
-        char buf[192];
+    // Output type. The current native type's own encoding goes first, so an NV12
+    // or YUY2 camera is read untouched: offering NV12 to a YUY2 camera would
+    // succeed too, through a CPU video processor this path exists to avoid.
+    // Anything else (MJPEG, ...) is decoded by MF, preferably straight to NV12.
+    GUID native_subtype{};
+    {
+        winrt::com_ptr<IMFMediaType> native_type;
+        if (SUCCEEDED(reader->GetCurrentMediaType(kFirstVideoStream, native_type.put())))
+            native_type->GetGUID(MF_MT_SUBTYPE, &native_subtype);
+    }
+    struct OutputCandidate {
+        GUID subtype{};
+        exosnap::engine::WebcamPixelFormat format = exosnap::engine::WebcamPixelFormat::Nv12;
+    };
+    std::vector<OutputCandidate> outputs;
+    if (NativeEncodingOf(native_subtype) == WebcamNativeEncoding::Yuy2)
+        outputs.push_back({MFVideoFormat_YUY2, exosnap::engine::WebcamPixelFormat::Yuy2});
+    outputs.push_back({MFVideoFormat_NV12, exosnap::engine::WebcamPixelFormat::Nv12});
+    if (NativeEncodingOf(native_subtype) != WebcamNativeEncoding::Yuy2)
+        outputs.push_back({MFVideoFormat_YUY2, exosnap::engine::WebcamPixelFormat::Yuy2});
+    // MFVideoFormat_ARGB32 is BGRA in memory on little-endian Windows.
+    outputs.push_back({MFVideoFormat_ARGB32, exosnap::engine::WebcamPixelFormat::Bgra});
+
+    std::optional<exosnap::engine::WebcamPixelFormat> output_format;
+    std::string output_failures;
+    for (const OutputCandidate& candidate : outputs) {
+        HRESULT output_hr = S_OK;
+        if (TrySetOutputSubtype(reader.get(), candidate.subtype, &output_hr)) {
+            output_format = candidate.format;
+            break;
+        }
+        char part[48];
+        snprintf(part, sizeof(part), " %s_hr=0x%08lX", PixelFormatName(candidate.format),
+                 static_cast<unsigned long>(output_hr));
+        output_failures += part;
+    }
+    if (!output_format) {
+        char buf[256];
         snprintf(buf, sizeof(buf),
-                 "no_bgra_or_yuy2_output_type bgra_hr=0x%08lX yuy2_hr=0x%08lX native_matches=%u/%lu "
-                 "native_fourcc=%s native_set_hr=0x%08lX",
-                 static_cast<unsigned long>(bgra_hr), static_cast<unsigned long>(yuy2_hr), native_match_found ? 1u : 0u,
-                 static_cast<unsigned long>(native_enum_count),
+                 "no_usable_output_type%s native_matches=%u/%lu native_fourcc=%s native_set_hr=0x%08lX",
+                 output_failures.c_str(), native_match_found ? 1u : 0u, static_cast<unsigned long>(native_enum_count),
                  native_match_found ? native_match_fourcc.c_str() : "(no exact match)",
                  static_cast<unsigned long>(native_set_hr));
         if (fail_reason)
@@ -330,15 +497,20 @@ std::optional<ReaderContext> OpenReader(const std::string& device_id, int want_w
     currentType->GetUINT64(MF_MT_FRAME_SIZE, &sz);
     const int actual_w = static_cast<int>(sz >> 32);
     const int actual_h = static_cast<int>(sz & 0xFFFFFFFF);
-    if (actual_w <= 0 || actual_h <= 0)
+    if (exosnap::engine::WebcamFramePayloadBytes(*output_format, actual_w, actual_h) == 0)
         return fail("invalid_output_dimensions", E_FAIL);
 
     ReaderContext ctx;
     ctx.reader = std::move(reader);
+    ctx.callback = std::move(callback);
+    ctx.source = source;
+    ctx.control_ranges = QueryControls(source.get());
     ctx.width = actual_w;
     ctx.height = actual_h;
     ctx.fps = negotiated_fps;
-    ctx.is_bgra = is_bgra;
+    ctx.format = *output_format;
+    ReadYuvColorDescription(currentType.get(), ctx.matrix, ctx.range);
+    ctx.native_fourcc = SubtypeFourCc(native_subtype);
     return ctx;
 }
 
@@ -359,6 +531,7 @@ std::vector<int> RankWebcamNativeFormats(const std::vector<WebcamNativeFormat>& 
     struct Candidate {
         int index;
         long long distance;
+        WebcamNativeEncoding encoding;
     };
     std::vector<Candidate> candidates;
     candidates.reserve(formats.size());
@@ -380,11 +553,14 @@ std::vector<int> RankWebcamNativeFormats(const std::vector<WebcamNativeFormat>& 
         // want_fps <= 0: every candidate's distance stays 0, so the stable
         // sort below leaves them in original enumeration order (first
         // width/height match first) -- "no frame-rate preference".
-        candidates.push_back({static_cast<int>(i), distance});
+        candidates.push_back({static_cast<int>(i), distance, f.encoding});
     }
 
-    std::stable_sort(candidates.begin(), candidates.end(),
-                     [](const Candidate& a, const Candidate& b) { return a.distance < b.distance; });
+    std::stable_sort(candidates.begin(), candidates.end(), [](const Candidate& a, const Candidate& b) {
+        if (a.distance != b.distance)
+            return a.distance < b.distance;
+        return static_cast<int>(a.encoding) < static_cast<int>(b.encoding);
+    });
 
     std::vector<int> result;
     result.reserve(candidates.size());
@@ -393,11 +569,40 @@ std::vector<int> RankWebcamNativeFormats(const std::vector<WebcamNativeFormat>& 
     return result;
 }
 
-int RoundWebcamFps(int fps_num, int fps_den) noexcept {
-    const int den = (fps_den > 0) ? fps_den : 1;
-    // Round-to-nearest via the standard (num + den/2) / den trick; fps_num is
-    // always >= 0 in practice (an MF frame-rate ratio), so no sign handling.
-    return (fps_num + den / 2) / den;
+bool PackWebcamFrame(exosnap::engine::WebcamPixelFormat format, int width, int height, const uint8_t* scan0, long pitch,
+                     std::vector<uint8_t>& out) {
+    const size_t total = engine::WebcamFramePayloadBytes(format, width, height);
+    if (total == 0 || !scan0 || (pitch < 0 && format != engine::WebcamPixelFormat::Bgra))
+        return false;
+    const size_t rows = static_cast<size_t>(height) * (format == engine::WebcamPixelFormat::Nv12 ? 3u : 2u) / 2u;
+    const auto abs_pitch = pitch < 0 ? -static_cast<long long>(pitch) : pitch;
+    if (static_cast<unsigned long long>(abs_pitch) < total / rows)
+        return false;
+    out.resize(total);
+    return PackWebcamFrame(format, width, height, scan0, pitch, std::span<uint8_t>(out));
+}
+
+bool PackWebcamFrame(engine::WebcamPixelFormat format, int width, int height, const uint8_t* scan0, long pitch,
+                     std::span<uint8_t> out) {
+    using exosnap::engine::WebcamPixelFormat;
+    const size_t total = exosnap::engine::WebcamFramePayloadBytes(format, width, height);
+    if (total == 0 || scan0 == nullptr || out.size() != total)
+        return false;
+    const size_t row_bytes = static_cast<size_t>(width) * (format == WebcamPixelFormat::Bgra   ? 4u
+                                                           : format == WebcamPixelFormat::Yuy2 ? 2u
+                                                                                               : 1u);
+    const long long abs_pitch = pitch < 0 ? -static_cast<long long>(pitch) : pitch;
+    if (static_cast<unsigned long long>(abs_pitch) < row_bytes)
+        return false;
+    if (pitch < 0 && format != WebcamPixelFormat::Bgra)
+        return false;
+    // NV12's chroma plane: height / 2 rows of `width` interleaved bytes.
+    const size_t rows = static_cast<size_t>(height) * (format == WebcamPixelFormat::Nv12 ? 3u : 2u) / 2u;
+    for (size_t row = 0; row < rows; ++row) {
+        std::memcpy(out.data() + static_cast<size_t>(row) * row_bytes, scan0 + static_cast<long long>(row) * pitch,
+                    row_bytes);
+    }
+    return true;
 }
 
 // ---------------------------------------------------------------------------
@@ -437,6 +642,17 @@ bool ShouldDeliverWebcamSample(long long last_delivered_100ns, long long sample_
     return sample_100ns > last_delivered_100ns;
 }
 
+bool WaitForWebcamReconnect(std::stop_token stop, std::chrono::milliseconds delay) {
+    // The wait shares no state; the mutex only satisfies the condition-variable
+    // contract while the stop token's callback provides the wake-up.
+    std::mutex mutex;
+    std::condition_variable_any wake;
+    // cppcheck-suppress localMutex
+    std::unique_lock lock(mutex);
+    wake.wait_for(lock, stop, delay, [] { return false; });
+    return !stop.stop_requested();
+}
+
 // ---------------------------------------------------------------------------
 // Webcam device selection / preview policy — pure, MF-call-free
 // ---------------------------------------------------------------------------
@@ -460,7 +676,7 @@ std::string ResolveWebcamDeviceId(const std::string& configured_id, const std::v
 QString FriendlyWebcamOpenFailure(const QString& raw_reason) {
     // No compatible pixel format: the camera exposes neither a BGRA nor a YUY2
     // output type the reader can convert (the NV12-only-camera failure class).
-    if (raw_reason.contains(QStringLiteral("no_bgra_or_yuy2_output_type"), Qt::CaseInsensitive))
+    if (raw_reason.contains(QStringLiteral("no_usable_output_type"), Qt::CaseInsensitive))
         return QStringLiteral("Camera doesn't offer a compatible video format");
 
     // Device busy / already opened by another application. Media Foundation
@@ -548,9 +764,11 @@ std::vector<WebcamDeviceInfo> WebcamService::EnumerateDevices() {
     return result;
 }
 
-std::vector<WebcamFormat> WebcamService::EnumerateFormats(const std::string& device_id) {
+WebcamDeviceProbe WebcamService::ProbeDevice(const std::string& device_id) {
     if (!IsMfPresent())
         return {};
+    // Callers run this on worker threads that have not joined COM.
+    exosnap::engine::ComApartment com_apartment(COINIT_MULTITHREADED);
     MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET);
 
     winrt::com_ptr<IMFAttributes> attrs;
@@ -559,7 +777,7 @@ std::vector<WebcamFormat> WebcamService::EnumerateFormats(const std::string& dev
 
     IMFActivate** devices = nullptr;
     UINT32 count = 0;
-    std::vector<WebcamFormat> result;
+    WebcamDeviceProbe result;
 
     if (FAILED(MFEnumDeviceSources(attrs.get(), &devices, &count)) || count == 0) {
         if (devices)
@@ -606,22 +824,30 @@ std::vector<WebcamFormat> WebcamService::EnumerateFormats(const std::string& dev
                     if (w > 0 && h > 0 && fn > 0 && fd > 0) {
                         // deduplicate
                         bool dup = false;
-                        for (const auto& f : result)
+                        for (const auto& f : result.formats)
                             if (f.width == w && f.height == h && f.fps_num == fn && f.fps_den == fd) {
                                 dup = true;
                                 break;
                             }
                         if (!dup)
-                            result.push_back({w, h, fn, fd});
+                            result.formats.push_back({w, h, fn, fd});
                     }
                 }
             }
+            result.controls = QueryControls(source.get());
+            // Releases the camera for the capture reader; a source left to its
+            // final Release keeps the device open until COM gets round to it.
+            source->Shutdown();
         }
         selected->Release();
     }
 
     MFShutdown();
     return result;
+}
+
+std::vector<WebcamFormat> WebcamService::EnumerateFormats(const std::string& device_id) {
+    return ProbeDevice(device_id).formats;
 }
 
 void WebcamService::SetFrameCallback(FrameCallback cb) {
@@ -648,16 +874,43 @@ void WebcamService::SetStatusCallback(QObject* receiver, StatusCallback cb) {
     status_delivery_ = std::move(delivery);
 }
 
+void WebcamService::SetPublicationStatusCallback(QObject* receiver, PublicationStatusCallback cb) {
+    auto delivery = std::make_shared<StatusDelivery>();
+    delivery->publication_callback = std::move(cb);
+    delivery->receiver = receiver;
+    std::lock_guard lk(delivery_mutex_);
+    status_delivery_ = std::move(delivery);
+}
+
 bool WebcamService::Start(const std::string& device_id, int width, int height, int fps) {
+    return Start(device_id, width, height, fps, {}, {});
+}
+
+bool WebcamService::Start(const std::string& device_id, int width, int height, int fps,
+                          engine::VisualPublicationWriter publication, engine::SourceToken token) {
     std::lock_guard lk(control_mutex_);
     StopLocked();
     running_.store(true);
-    thread_ = std::jthread([this, device_id, width, height, fps](std::stop_token st) {
-        ThreadMain(device_id, width, height, fps, std::move(st));
+    auto binding = std::make_shared<PublicationBinding>(PublicationBinding{std::move(publication), token});
+    {
+        std::lock_guard frame_lock(frame_mutex_);
+        publication_binding_ = binding;
+    }
+    thread_ = std::jthread([this, device_id, width, height, fps, binding](std::stop_token st) {
+        ThreadMain(device_id, width, height, fps, std::move(st), binding);
     });
     return true;
 }
 
+bool WebcamService::UpdatePublication(engine::VisualPublicationWriter publication, const engine::SourceToken& token) {
+    std::lock_guard lock(frame_mutex_);
+    if (!publication || !publication_binding_ || !publication_binding_->writer ||
+        token.address != publication_binding_->token.address || token.request < publication_binding_->token.request)
+        return false;
+    publication_binding_->writer = std::move(publication);
+    publication_binding_->token = token;
+    return true;
+}
 void WebcamService::Stop() {
     std::lock_guard lk(control_mutex_);
     StopLocked();
@@ -681,6 +934,7 @@ void WebcamService::StopLocked() {
                                    {"buffers_created", std::to_string(metrics.buffers_created)}});
         }
         frame_mailbox_.Reset();
+        publication_binding_.reset();
     }
 }
 
@@ -699,10 +953,17 @@ std::shared_ptr<const exosnap::engine::WebcamFrameSnapshot> WebcamService::Snaps
     return frame_mailbox_.Snapshot();
 }
 
-void WebcamService::ThreadMain(const std::string& device_id, int width, int height, int fps, std::stop_token stop) {
+void WebcamService::ThreadMain(const std::string& device_id, int width, int height, int fps, std::stop_token stop,
+                               std::shared_ptr<PublicationBinding> binding) {
+    engine::SourceToken initial_token;
+    {
+        std::lock_guard lock(frame_mutex_);
+        initial_token = binding->token;
+    }
     if (!IsMfPresent()) {
         diagnostics::logEvent(diagnostics::LogSeverity::Warning, "webcam", "webcam.mf_not_present");
         running_.store(false);
+        PostStatus(initial_token, false, QStringLiteral("mf_unavailable"));
         return;
     }
     // Both guards release in reverse declaration order at every exit path of
@@ -714,12 +975,14 @@ void WebcamService::ThreadMain(const std::string& device_id, int width, int heig
     if (!comApartment.usable()) {
         diagnostics::logEvent(diagnostics::LogSeverity::Warning, "webcam", "webcam.com_init_failed");
         running_.store(false);
+        PostStatus(initial_token, false, QStringLiteral("com_init_failed"));
         return;
     }
     exosnap::engine::MfSession mfSession;
     if (!mfSession.usable()) {
         diagnostics::logEvent(diagnostics::LogSeverity::Warning, "webcam", "webcam.mf_startup_failed");
         running_.store(false);
+        PostStatus(initial_token, false, QStringLiteral("mf_startup_failed"));
         return;
     }
 
@@ -742,12 +1005,18 @@ void WebcamService::ThreadMain(const std::string& device_id, int width, int heig
     // 500ms retry, which would spam engine.jsonl. first_open makes the very first
     // successful open of a run a recovery transition too (a harmless ok=true).
     bool open_failure_logged = false;
+    std::optional<engine::SourceToken> failed_token;
     bool first_open = true;
 
     // Outer loop: (re)open the device and drain it; on loss, fall back here to poll
     // a reopen. The last stored frame is NEVER cleared here, so it stays frozen for
     // the whole gap; has_frame_ is reset only by Stop().
     while (!stop.stop_requested()) {
+        engine::SourceToken open_token;
+        {
+            std::lock_guard lock(frame_mutex_);
+            open_token = binding->token;
+        }
         std::string fail_reason;
         auto ctx = OpenReader(device_id, width, height, fps, &fail_reason);
         if (!ctx) {
@@ -756,38 +1025,150 @@ void WebcamService::ThreadMain(const std::string& device_id, int width, int heig
                     diagnostics::LogSeverity::Warning, "webcam", "webcam.open_reader.failed",
                     {{"device_id_empty", device_id.empty() ? "true" : "false"}, {"reason", fail_reason}});
                 open_failure_logged = true;
-                PostStatus(false, QString::fromStdString(fail_reason));
+            }
+            if (failed_token != open_token) {
+                PostStatus(open_token, false, QString::fromStdString(fail_reason));
+                failed_token = open_token;
             }
             // Device not (yet) available: hold whatever frame we have and retry.
-            std::this_thread::sleep_for(kReconnectDelay);
+            WaitForWebcamReconnect(stop, kReconnectDelay);
             continue;
         }
         const bool recovered = open_failure_logged || first_open;
         open_failure_logged = false;
+        failed_token.reset();
         first_open = false;
-        diagnostics::logEvent(diagnostics::LogSeverity::Info, "webcam", "webcam.open_reader.succeeded",
-                              {{"negotiated_width", std::to_string(ctx->width)},
-                               {"negotiated_height", std::to_string(ctx->height)},
-                               {"negotiated_fps", std::to_string(ctx->fps)}});
+        diagnostics::logEvent(
+            diagnostics::LogSeverity::Info, "webcam", "webcam.open_reader.succeeded",
+            {{"negotiated_width", std::to_string(ctx->width)},
+             {"negotiated_height", std::to_string(ctx->height)},
+             {"negotiated_fps", std::to_string(ctx->fps)},
+             {"native_fourcc", ctx->native_fourcc},
+             {"output_format", PixelFormatName(ctx->format)},
+             {"yuv_matrix", ctx->matrix == exosnap::engine::MatrixCoefficients::Bt709 ? "bt709" : "bt601"},
+             {"yuv_range", ctx->range == exosnap::engine::ColorRange::Full ? "full" : "limited"}});
         if (recovered)
             PostStatus(true, {});
         last_delivered_ts = -1; // fresh reader: its first sample always passes.
 
-        const int W = ctx->width;
-        const int H = ctx->height;
-        std::vector<uint8_t> scratch(static_cast<size_t>(W) * H * 4);
+        const WebcamFrameLayout layout{ctx->width, ctx->height, ctx->format, ctx->matrix, ctx->range};
+        const size_t expected = exosnap::engine::WebcamFramePayloadBytes(layout.format, layout.width, layout.height);
+        engine::VisualPublicationWriter publication;
+        engine::SourceToken token;
+        {
+            std::lock_guard lock(frame_mutex_);
+            publication = binding->writer;
+            token = binding->token;
+        }
+        bool prepared = !publication || publication.PrepareImage(token, layout).succeeded();
+        if (!prepared)
+            PostStatus(token, false, QStringLiteral("Visual frame storage unavailable"));
+        std::optional<engine::SourceToken> announced_token;
+        const auto publish = [&](const uint8_t* pixels, std::optional<long> pitch) -> uint64_t {
+            if (!prepared)
+                return 0;
+            static const auto frequency = [] {
+                LARGE_INTEGER value{};
+                QueryPerformanceFrequency(&value);
+                return static_cast<uint64_t>(value.QuadPart);
+            }();
+            LARGE_INTEGER now{};
+            QueryPerformanceCounter(&now);
+            engine::VisualFrameStamp stamp{
+                token,
+                ++frame_generation_,
+                engine::CaptureTime100ns{engine::QpcTicksTo100ns(static_cast<uint64_t>(now.QuadPart), frequency)},
+                {}};
+            auto lease = publication.TryBeginCpuFrame(stamp);
+            if (!lease || lease->Layout() != layout)
+                return 0;
+            if (pitch) {
+                if (!PackWebcamFrame(layout.format, layout.width, layout.height, pixels, *pitch, lease->Pixels()))
+                    return 0;
+            } else {
+                std::memcpy(lease->Pixels().data(), pixels, lease->Pixels().size());
+            }
+            if (publication.Publish(std::move(*lease)) != engine::PublishResult::Accepted)
+                return 0;
+            if (announced_token != stamp.token) {
+                announced_token = stamp.token;
+                PostStatus(stamp.token, true, {});
+            }
+            return stamp.sequence;
+        };
+        // Only for buffers whose rows are padded; a tightly packed buffer is
+        // published straight from the locked memory.
+        std::vector<uint8_t> repacked;
+
+        {
+            std::string supported;
+            for (const WebcamControlRange& range : ctx->control_ranges) {
+                if (!supported.empty())
+                    supported += ',';
+                supported += WebcamControlKey(range.control);
+            }
+            diagnostics::logEvent(diagnostics::LogSeverity::Info, "webcam", "webcam.controls",
+                                  {{"supported", supported.empty() ? std::string("none") : supported}});
+        }
+        // A freshly opened device holds whatever it held before; every control
+        // the user set is applied again.
+        std::vector<WebcamControlSetting> applied_controls;
+        uint64_t applied_controls_generation = 0;
 
         // Inner loop: drain frames until the reader dies or a stop is requested.
         bool reader_lost = false;
         while (!stop.stop_requested() && !reader_lost) {
+            engine::SourceToken current_token;
+            engine::VisualPublicationWriter current_writer;
+            {
+                std::lock_guard lock(frame_mutex_);
+                current_token = binding->token;
+                current_writer = binding->writer;
+            }
+            if (current_token != token || !prepared) {
+                prepared = current_writer.PrepareImage(current_token, layout).succeeded();
+                if (prepared) {
+                    token = current_token;
+                    publication = std::move(current_writer);
+                }
+            }
+            // Between reads, on the thread that owns the source, so a control
+            // change never races the reader.
+            if (const uint64_t wanted = controls_generation_.load(); wanted != applied_controls_generation) {
+                applied_controls_generation = wanted;
+                std::vector<WebcamControlSetting> desired;
+                {
+                    std::lock_guard lk(controls_mutex_);
+                    desired = controls_;
+                }
+                ApplyControlChanges(ctx->source.get(), ctx->control_ranges, applied_controls, desired);
+                applied_controls = std::move(desired);
+            }
+
             DWORD flags = 0;
             LONGLONG ts = 0;
             winrt::com_ptr<IMFSample> sample;
-            HRESULT hr = ctx->reader->ReadSample(kFirstVideoStream, 0, nullptr, &flags, &ts, sample.put());
+            HRESULT hr = ctx->reader->ReadSample(kFirstVideoStream, 0, nullptr, nullptr, nullptr, nullptr);
+            std::optional<MediaEventType> failed_event;
+            if (SUCCEEDED(hr)) {
+                WebcamReadCallback::Sample next;
+                if (!ctx->callback->Wait(stop, next))
+                    break;
+                hr = next.status;
+                flags = next.flags;
+                ts = next.timestamp;
+                sample.attach(next.sample.Detach());
+                failed_event = next.event;
+            }
 
             switch (ClassifyWebcamReadResult(hr, flags, sample != nullptr)) {
             case WebcamReadAction::Reconnect:
                 // Reader dead — drop it and let the outer loop poll a reopen.
+                diagnostics::logEvent(
+                    diagnostics::LogSeverity::Warning, "webcam", "webcam.reader_lost",
+                    {{"hresult", std::format("0x{:08X}", static_cast<std::uint32_t>(hr))},
+                     {"flags", std::format("0x{:X}", flags)},
+                     {"source", failed_event ? "event_" + std::to_string(*failed_event) : std::string("read")}});
                 reader_lost = true;
                 continue;
             case WebcamReadAction::Skip:
@@ -805,54 +1186,76 @@ void WebcamService::ThreadMain(const std::string& device_id, int width, int heig
             if (FAILED(sample->ConvertToContiguousBuffer(buf.put())))
                 continue;
 
-            BYTE* src = nullptr;
-            DWORD maxLen = 0, curLen = 0;
-            if (FAILED(buf->Lock(&src, &maxLen, &curLen)))
-                continue;
-
-            // Both branches trust the locked buffer only as far as curLen says it
-            // goes. The media type promises W x H, but a driver can hand back a
-            // shorter sample (partial frame, stride quirk, a renegotiation in
-            // flight), and reading the promised size out of it walks off the end
-            // of MF-owned memory on this thread, every frame, with no recovery.
-            // A short frame keeps the previous one instead.
-            if (ctx->is_bgra) {
-                const size_t expected = static_cast<size_t>(W) * H * 4;
-                if (curLen >= expected)
-                    scratch.assign(src, src + expected);
+            // Every path trusts the locked buffer only as far as it says it goes.
+            // The media type promises W x H, but a driver can hand back a shorter
+            // sample (partial frame, stride quirk, a renegotiation in flight), and
+            // reading the promised size out of it walks off the end of MF-owned
+            // memory on this thread, every frame, with no recovery. A short frame
+            // keeps the previous one instead.
+            uint64_t generation = 0;
+            if (const auto buffer_2d = buf.try_as<IMF2DBuffer2>()) {
+                BYTE* scan0 = nullptr;
+                LONG pitch = 0;
+                BYTE* start = nullptr;
+                DWORD length = 0;
+                if (FAILED(buffer_2d->Lock2DSize(MF2DBuffer_LockFlags_Read, &scan0, &pitch, &start, &length)))
+                    continue;
+                const size_t rows = layout.format == exosnap::engine::WebcamPixelFormat::Nv12
+                                        ? static_cast<size_t>(layout.height) * 3u / 2u
+                                        : static_cast<size_t>(layout.height);
+                const long long abs_pitch = pitch < 0 ? -static_cast<long long>(pitch) : pitch;
+                const bool fits = static_cast<unsigned long long>(abs_pitch) * rows <= length;
+                if (fits && publication) {
+                    generation = publish(scan0, pitch);
+                } else if (fits && static_cast<size_t>(pitch) * rows == expected && pitch > 0) {
+                    generation = StoreFrame(layout, scan0, expected);
+                } else if (fits &&
+                           PackWebcamFrame(layout.format, layout.width, layout.height, scan0, pitch, repacked)) {
+                    generation = StoreFrame(layout, repacked.data(), repacked.size());
+                }
+                buffer_2d->Unlock2D();
             } else {
-                // YUY2 → BGRA
-                const int srcStride = W * 2;
-                const size_t expected = static_cast<size_t>(srcStride) * H;
-                if (curLen >= expected)
-                    Yuy2ToBgra(src, W, H, srcStride, scratch.data(), W * 4);
+                BYTE* src = nullptr;
+                DWORD max_length = 0;
+                DWORD current_length = 0;
+                if (FAILED(buf->Lock(&src, &max_length, &current_length)))
+                    continue;
+                if (current_length >= expected)
+                    generation = publication ? publish(src, std::nullopt) : StoreFrame(layout, src, expected);
+                buf->Unlock();
             }
-            buf->Unlock();
-
-            // Store latest frame.
-            StoreFrame(W, H, scratch);
-
-            // Post QImage preview to main thread.
-            QImage img(scratch.data(), W, H, W * 4, QImage::Format_ARGB32);
-            PostFrame(img.copy()); // copy needed: scratch is reused
+            if (generation != 0)
+                PostFrame(generation);
         }
 
         // Reader released as ctx goes out of scope. Wait before reopening so a
-        // permanently-gone device does not spin; stop is honoured on the next check.
-        if (stop.stop_requested())
+        // permanently-gone device does not spin.
+        if (!WaitForWebcamReconnect(stop, kReconnectDelay))
             break;
-        std::this_thread::sleep_for(kReconnectDelay);
     }
 
     running_.store(false);
 }
 
-void WebcamService::StoreFrame(int w, int h, const std::vector<uint8_t>& bgra) {
-    std::lock_guard lk(frame_mutex_);
-    frame_mailbox_.Publish(w, h, bgra, ++frame_generation_);
+void WebcamService::SetControls(std::vector<WebcamControlSetting> controls) {
+    controls = NormalizeWebcamControlSettings(std::move(controls));
+    {
+        std::lock_guard lk(controls_mutex_);
+        if (controls == controls_)
+            return;
+        controls_ = std::move(controls);
+    }
+    controls_generation_.fetch_add(1);
 }
 
-void WebcamService::PostFrame(QImage img) {
+uint64_t WebcamService::StoreFrame(const WebcamFrameLayout& layout, const uint8_t* data, size_t size) {
+    std::lock_guard lk(frame_mutex_);
+    const uint64_t generation = ++frame_generation_;
+    frame_mailbox_.Publish(layout, data, size, generation);
+    return generation;
+}
+
+void WebcamService::PostFrame(uint64_t generation) {
     // Runs on the MF capture thread. Everything it needs is taken as one
     // immutable snapshot under the lock; the lock is released before anything
     // is posted, and no user code ever runs under it.
@@ -875,21 +1278,27 @@ void WebcamService::PostFrame(QImage img) {
         return;
     QMetaObject::invokeMethod(
         target,
-        [delivery, img = std::move(img)]() mutable {
+        [delivery, generation]() {
             if (delivery->receiver_bound && delivery->receiver.isNull())
                 return;
-            delivery->callback(std::move(img));
+            delivery->callback(generation);
         },
         Qt::QueuedConnection);
 }
 
 void WebcamService::PostStatus(bool ok, QString reason) {
+    PostStatus({}, ok, std::move(reason));
+}
+
+void WebcamService::PostStatus(engine::SourceToken token, bool ok, QString reason) {
     std::shared_ptr<const StatusDelivery> delivery;
     {
         std::lock_guard lk(delivery_mutex_);
         delivery = status_delivery_;
     }
-    if (!delivery || !delivery->callback)
+    if (!delivery || (!delivery->callback && !delivery->publication_callback))
+        return;
+    if (delivery->publication_callback && token == engine::SourceToken{})
         return;
 
     QObject* target = QCoreApplication::instance();
@@ -897,12 +1306,15 @@ void WebcamService::PostStatus(bool ok, QString reason) {
         return;
     QMetaObject::invokeMethod(
         target,
-        [delivery, ok, reason = std::move(reason)]() mutable {
+        [delivery, token, ok, reason = std::move(reason)]() mutable {
             // Status delivery is always receiver-scoped: a receiver already gone
             // means there is nothing to deliver to, so drop the transition.
             if (delivery->receiver.isNull())
                 return;
-            delivery->callback(ok, std::move(reason));
+            if (delivery->publication_callback)
+                delivery->publication_callback(token, ok, std::move(reason));
+            else
+                delivery->callback(ok, std::move(reason));
         },
         Qt::QueuedConnection);
 }

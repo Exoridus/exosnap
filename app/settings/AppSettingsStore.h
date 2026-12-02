@@ -6,6 +6,7 @@
 #include <string>
 
 #include "../models/CrashReportPolicy.h"
+#include "../models/HiddenCaptureTargets.h"
 #include "../models/PreviewRatePolicy.h"
 
 namespace exosnap {
@@ -75,6 +76,7 @@ enum class SettingsWriteDecision : uint8_t {
 }
 
 struct PersistedAppSettings {
+    QVector<HiddenCaptureRule> hidden_window_rules;
     int preview_frame_rate = 60;
     // Indexed by HotkeyAction: ToggleRecording, TogglePause, CaptureFrame,
     // AddMarker, SplitRecording. Size must match kHotkeyActionCount.
@@ -112,14 +114,6 @@ struct PersistedAppSettings {
     // Default ON. Excluded from capture via SetWindowDisplayAffinity.
     // Covers: LowStorage, Saved, UnexpectedStop, RecoveryAvailable.
     bool show_notifications = true;
-
-    // "Open editor when finished" (Output card): when a recording completes
-    // successfully, open the Edit overlay directly instead of showing the
-    // "Recording saved" toast with Edit/Show-in-folder actions. Default ON
-    // (the product's post-record path is editing, not the toast). Was
-    // previously a debug-only roadmap-dummy toggle with no engine
-    // setting behind it at all.
-    bool open_editor_when_finished = true;
 
     // Whether MINIMIZING hides the window to the tray instead of sending it to
     // the taskbar. Default OFF. Closing is not affected by any preference: the
@@ -175,6 +169,7 @@ struct PersistedAppSettings {
     // migrated to the closest pair on load and then never written again, so an
     // existing install keeps the colour it had rather than snapping to the
     // default. See ui/theme/ExoSnapThemes.h for the mapping.
+    QString ui_language = QStringLiteral("system");
     QString appearance_id = QStringLiteral("dark");
     QString accent_id = QStringLiteral("aqua");
 
@@ -190,7 +185,8 @@ struct PersistedAppSettings {
     // everything, review F1): main recorded every severity before this control was
     // wired, and Debug lines (DxgiPreviewRenderer, target enumeration, ...) are
     // exactly what support cases need. The filter only narrows on explicit user choice.
-    QString developer_log_level = QStringLiteral("Debug");
+    QString developer_log_level = QStringLiteral("Info");
+    bool ask_admin_for_diagnostics = false;
 
     // Transient — not written by Save(). Says which of the three load cases
     // produced the fields above; see SettingsLoadOutcome. Defaults to

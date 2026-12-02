@@ -18,26 +18,120 @@
 
 #include <QCoreApplication>
 #include <QDir>
+#include <QEvent>
 #include <QFile>
+#include <QFileInfo>
 #include <QString>
+#include <QTemporaryDir>
 
+#include <algorithm>
 #include <chrono>
 #include <condition_variable>
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <future>
+#include <iterator>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
+#include <utility>
 
+#include <capability/capability_builder.h>
 #include <exosnap/engine/recorder_session.h>
 
 #include "diagnostics/DiskSpaceThresholds.h"
+#include "models/MarkerSidecar.h"
 #include "models/OutputSettingsModel.h"
 #include "services/RecordingCoordinator.h"
 #include "settings/RecoveryManifestStore.h"
 
 namespace exosnap {
+class RecoveryManifestStoreTestPeer {
+  public:
+    static void BeforeCommit(RecoveryManifestStore& store, std::function<void(const QString&)> hook) {
+        store.before_commit_ = std::move(hook);
+    }
+};
+
+class RecordingCoordinatorTestPeer {
+  public:
+    static engine::SegmentCallback BeginSplit(RecordingCoordinator& coordinator, const std::filesystem::path& target,
+                                              QString manifest_id, std::function<void()> before_manifest_io = {},
+                                              bool manual_pending = true) {
+        {
+            std::lock_guard lock(coordinator.output_path_mutex_);
+            coordinator.current_output_path_ = target;
+        }
+        coordinator.session_is_mp4_ = true;
+        coordinator.split_pending_.store(manual_pending);
+        coordinator.SetCurrentManifestId(std::move(manifest_id));
+        return coordinator.MakeSegmentCallback(std::move(before_manifest_io));
+    }
+
+    static void RetireSplit(RecordingCoordinator& coordinator) {
+        coordinator.RetireSegmentCallback();
+    }
+
+    static void SetRecordingState(RecordingCoordinator& coordinator, UiRecordingState state) {
+        coordinator.is_recording_.store(state == UiRecordingState::Recording);
+        coordinator.state_.store(state);
+    }
+
+    static void FinishTimedOutRecording(RecordingCoordinator& coordinator) {
+        coordinator.RetireSegmentCallback();
+        (void)coordinator.TakeCurrentManifestId();
+        SetRecordingState(coordinator, UiRecordingState::Failed);
+    }
+
+    static engine::SegmentCallback BeginSplitFeedback(RecordingCoordinator& coordinator) {
+        coordinator.session_is_mp4_ = false;
+        coordinator.is_recording_.store(true);
+        coordinator.split_pending_.store(true);
+        return coordinator.MakeSegmentCallback();
+    }
+
+    static void DeliverSplitFeedback(RecordingCoordinator& coordinator) {
+        QCoreApplication::sendPostedEvents(&coordinator.segment_remux_pool_, QEvent::MetaCall);
+    }
+
+    static QString ActiveManifestId(const RecordingCoordinator& coordinator) {
+        return coordinator.CurrentManifestId();
+    }
+
+    static void SetPublishedStorageReserve(RecordingCoordinator& coordinator, uint64_t bytes) {
+        coordinator.primary_clip_reserve_bytes_.store(bytes);
+    }
+
+    static void StopDiskMonitor(RecordingCoordinator& coordinator) {
+        coordinator.StopDiskMonitor();
+    }
+
+    static void SetPublishedSegmentPath(RecordingCoordinator& coordinator, const std::filesystem::path& source,
+                                        const std::filesystem::path& published) {
+        std::lock_guard lock(coordinator.segments_mutex_);
+        coordinator.published_segment_paths_.insert_or_assign(source, published);
+    }
+
+    static bool ApplyPublishedSegmentPaths(RecordingCoordinator& coordinator, UiRecordingResult& result) {
+        return coordinator.ApplyPublishedSegmentPaths(result);
+    }
+
+    static std::filesystem::path Retain(RecordingCoordinator& coordinator,
+                                        const engine::RecordingMediaDescriptor& descriptor) {
+        if (!coordinator.recording_artifacts_->RegisterSource(descriptor, false))
+            return {};
+        engine::CompletedSegment segment;
+        segment.path = descriptor.path;
+        segment.media_descriptor = std::make_shared<const engine::RecordingMediaDescriptor>(descriptor);
+        {
+            std::lock_guard lock(coordinator.segments_mutex_);
+            coordinator.segments_.push_back(std::move(segment));
+        }
+        return coordinator.RetainEditMaster(descriptor.path);
+    }
+};
 namespace {
 
 // ─── QCoreApplication init ────────────────────────────────────────────────────
@@ -57,23 +151,9 @@ class Mp4SplitRemuxTest : public ::testing::Test {
 // ─── Helper: unique temp store path ──────────────────────────────────────────
 
 static QString UniqueTempStorePath() {
-    const QString temp = QDir::tempPath();
+    static QTemporaryDir directory;
     static int s_counter = 0;
-    // Fold the current test name into the filename. ctest runs each test in its own
-    // process (a separate --gtest_filter invocation), which resets s_counter to 0,
-    // so a bare counter collides across tests on the same shared file. Then delete
-    // any residue from a prior crashed/aborted run before handing the path out:
-    // RecoveryManifestStore loads pre-existing entries on construction, so a stale
-    // file would silently accumulate entries and fail size assertions
-    // (Harness-History-Pollution). A clean slate per call makes the suite
-    // order- and history-independent.
-    QString test_name = QStringLiteral("anon");
-    if (const ::testing::TestInfo* info = ::testing::UnitTest::GetInstance()->current_test_info())
-        test_name = QString::fromLatin1(info->name());
-    const QString path =
-        QDir(temp).filePath(QStringLiteral("exosnap_mp4split_test_%1_%2.json").arg(test_name).arg(++s_counter));
-    QFile::remove(path);
-    return path;
+    return directory.filePath(QStringLiteral("manifest_%1.json").arg(++s_counter));
 }
 
 static RecoveryManifestEntry MakeManifestEntry(const QString& id, const QString& artefact, const QString& container,
@@ -92,6 +172,416 @@ static RecoveryManifestEntry MakeManifestEntry(const QString& id, const QString&
 
 TEST_F(Mp4SplitRemuxTest, ComputeHardStopThreshold_ZeroReserve_EqualsBase) {
     EXPECT_EQ(diagnostics::ComputeHardStopThreshold(0), diagnostics::kHardStopFreeBytes);
+}
+
+TEST_F(Mp4SplitRemuxTest, StoppingDiskMonitorClearsPublishedStorageReserve) {
+    RecordingCoordinator coordinator;
+    RecordingCoordinatorTestPeer::SetPublishedStorageReserve(coordinator, 4096);
+    ASSERT_EQ(coordinator.RecordingStorageReserveBytes(), diagnostics::kHardStopFreeBytes + 4096);
+    RecordingCoordinatorTestPeer::StopDiskMonitor(coordinator);
+    EXPECT_EQ(coordinator.RecordingStorageReserveBytes(), diagnostics::kHardStopFreeBytes);
+}
+
+TEST_F(Mp4SplitRemuxTest, AutomaticBoundaryQueuesDeliveryAndProtectsTheNextSegment) {
+    QTemporaryDir directory;
+    ASSERT_TRUE(directory.isValid());
+    RecoveryManifestStore store(directory.filePath(QStringLiteral("recovery.json")));
+    RecordingCoordinator coordinator;
+    coordinator.SetRecoveryManifestStore(&store);
+    const std::filesystem::path output(directory.filePath(QStringLiteral("recording.mp4")).toStdWString());
+    const auto partial = engine::DeriveTransientMkvPath(output);
+    const auto next_partial = engine::DeriveSegmentPath(partial, 1);
+    ASSERT_TRUE(next_partial.success);
+    const QString first_id = QStringLiteral("first");
+    ASSERT_TRUE(
+        store.Add(MakeManifestEntry(first_id, QString::fromStdWString(partial.wstring()), QStringLiteral("mp4"))));
+    const auto completed = RecordingCoordinatorTestPeer::BeginSplit(coordinator, output, first_id, {}, false);
+    QFile occupied(directory.filePath(QStringLiteral("recording_part-002.markers.json")));
+    ASSERT_TRUE(occupied.open(QIODevice::WriteOnly | QIODevice::NewOnly));
+    ASSERT_EQ(occupied.write("unrelated"), 9);
+    occupied.close();
+    engine::CompletedSegment segment;
+    segment.path = partial;
+    segment.succeeded = true;
+    segment.next_path = next_partial.path;
+    QFile admitted(QString::fromStdWString(segment.next_path.wstring()));
+    ASSERT_TRUE(admitted.open(QIODevice::WriteOnly | QIODevice::NewOnly));
+    ASSERT_EQ(admitted.write("live partial"), 12);
+    admitted.close();
+    completed(segment);
+
+    const auto next_id = RecordingCoordinatorTestPeer::ActiveManifestId(coordinator);
+    EXPECT_FALSE(next_id.isEmpty());
+    EXPECT_NE(next_id, first_id);
+    const auto entries = store.Entries();
+    EXPECT_TRUE(std::ranges::any_of(entries, [&](const auto& entry) {
+        return entry.id == next_id && entry.final_output_is_preferred &&
+               std::filesystem::path(entry.artefact_path.toStdWString()) == next_partial.path;
+    }));
+    EXPECT_TRUE(std::ranges::any_of(entries, [&](const auto& entry) {
+        return entry.id == next_id &&
+               QFileInfo(entry.final_output_path).fileName() == QStringLiteral("recording_part-002_1.mp4");
+    }));
+    // No source file exists. A queued remux must surface its failure.
+    EXPECT_FALSE(coordinator.DrainSegmentRemuxJobsForTest(false));
+    EXPECT_EQ(coordinator.RemuxReserveBytesForTest(), 12u);
+}
+
+TEST_F(Mp4SplitRemuxTest, UsesPublishedPathAfterCollisionAvoidance) {
+    QTemporaryDir directory;
+    ASSERT_TRUE(directory.isValid());
+    const auto base = directory.filePath(QStringLiteral("recording.mp4"));
+    const auto existing = directory.filePath(QStringLiteral("recording_part-002.mp4"));
+    const auto fallback = directory.filePath(QStringLiteral("recording_part-002_1.mp4"));
+    for (const auto& path : {base, existing, fallback}) {
+        QFile output(path);
+        ASSERT_TRUE(output.open(QIODevice::WriteOnly));
+        ASSERT_EQ(output.write("media"), 5);
+    }
+
+    RecordingCoordinator coordinator;
+    UiRecordingResult result;
+    for (const auto& published : {base, fallback}) {
+        const auto source = published + QStringLiteral(".partial");
+        RecordingCoordinatorTestPeer::SetPublishedSegmentPath(coordinator, source.toStdWString(),
+                                                              published.toStdWString());
+        auto& segment = result.segments.emplace_back();
+        segment.file_path = source;
+    }
+
+    ASSERT_TRUE(RecordingCoordinatorTestPeer::ApplyPublishedSegmentPaths(coordinator, result));
+    ASSERT_EQ(result.segments.size(), 2u);
+    EXPECT_EQ(result.segments[0].file_path, base);
+    EXPECT_EQ(result.segments[1].file_path, fallback);
+    EXPECT_EQ(result.output_file_bytes, 10u);
+}
+
+TEST_F(Mp4SplitRemuxTest, RetiredCompletionCannotPublishIntoNextRecording) {
+    QTemporaryDir directory;
+    ASSERT_TRUE(directory.isValid());
+    RecordingCoordinator coordinator;
+    const std::filesystem::path old_path(directory.filePath(QStringLiteral("old.mp4")).toStdWString());
+    const std::filesystem::path next_path(directory.filePath(QStringLiteral("new.mp4")).toStdWString());
+    RecoveryManifestStore store(directory.filePath(QStringLiteral("recovery.json")));
+    coordinator.SetRecoveryManifestStore(&store);
+    const auto old_partial = engine::DeriveTransientMkvPath(old_path);
+    ASSERT_TRUE(store.Add(MakeManifestEntry(QStringLiteral("old"), QString::fromStdWString(old_partial.wstring()),
+                                            QStringLiteral("mp4"))));
+    ASSERT_TRUE(store.Add(MakeManifestEntry(
+        QStringLiteral("new"), QString::fromStdWString(engine::DeriveTransientMkvPath(next_path).wstring()),
+        QStringLiteral("mp4"))));
+    std::promise<void> entered;
+    std::promise<void> resume;
+    auto entered_future = entered.get_future();
+    auto resume_future = resume.get_future();
+    const auto old_callback =
+        RecordingCoordinatorTestPeer::BeginSplit(coordinator, old_path, QStringLiteral("old"), [&] {
+            entered.set_value();
+            resume_future.wait();
+        });
+    engine::CompletedSegment segment;
+    segment.path = old_partial;
+    segment.succeeded = true;
+    segment.next_path = engine::DeriveSegmentPath(old_partial, 1).path;
+    std::jthread delayed([&] { old_callback(segment); });
+    if (entered_future.wait_for(std::chrono::seconds(10)) != std::future_status::ready) {
+        resume.set_value();
+        FAIL() << "segment did not reach the manifest I/O boundary";
+    }
+
+    auto retire = std::async(std::launch::async, [&] {
+        RecordingCoordinatorTestPeer::RetireSplit(coordinator);
+        (void)RecordingCoordinatorTestPeer::BeginSplit(coordinator, next_path, QStringLiteral("new"));
+    });
+    const auto retirement = retire.wait_for(std::chrono::seconds(2));
+    resume.set_value();
+    retire.get();
+    delayed.join();
+
+    EXPECT_EQ(retirement, std::future_status::ready);
+    EXPECT_EQ(RecordingCoordinatorTestPeer::ActiveManifestId(coordinator), QStringLiteral("new"));
+    EXPECT_EQ(coordinator.SegmentRemuxJobCountForTest(), 0u);
+
+    const auto entries = store.Entries();
+    ASSERT_EQ(entries.size(), 3);
+    const auto next_old_partial = engine::DeriveSegmentPath(old_partial, 1);
+    ASSERT_TRUE(next_old_partial.success);
+    const auto old_entry = std::find_if(entries.begin(), entries.end(),
+                                        [](const auto& entry) { return entry.id == QStringLiteral("old"); });
+    ASSERT_NE(old_entry, entries.end());
+    EXPECT_TRUE(old_entry->finalized);
+    EXPECT_TRUE(std::any_of(entries.begin(), entries.end(), [&](const auto& entry) {
+        return std::filesystem::path(entry.artefact_path.toStdWString()) == next_old_partial.path;
+    }));
+}
+
+TEST_F(Mp4SplitRemuxTest, StalledManifestCommitDoesNotPinEarlierRemuxRestartOrDestruction) {
+    using namespace std::chrono_literals;
+
+    QTemporaryDir directory;
+    ASSERT_TRUE(directory.isValid());
+    RecoveryManifestStore store(directory.filePath(QStringLiteral("manifest.json")));
+    const QString earlier_id = QStringLiteral("earlier");
+    const QString active_id = QStringLiteral("active");
+    const std::filesystem::path folder(directory.path().toStdWString());
+    const auto active_path = folder / L"active.mp4";
+    const auto active_partial = engine::DeriveTransientMkvPath(active_path);
+    ASSERT_TRUE(store.Add(
+        MakeManifestEntry(earlier_id, directory.filePath(QStringLiteral("earlier.mkv")), QStringLiteral("mp4"), true)));
+    ASSERT_TRUE(store.Add(
+        MakeManifestEntry(active_id, QString::fromStdWString(active_partial.wstring()), QStringLiteral("mp4"))));
+
+    std::promise<void> commit_entered;
+    const auto committing = commit_entered.get_future().share();
+    std::promise<void> release_commit;
+    const auto commit_released = release_commit.get_future().share();
+    RecoveryManifestStoreTestPeer::BeforeCommit(store, [&](const QString& id) {
+        if (id == active_id) {
+            commit_entered.set_value();
+            commit_released.wait();
+        }
+    });
+
+    std::promise<bool> remux_removed;
+    auto removed = remux_removed.get_future();
+    std::promise<void> restart_prepared;
+    const auto prepared = restart_prepared.get_future().share();
+    std::promise<void> resume_preparation;
+    const auto preparation_resumed = resume_preparation.get_future().share();
+    std::promise<void> coordinator_destroyed;
+    auto destroyed = coordinator_destroyed.get_future();
+    std::jthread lifecycle([&] {
+        auto coordinator = std::make_unique<RecordingCoordinator>();
+        coordinator->SetRecoveryManifestStore(&store);
+        OutputSettingsModel settings;
+        settings.output_folder = folder;
+        settings.container = capability::Container::Mp4;
+        settings.video_codec = capability::VideoCodec::H264;
+        settings.audio_codec = capability::AudioCodec::Aac;
+        coordinator->SetOutputSettings(settings);
+        auto caps = capability::CapabilityBuilder::BuildStaticValidatedBaseline();
+        caps.probed = true;
+        coordinator->OnCapabilitiesReady(caps);
+        coordinator->SetDisplayFactsProvider([] { return std::vector<capability::DisplayHdrFacts>{}; });
+        coordinator->SetPreviewCaptureReleaseHook([&] {
+            restart_prepared.set_value();
+            preparation_resumed.wait();
+        });
+
+        RecordingCoordinatorTestPeer::SetRecordingState(*coordinator, UiRecordingState::Recording);
+        auto callback = RecordingCoordinatorTestPeer::BeginSplit(*coordinator, active_path, active_id);
+        engine::CompletedSegment segment;
+        segment.path = active_partial;
+        segment.succeeded = true;
+        segment.next_path = engine::DeriveSegmentPath(active_partial, 1).path;
+        std::jthread mux([&] { callback(segment); });
+        if (committing.wait_for(10s) == std::future_status::ready) {
+            coordinator->ScheduleSegmentRemuxForTest({}, {}, earlier_id, [&] {
+                const bool ok = store.Remove(earlier_id);
+                remux_removed.set_value(ok);
+                return ok;
+            });
+            coordinator->StopRecording();
+            // The engine's bounded mux drain has returned while the callback is still in commit.
+            RecordingCoordinatorTestPeer::FinishTimedOutRecording(*coordinator);
+
+            engine::CaptureTarget target;
+            target.kind = engine::CaptureTarget::Kind::Monitor;
+            target.native_id = 1;
+            target.description = "unavailable-test-display";
+            EXPECT_TRUE(coordinator->StartRecording(target, capability::AudioUiState{}, std::nullopt));
+            (void)prepared.wait_for(5s);
+            coordinator->CancelPreparing();
+        }
+        resume_preparation.set_value();
+        coordinator.reset();
+        coordinator_destroyed.set_value();
+    });
+
+    const bool reached_commit = committing.wait_for(10s) == std::future_status::ready;
+    const bool restarted = prepared.wait_for(5s) == std::future_status::ready;
+    const bool exited = destroyed.wait_for(5s) == std::future_status::ready;
+    const bool removed_before_release = removed.wait_for(0s) == std::future_status::ready;
+    release_commit.set_value();
+    lifecycle.join();
+
+    EXPECT_TRUE(reached_commit);
+    EXPECT_TRUE(restarted);
+    EXPECT_TRUE(exited);
+    EXPECT_TRUE(removed_before_release);
+    ASSERT_EQ(removed.wait_for(0s), std::future_status::ready);
+    EXPECT_TRUE(removed.get());
+    const auto entries = store.Entries();
+    ASSERT_EQ(entries.size(), 2);
+    const auto active =
+        std::find_if(entries.begin(), entries.end(), [&](const auto& entry) { return entry.id == active_id; });
+    ASSERT_NE(active, entries.end());
+    EXPECT_TRUE(active->finalized);
+    const auto next_partial = engine::DeriveSegmentPath(active_partial, 1);
+    ASSERT_TRUE(next_partial.success);
+    EXPECT_TRUE(std::any_of(entries.begin(), entries.end(), [&](const auto& entry) {
+        return std::filesystem::path(entry.artefact_path.toStdWString()) == next_partial.path;
+    }));
+}
+
+TEST_F(Mp4SplitRemuxTest, QueuedSplitFeedbackRequiresItsRecordingGeneration) {
+    unsigned accepted_feedback = 0;
+    RecordingCoordinator coordinator;
+    coordinator.SetSplitFeedbackCallback([&](bool accepted, const QString&) {
+        EXPECT_TRUE(accepted);
+        ++accepted_feedback;
+    });
+    engine::CompletedSegment segment;
+    segment.succeeded = true;
+    segment.next_path = L"next.mkv";
+
+    const auto previous = RecordingCoordinatorTestPeer::BeginSplitFeedback(coordinator);
+    previous(segment);
+    EXPECT_EQ(accepted_feedback, 0u);
+    RecordingCoordinatorTestPeer::DeliverSplitFeedback(coordinator);
+    ASSERT_EQ(accepted_feedback, 1u);
+
+    const auto delayed = RecordingCoordinatorTestPeer::BeginSplitFeedback(coordinator);
+    delayed(segment);
+    RecordingCoordinatorTestPeer::RetireSplit(coordinator);
+    const auto next = RecordingCoordinatorTestPeer::BeginSplitFeedback(coordinator);
+    RecordingCoordinatorTestPeer::DeliverSplitFeedback(coordinator);
+    EXPECT_EQ(accepted_feedback, 1u);
+
+    next(segment);
+    RecordingCoordinatorTestPeer::DeliverSplitFeedback(coordinator);
+    EXPECT_EQ(accepted_feedback, 2u);
+}
+
+TEST_F(Mp4SplitRemuxTest, EditMasterRetentionPreservesSourceWhenTargetIsOccupied) {
+    QTemporaryDir directory;
+    ASSERT_TRUE(directory.isValid());
+    const std::filesystem::path source = directory.filePath(QStringLiteral("segment.partial")).toStdWString();
+    auto master = source;
+    master.replace_extension(L".edit.mkv");
+    {
+        std::ofstream source_file(source, std::ios::binary);
+        source_file << "recorded source";
+        ASSERT_TRUE(source_file.good());
+        std::ofstream occupied(master, std::ios::binary);
+        occupied << "existing master";
+        ASSERT_TRUE(occupied.good());
+    }
+    const auto handle =
+        CreateFileW(source.c_str(), FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                    nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    ASSERT_NE(handle, INVALID_HANDLE_VALUE);
+    FILE_ID_INFO info{};
+    const bool have_identity = GetFileInformationByHandleEx(handle, FileIdInfo, &info, sizeof(info)) != 0;
+    CloseHandle(handle);
+    ASSERT_TRUE(have_identity);
+    engine::RecordingMediaDescriptor descriptor;
+    descriptor.recording_id = engine::NewId<engine::RecordingId>();
+    descriptor.segment_id = engine::NewId<engine::SegmentId>();
+    descriptor.writer_generation = 1;
+    descriptor.descriptor_revision = 1;
+    descriptor.path = source.string();
+    descriptor.file_identity.volume_serial = info.VolumeSerialNumber;
+    std::copy(std::begin(info.FileId.Identifier), std::end(info.FileId.Identifier),
+              descriptor.file_identity.file_id.begin());
+    RecordingCoordinator coordinator;
+    EXPECT_EQ(RecordingCoordinatorTestPeer::Retain(coordinator, descriptor), source);
+    EXPECT_TRUE(std::filesystem::exists(source));
+    std::ifstream source_file(source, std::ios::binary);
+    std::string content;
+    std::getline(source_file, content);
+    EXPECT_EQ(content, "recorded source");
+    std::ifstream occupied(master, std::ios::binary);
+    std::getline(occupied, content);
+    EXPECT_EQ(content, "existing master");
+}
+
+TEST_F(Mp4SplitRemuxTest, EditMasterRetentionPublishesMarkersWithRenamedSource) {
+    QTemporaryDir directory;
+    ASSERT_TRUE(directory.isValid());
+    const std::filesystem::path source = directory.filePath(QStringLiteral("segment.partial")).toStdWString();
+    auto master = source;
+    master.replace_extension(L".edit.mkv");
+    {
+        std::ofstream source_file(source, std::ios::binary);
+        source_file << "recorded source";
+        ASSERT_TRUE(source_file.good());
+    }
+    RecordingMarker marker;
+    marker.time_ms = 123;
+    marker.label = "retained marker";
+    ASSERT_TRUE(WriteMarkerSidecar(DeriveMarkerSidecarPath(source), {marker}));
+    const auto handle =
+        CreateFileW(source.c_str(), FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                    nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    ASSERT_NE(handle, INVALID_HANDLE_VALUE);
+    FILE_ID_INFO info{};
+    const bool have_identity = GetFileInformationByHandleEx(handle, FileIdInfo, &info, sizeof(info)) != 0;
+    CloseHandle(handle);
+    ASSERT_TRUE(have_identity);
+    engine::RecordingMediaDescriptor descriptor;
+    descriptor.recording_id = engine::NewId<engine::RecordingId>();
+    descriptor.segment_id = engine::NewId<engine::SegmentId>();
+    descriptor.writer_generation = 1;
+    descriptor.descriptor_revision = 1;
+    descriptor.path = source.string();
+    descriptor.file_identity.volume_serial = info.VolumeSerialNumber;
+    std::copy(std::begin(info.FileId.Identifier), std::end(info.FileId.Identifier),
+              descriptor.file_identity.file_id.begin());
+    RecordingCoordinator coordinator;
+    EXPECT_EQ(RecordingCoordinatorTestPeer::Retain(coordinator, descriptor), master);
+    EXPECT_FALSE(std::filesystem::exists(source));
+    std::ifstream source_file(master, std::ios::binary);
+    std::string content;
+    std::getline(source_file, content);
+    EXPECT_EQ(content, "recorded source");
+    const auto retained = ReadMarkerSidecar(DeriveMarkerSidecarPath(master));
+    ASSERT_EQ(retained.size(), 1U);
+    EXPECT_EQ(retained.front().time_ms, 123U);
+    EXPECT_EQ(retained.front().label, "retained marker");
+}
+
+TEST_F(Mp4SplitRemuxTest, EditMasterRetentionPreservesSourceWhenMarkerCompanionIsOccupied) {
+    QTemporaryDir directory;
+    ASSERT_TRUE(directory.isValid());
+    const std::filesystem::path source = directory.filePath(QStringLiteral("segment.partial")).toStdWString();
+    auto master = source;
+    master.replace_extension(L".edit.mkv");
+    {
+        std::ofstream source_file(source, std::ios::binary);
+        source_file << "recorded source";
+        ASSERT_TRUE(source_file.good());
+        std::ofstream occupied(DeriveMarkerSidecarPath(master), std::ios::binary);
+        occupied << "existing master";
+        ASSERT_TRUE(occupied.good());
+    }
+    const auto handle =
+        CreateFileW(source.c_str(), FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                    nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    ASSERT_NE(handle, INVALID_HANDLE_VALUE);
+    FILE_ID_INFO info{};
+    const bool have_identity = GetFileInformationByHandleEx(handle, FileIdInfo, &info, sizeof(info)) != 0;
+    CloseHandle(handle);
+    ASSERT_TRUE(have_identity);
+    engine::RecordingMediaDescriptor descriptor;
+    descriptor.recording_id = engine::NewId<engine::RecordingId>();
+    descriptor.segment_id = engine::NewId<engine::SegmentId>();
+    descriptor.writer_generation = 1;
+    descriptor.descriptor_revision = 1;
+    descriptor.path = source.string();
+    descriptor.file_identity.volume_serial = info.VolumeSerialNumber;
+    std::copy(std::begin(info.FileId.Identifier), std::end(info.FileId.Identifier),
+              descriptor.file_identity.file_id.begin());
+    RecordingCoordinator coordinator;
+    EXPECT_EQ(RecordingCoordinatorTestPeer::Retain(coordinator, descriptor), source);
+    EXPECT_TRUE(std::filesystem::exists(source));
+    std::ifstream source_file(source, std::ios::binary);
+    std::string content;
+    std::getline(source_file, content);
+    EXPECT_EQ(content, "recorded source");
+    std::ifstream occupied(DeriveMarkerSidecarPath(master), std::ios::binary);
+    std::getline(occupied, content);
+    EXPECT_EQ(content, "existing master");
 }
 
 // ─── 2. ComputeHardStopThreshold: reserve added to base ──────────────────────
@@ -604,12 +1094,12 @@ TEST_F(Mp4SplitRemuxTest, PendingReserveCountsRunningJobsOnly) {
     ReleasableWork work;
     coordinator.ScheduleSegmentRemuxForTest(transient, dir / L"seg.mp4", QString(), work.Body(true));
     work.WaitStarted();
-    EXPECT_EQ(coordinator.PendingRemuxReserveBytesForTest(), kBytes);
+    EXPECT_EQ(coordinator.RemuxReserveBytesForTest(), kBytes);
 
     work.Release();
     // The file is left in place on purpose: the point is that a COMPLETED job
     // stops being reserved for, whether or not its artefact is still on disk.
-    ASSERT_TRUE(ReapUntil(coordinator, [&] { return coordinator.PendingRemuxReserveBytesForTest() == 0u; }));
+    ASSERT_TRUE(ReapUntil(coordinator, [&] { return coordinator.RemuxReserveBytesForTest() == 0u; }));
 
     std::error_code ec;
     std::filesystem::remove_all(dir, ec);
@@ -629,7 +1119,7 @@ TEST_F(Mp4SplitRemuxTest, FailedRemuxRetainedMkvIsNotReservedForever) {
 
     ASSERT_TRUE(ReapUntil(coordinator, [&] { return coordinator.SegmentRemuxJobCountForTest() == 0u; }));
     EXPECT_TRUE(std::filesystem::exists(transient)) << "the retained artefact must survive a failed remux";
-    EXPECT_EQ(coordinator.PendingRemuxReserveBytesForTest(), 0u);
+    EXPECT_EQ(coordinator.RemuxReserveBytesForTest(), 0u);
 
     std::error_code ec;
     std::filesystem::remove_all(dir, ec);

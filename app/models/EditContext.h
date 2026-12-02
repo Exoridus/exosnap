@@ -20,6 +20,12 @@
 namespace exosnap {
 
 struct EditContext {
+    struct Segment {
+        QString path;
+        double duration_seconds = 0;
+        bool succeeded = true;
+    };
+    std::vector<Segment> segments;
     // File metadata (from the completed recording result)
     QString output_path;     // final output (MP4 or MKV)
     QString mkv_master_path; // edit master (MKV); same as output for MKV recordings
@@ -44,6 +50,7 @@ struct EditContext {
     // markers proportionally on the Edit timeline; unknown duration renders an
     // inert timeline (no handles, playhead, or markers).
     double duration_seconds = 0.0;
+    bool delivery_pending = false;
 };
 
 } // namespace exosnap

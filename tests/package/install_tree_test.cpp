@@ -95,6 +95,13 @@ TEST_F(InstallTreeTest, ExosnapExeExists) {
     EXPECT_TRUE(file_exists(_root, "exosnap.exe")) << "Missing exosnap.exe in install tree";
 }
 
+TEST_F(InstallTreeTest, SdlRuntimeReplacesGameInput) {
+    SKIP_IF_NO_TREE();
+    EXPECT_TRUE(file_exists(_root, "SDL3.dll"));
+    EXPECT_FALSE(file_exists(_root, "GameInputRedist.dll"));
+    EXPECT_FALSE(file_exists(_root, "GameInputRawInputProxy.exe"));
+}
+
 TEST_F(InstallTreeTest, QtConfAtRoot) {
     SKIP_IF_NO_TREE();
     EXPECT_TRUE(file_exists(_root, "qt.conf")) << "Missing qt.conf next to the executable (flat deploy layout)";
@@ -105,6 +112,7 @@ TEST_F(InstallTreeTest, QtRuntimeDllsPresentAtRoot) {
     EXPECT_TRUE(file_exists(_root, "Qt6Core.dll")) << "Missing Qt6Core.dll next to the executable";
     EXPECT_TRUE(file_exists(_root, "Qt6Gui.dll")) << "Missing Qt6Gui.dll next to the executable";
     EXPECT_TRUE(file_exists(_root, "Qt6Widgets.dll")) << "Missing Qt6Widgets.dll next to the executable";
+    EXPECT_TRUE(file_exists(_root, "Qt6Xml.dll")) << "Missing Qt6Xml.dll next to the executable";
 }
 
 TEST_F(InstallTreeTest, QtPluginsDirExists) {
@@ -160,6 +168,12 @@ TEST_F(InstallTreeTest, AllExpectedLicensesPresent) {
         "licenses/presentmon.txt",
         "licenses/miniz.txt",
         "licenses/monocypher.txt",
+        "licenses/sdl3.txt",
+        "licenses/gamepad-artwork.txt",
+        "licenses/gamepad-al2009man.txt",
+        "licenses/gamepad-al2009man-notice.txt",
+        "licenses/controller-models-larf.txt",
+        "licenses/controller-models-3dco-plus.txt",
     };
     for (const auto& lic : expected) {
         EXPECT_TRUE(file_exists(_root, lic)) << "Missing license: " << lic;

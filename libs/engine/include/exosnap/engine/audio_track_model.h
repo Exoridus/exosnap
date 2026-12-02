@@ -1,11 +1,20 @@
 #pragma once
 
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <string>
 #include <vector>
 
 namespace exosnap::engine {
+
+enum class MicChannelMode {
+    Auto,
+    PreserveStereo,
+    MonoMix,
+    LeftToStereo,
+    RightToStereo,
+};
 
 enum class AudioSourceKind {
     App,
@@ -65,6 +74,7 @@ struct AudioSourceRow {
     float gain_db = 0.0f;
     // When true, this source contributes silence (GainDbToLinear returns 0).
     bool muted = false;
+    bool operator==(const AudioSourceRow&) const = default;
 };
 
 struct ResolvedAudioTrack {

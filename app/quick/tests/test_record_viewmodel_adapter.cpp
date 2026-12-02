@@ -1,14 +1,82 @@
 #include "RecordViewModelAdapter.h"
-#include "RecordWebcamFrameProvider.h"
 
 #include "viewmodels/RecordViewModel.h"
 
+#include <QCoreApplication>
+#include <QTranslator>
 #include <gtest/gtest.h>
 
+#include <memory>
 #include <string>
 
 namespace exosnap::quick {
 namespace {
+
+void SeedWindowIdentities(RecordViewModelAdapter& adapter, const RecordViewModel& source) {
+    QHash<quintptr, QString> identities;
+    QHash<quintptr, QString> applications;
+    for (const auto& target : source.targets) {
+        if (target.kind != engine::CaptureTarget::Kind::Window)
+            continue;
+        identities.insert(target.native_id, QStringLiteral("window:%1").arg(target.native_id));
+        applications.insert(target.native_id, QStringLiteral("application:%1").arg(target.native_id));
+    }
+    adapter.setWindowIdentities(std::move(identities), std::move(applications));
+    adapter.synchronize();
+}
+TEST(RecordViewModelAdapterTest, SourceKindIgnoresTranslatedDisplayLabels) {
+    int argc = 1;
+    char name[] = "source_kind_translation";
+    char* argv[] = {name, nullptr};
+    std::unique_ptr<QCoreApplication> application;
+    if (!QCoreApplication::instance())
+        application = std::make_unique<QCoreApplication>(argc, argv);
+    class SourceTranslator : public QTranslator {
+      public:
+        QString windowText;
+        QString regionText;
+        bool isEmpty() const override {
+            return false;
+        }
+        QString translate(const char* context, const char* source, const char*, int) const override {
+            if (std::string(context) == "RecordViewModelAdapter") {
+                if (std::string(source) == "WINDOW")
+                    return windowText;
+                if (std::string(source) == "REGION")
+                    return regionText;
+            }
+            return {};
+        }
+    } translator;
+    RecordViewModel source;
+    engine::CaptureTarget window{};
+    window.kind = engine::CaptureTarget::Kind::Window;
+    source.targets.push_back(window);
+    source.selected_target_index = 0;
+    RecordViewModelAdapter adapter(&source);
+    ASSERT_TRUE(QCoreApplication::installTranslator(&translator));
+    for (const auto& labels :
+         {std::pair{QStringLiteral("WINDOW"), QStringLiteral("REGION")},
+          std::pair{QStringLiteral("FENSTER"), QStringLiteral("BEREICH")},
+          std::pair{QStringLiteral("[Pseudo translated window]"), QStringLiteral("[Pseudo translated region]")}}) {
+        translator.windowText = labels.first;
+        translator.regionText = labels.second;
+        source.capture_mode = CaptureMode::Window;
+        adapter.synchronize();
+        EXPECT_EQ(adapter.sourceKindText(), labels.first);
+        EXPECT_EQ(adapter.sourceKind(), RecordViewModelAdapter::WindowSource);
+        source.capture_mode = CaptureMode::Region;
+        adapter.synchronize();
+        EXPECT_EQ(adapter.sourceKindText(), labels.second);
+        EXPECT_EQ(adapter.sourceKind(), RecordViewModelAdapter::RegionSource);
+        source.capture_mode = CaptureMode::Monitor;
+        source.targets.front().kind = engine::CaptureTarget::Kind::Monitor;
+        adapter.synchronize();
+        EXPECT_EQ(adapter.sourceKind(), RecordViewModelAdapter::DisplaySource);
+        source.targets.front().kind = engine::CaptureTarget::Kind::Window;
+    }
+    QCoreApplication::removeTranslator(&translator);
+}
 
 TEST(RecordViewModelAdapterTest, CopiesRepresentativeStateAtConstruction) {
     RecordViewModel source;
@@ -18,6 +86,7 @@ TEST(RecordViewModelAdapterTest, CopiesRepresentativeStateAtConstruction) {
     source.live_stats_available = true;
 
     RecordViewModelAdapter adapter(&source);
+    SeedWindowIdentities(adapter, source);
 
     EXPECT_EQ(adapter.stateText(), QStringLiteral("No source"));
     EXPECT_EQ(adapter.elapsedText(), QStringLiteral("00:01:23"));
@@ -28,6 +97,7 @@ TEST(RecordViewModelAdapterTest, CopiesRepresentativeStateAtConstruction) {
 TEST(RecordViewModelAdapterTest, SynchronizeEmitsOnlyForChangedProperties) {
     RecordViewModel source;
     RecordViewModelAdapter adapter(&source);
+    SeedWindowIdentities(adapter, source);
 
     int state_changes = 0;
     int elapsed_changes = 0;
@@ -65,6 +135,7 @@ TEST(RecordViewModelAdapterTest, ASyncThatMovesNothingDoesNotInvalidateTheBroadS
     RecordViewModel source;
     source.state_text = L"Ready";
     RecordViewModelAdapter adapter(&source);
+    SeedWindowIdentities(adapter, source);
 
     int broad_changes = 0;
     QObject::connect(&adapter, &RecordViewModelAdapter::changed, [&broad_changes]() { ++broad_changes; });
@@ -83,6 +154,7 @@ TEST(RecordViewModelAdapterTest, LiveStatsAloneDoNotInvalidateTheBroadSignal) {
     source.live_stats_available = true;
     source.elapsed_text = L"0:01";
     RecordViewModelAdapter adapter(&source);
+    SeedWindowIdentities(adapter, source);
 
     int broad_changes = 0;
     QObject::connect(&adapter, &RecordViewModelAdapter::changed, [&broad_changes]() { ++broad_changes; });
@@ -102,6 +174,7 @@ TEST(RecordViewModelAdapterTest, AStateChangeStillInvalidatesTheBroadSignalExact
     RecordViewModel source;
     source.SetState(UiRecordingState::Ready);
     RecordViewModelAdapter adapter(&source);
+    SeedWindowIdentities(adapter, source);
 
     int broad_changes = 0;
     QObject::connect(&adapter, &RecordViewModelAdapter::changed, [&broad_changes]() { ++broad_changes; });
@@ -116,6 +189,29 @@ TEST(RecordViewModelAdapterTest, AStateChangeStillInvalidatesTheBroadSignalExact
     EXPECT_EQ(broad_changes, 1);
 }
 
+TEST(RecordViewModelAdapterTest, FinalizedEditMasterActionOnlySignalsWhenAvailable) {
+    RecordViewModelAdapter adapter;
+    int changes = 0;
+    int requests = 0;
+    QObject::connect(&adapter, &RecordViewModelAdapter::changed, [&] { ++changes; });
+    QObject::connect(&adapter, &RecordViewModelAdapter::editMasterRequested, [&] { ++requests; });
+
+    adapter.requestEditMaster();
+    EXPECT_EQ(requests, 0);
+    adapter.setPendingEditMasterAvailable(true);
+    EXPECT_TRUE(adapter.pendingEditMasterAvailable());
+    EXPECT_EQ(changes, 1);
+    adapter.setPendingEditMasterAvailable(true);
+    EXPECT_EQ(changes, 1);
+    adapter.requestEditMaster();
+    EXPECT_EQ(requests, 1);
+    adapter.setPendingEditMasterAvailable(false);
+    EXPECT_FALSE(adapter.pendingEditMasterAvailable());
+    EXPECT_EQ(changes, 2);
+    adapter.requestEditMaster();
+    EXPECT_EQ(requests, 1);
+}
+
 // The three option lists are the expensive half: a QVariantMap of three QStrings
 // per monitor and per eligible window, each label parsed out of the target.
 TEST(RecordViewModelAdapterTest, TargetOptionsAreRebuiltOnlyWhenTheTargetVectorIsReplaced) {
@@ -125,6 +221,7 @@ TEST(RecordViewModelAdapterTest, TargetOptionsAreRebuiltOnlyWhenTheTargetVectorI
     };
     source.selected_target_index = 0;
     RecordViewModelAdapter adapter(&source);
+    SeedWindowIdentities(adapter, source);
     ASSERT_EQ(adapter.targetOptions().size(), 1);
 
     int option_changes = 0;
@@ -177,6 +274,7 @@ TEST(RecordViewModelAdapterTest, DetachingSourceClearsTheBoundarySnapshot) {
     source.output_size_text = L"128.0 MB";
     source.live_stats_available = true;
     RecordViewModelAdapter adapter(&source);
+    SeedWindowIdentities(adapter, source);
 
     adapter.setSource(nullptr);
 
@@ -195,6 +293,7 @@ TEST(RecordViewModelAdapterTest, SourceSelectionIsClosedForEveryInFlightState) {
     source.targets.push_back({exosnap::engine::CaptureTarget::Kind::Monitor, 1, "Display 1: 1920x1080 at (0, 0)"});
     source.selected_target_index = 0;
     RecordViewModelAdapter adapter(&source);
+    SeedWindowIdentities(adapter, source);
 
     // The capture is committed, or an overlay owns the picking.
     for (UiRecordingState state : {UiRecordingState::Countdown, UiRecordingState::Preparing,
@@ -232,6 +331,7 @@ TEST(RecordViewModelAdapterTest, MapsRecordingStateActionsAndTone) {
     source.targets.push_back({exosnap::engine::CaptureTarget::Kind::Monitor, 1, "Display 1: 1920x1080 at (0, 0)"});
     source.selected_target_index = 0;
     RecordViewModelAdapter adapter(&source);
+    SeedWindowIdentities(adapter, source);
 
     source.SetState(UiRecordingState::Ready);
     adapter.synchronize();
@@ -273,6 +373,7 @@ TEST(RecordViewModelAdapterTest, NormalStatesNeverReportTheWarningTone) {
     source.targets.push_back({exosnap::engine::CaptureTarget::Kind::Monitor, 1, "Display 1: 1920x1080 at (0, 0)"});
     source.selected_target_index = 0;
     RecordViewModelAdapter adapter(&source);
+    SeedWindowIdentities(adapter, source);
 
     for (const auto state : {UiRecordingState::Ready, UiRecordingState::Countdown, UiRecordingState::Preparing,
                              UiRecordingState::Recording, UiRecordingState::Paused, UiRecordingState::Stopping,
@@ -286,6 +387,7 @@ TEST(RecordViewModelAdapterTest, NormalStatesNeverReportTheWarningTone) {
 TEST(RecordViewModelAdapterTest, MapsBlockedAndFailedStatesTextually) {
     RecordViewModel source;
     RecordViewModelAdapter adapter(&source);
+    SeedWindowIdentities(adapter, source);
 
     source.SetState(UiRecordingState::Blocked);
     source.capability_status_text = L"No supported hardware encoder";
@@ -301,6 +403,73 @@ TEST(RecordViewModelAdapterTest, MapsBlockedAndFailedStatesTextually) {
     EXPECT_EQ(adapter.stateTone(), QStringLiteral("error"));
 }
 
+// A successful Completed result keeps its engine state and its recording, but
+// the transport projection is the idle one: Record is available, the readout
+// says Ready and the clock is not left showing the finished take.
+TEST(RecordViewModelAdapterTest, SuccessfulCompletedProjectsTheIdleTransport) {
+    RecordViewModel source;
+    source.targets.push_back({exosnap::engine::CaptureTarget::Kind::Monitor, 1, "Display 1: 1920x1080 at (0, 0)"});
+    source.selected_target_index = 0;
+    RecordViewModelAdapter adapter(&source);
+    SeedWindowIdentities(adapter, source);
+
+    CompletedRecording recording;
+    recording.succeeded = true;
+    recording.file_path = QStringLiteral("C:/Videos/take.mkv");
+    recording.display_name = QStringLiteral("take.mkv");
+    recording.duration_seconds = 83.0;
+    source.current_completed_recording = recording;
+    source.AddToRecentRecordings(recording);
+    source.last_succeeded = true;
+    source.elapsed_text = L"1:23";
+    source.SetState(UiRecordingState::Completed);
+    adapter.setPreviewFrameReady(true);
+    adapter.synchronize();
+
+    EXPECT_EQ(adapter.state(), static_cast<int>(UiRecordingState::Completed));
+    EXPECT_TRUE(source.HasCompletedRecording());
+    EXPECT_FALSE(adapter.failed());
+    EXPECT_TRUE(adapter.canStart());
+    EXPECT_TRUE(adapter.canSelectSource());
+    EXPECT_TRUE(adapter.captureFrameEnabled());
+    EXPECT_TRUE(adapter.webcamOverlayEditable());
+    EXPECT_EQ(adapter.stateText(), QStringLiteral("Ready"));
+    EXPECT_EQ(adapter.stateTone(), QStringLiteral("neutral"));
+    EXPECT_EQ(adapter.elapsedText(), QStringLiteral("00:00:00"));
+    ASSERT_EQ(adapter.recentRecordingOptions().size(), 1);
+    EXPECT_EQ(adapter.recentRecordingOptions().constFirst().toMap().value(QStringLiteral("path")).toString(),
+              recording.file_path);
+
+    // The next recording starts from Completed without any dismissal step.
+    source.SetState(UiRecordingState::Recording);
+    adapter.synchronize();
+    EXPECT_TRUE(adapter.recording());
+    EXPECT_EQ(adapter.stateText(), QStringLiteral("Recording"));
+    EXPECT_EQ(adapter.elapsedText(), QStringLiteral("00:01:23"));
+}
+
+// A failure is not folded into the idle projection: it keeps its own readout,
+// the error tone and the run's clock until it is dismissed.
+TEST(RecordViewModelAdapterTest, FailedResultStaysDistinctFromTheIdleTransport) {
+    RecordViewModel source;
+    source.targets.push_back({exosnap::engine::CaptureTarget::Kind::Monitor, 1, "Display 1: 1920x1080 at (0, 0)"});
+    source.selected_target_index = 0;
+    RecordViewModelAdapter adapter(&source);
+    SeedWindowIdentities(adapter, source);
+
+    source.last_succeeded = false;
+    source.elapsed_text = L"0:42";
+    source.SetState(UiRecordingState::Failed);
+    adapter.setPreviewFrameReady(true);
+    adapter.synchronize();
+
+    EXPECT_TRUE(adapter.failed());
+    EXPECT_FALSE(adapter.captureFrameEnabled());
+    EXPECT_EQ(adapter.stateText(), QStringLiteral("Failed"));
+    EXPECT_EQ(adapter.stateTone(), QStringLiteral("error"));
+    EXPECT_EQ(adapter.elapsedText(), QStringLiteral("00:00:42"));
+}
+
 TEST(RecordViewModelAdapterTest, BuildsTypedDisplayAndWindowTargetOptions) {
     RecordViewModel source;
     source.targets = {
@@ -310,6 +479,7 @@ TEST(RecordViewModelAdapterTest, BuildsTypedDisplayAndWindowTargetOptions) {
     source.selected_target_index = 1;
     source.capture_mode = CaptureMode::Window;
     RecordViewModelAdapter adapter(&source);
+    SeedWindowIdentities(adapter, source);
 
     ASSERT_EQ(adapter.targetOptions().size(), 2);
     EXPECT_EQ(adapter.targetOptions().at(0).toMap().value(QStringLiteral("kind")).toString(),
@@ -328,6 +498,7 @@ TEST(RecordViewModelAdapterTest, PickerRowsExposeStableIdentityPresentationAndSe
     source.selected_target_index = 1;
     source.capture_mode = CaptureMode::Window;
     RecordViewModelAdapter adapter(&source);
+    SeedWindowIdentities(adapter, source);
 
     ASSERT_EQ(adapter.targetCount(), 2);
     const QVariantMap display = adapter.targetOptions().at(0).toMap();
@@ -355,6 +526,7 @@ TEST(RecordViewModelAdapterTest, PickerFilterMatchesKindAndResolvedLabel) {
         {exosnap::engine::CaptureTarget::Kind::Window, 74, "Task Manager"},
     };
     RecordViewModelAdapter adapter(&source);
+    SeedWindowIdentities(adapter, source);
 
     const QVariantList matches = adapter.filteredTargetOptions(QStringLiteral("window"), QStringLiteral("claude"));
 
@@ -369,6 +541,7 @@ TEST(RecordViewModelAdapterTest, CachedStillSurvivesRefreshAndOtherTargetsKeepAP
         {exosnap::engine::CaptureTarget::Kind::Window, 74, "Task Manager"},
     };
     RecordViewModelAdapter adapter(&source);
+    SeedWindowIdentities(adapter, source);
     int list_changes = 0;
     QObject::connect(&adapter, &RecordViewModelAdapter::targetOptionsChanged, [&list_changes]() { ++list_changes; });
     adapter.setTargetStill(QStringLiteral("window:73"), QStringLiteral("image://capture-target/window-73/1"));
@@ -393,6 +566,7 @@ TEST(RecordViewModelAdapterTest, VisibleIdentitiesAreForwardedOnceInLayoutOrder)
         {exosnap::engine::CaptureTarget::Kind::Window, 73, "Claude Design - Brave"},
     };
     RecordViewModelAdapter adapter(&source);
+    SeedWindowIdentities(adapter, source);
     QList<QStringList> published;
     QObject::connect(&adapter, &RecordViewModelAdapter::visibleTargetIdentitiesChanged,
                      [&published](const QStringList& identities) { published.push_back(identities); });
@@ -416,6 +590,7 @@ TEST(RecordViewModelAdapterTest, AnUnavailableTargetKeepsItsStillAndGoesStale) {
         {exosnap::engine::CaptureTarget::Kind::Window, 74, "Task Manager"},
     };
     RecordViewModelAdapter adapter(&source);
+    SeedWindowIdentities(adapter, source);
     adapter.setTargetStill(QStringLiteral("window:73"), QStringLiteral("image://capture-target/window-73/1"));
 
     adapter.setTargetStillUnavailable(QStringLiteral("window:73"));
@@ -442,6 +617,7 @@ TEST(RecordViewModelAdapterTest, AnUnavailableTargetKeepsItsStillAndGoesStale) {
 TEST(RecordViewModelAdapterTest, RegionPresetsLeadWithDrawCustomAndCoverTheNamedRatios) {
     RecordViewModel source;
     RecordViewModelAdapter adapter(&source);
+    SeedWindowIdentities(adapter, source);
 
     const QVariantList presets = adapter.regionPresetOptions();
 
@@ -470,6 +646,7 @@ TEST(RecordViewModelAdapterTest, RegionEditingLocksOnlyWhileTheCaptureIsLive) {
     source.targets.push_back({exosnap::engine::CaptureTarget::Kind::Monitor, 1, "Display 1: 1920x1080 at (0, 0)"});
     source.selected_target_index = 0;
     RecordViewModelAdapter adapter(&source);
+    SeedWindowIdentities(adapter, source);
 
     // The rectangle is the thing the user is still composing, so every state
     // before the capture itself is live leaves it editable -- including the
@@ -500,6 +677,7 @@ TEST(RecordViewModelAdapterTest, ResumeIsOfferedForAnArmedRecoverySession) {
     source.targets.push_back({exosnap::engine::CaptureTarget::Kind::Monitor, 1, "Display 1: 1920x1080 at (0, 0)"});
     source.selected_target_index = 0;
     RecordViewModelAdapter adapter(&source);
+    SeedWindowIdentities(adapter, source);
 
     source.SetState(UiRecordingState::ArmedFromRecovery);
     adapter.synchronize();
@@ -519,6 +697,7 @@ TEST(RecordViewModelAdapterTest, DisplayRowsCarryTheResolvedRegionLabel) {
         {exosnap::engine::CaptureTarget::Kind::Window, 73, "Claude Design - Brave"},
     };
     RecordViewModelAdapter adapter(&source);
+    SeedWindowIdentities(adapter, source);
 
     const QVariantMap display = adapter.targetOptions().at(0).toMap();
     const QVariantMap window = adapter.targetOptions().at(1).toMap();
@@ -529,6 +708,7 @@ TEST(RecordViewModelAdapterTest, DisplayRowsCarryTheResolvedRegionLabel) {
 TEST(RecordViewModelAdapterTest, RegionPresetRequestRoutesThroughTheNarrowSignal) {
     RecordViewModel source;
     RecordViewModelAdapter adapter(&source);
+    SeedWindowIdentities(adapter, source);
     QString requested;
     QObject::connect(&adapter, &RecordViewModelAdapter::regionPresetRequested,
                      [&requested](const QString& key) { requested = key; });
@@ -543,6 +723,7 @@ TEST(RecordViewModelAdapterTest, DisappearedSelectionRemainsNamedButUnresolved) 
     source.targets = {{exosnap::engine::CaptureTarget::Kind::Window, 73, "Claude Design - Brave"}};
     source.selected_target_index = 0;
     RecordViewModelAdapter adapter(&source);
+    SeedWindowIdentities(adapter, source);
     ASSERT_EQ(adapter.selectedTargetIdentity(), QStringLiteral("window:73"));
 
     source.targets.clear();
@@ -562,6 +743,7 @@ TEST(RecordViewModelAdapterTest, RegionSelectionBlocksStartAndNormalizesCrop) {
     source.capture_mode = CaptureMode::Region;
     source.SetState(UiRecordingState::Ready);
     RecordViewModelAdapter adapter(&source);
+    SeedWindowIdentities(adapter, source);
 
     adapter.setRegionState(QRectF(-0.2, 0.1, 0.8, 1.2), true);
     EXPECT_TRUE(adapter.regionSelectionNeeded());
@@ -585,6 +767,7 @@ TEST(RecordViewModelAdapterTest, MapsAudioAndDeviceAvailabilityWithoutResolvingP
         {exosnap::engine::AudioSourceKind::Mic, true, false},
     };
     RecordViewModelAdapter adapter(&source);
+    SeedWindowIdentities(adapter, source);
     adapter.setDeviceState(false, true, true, QStringLiteral("Device is busy"));
 
     EXPECT_TRUE(adapter.systemAudioEnabled());
@@ -598,41 +781,10 @@ TEST(RecordViewModelAdapterTest, MapsAudioAndDeviceAvailabilityWithoutResolvingP
     EXPECT_EQ(adapter.webcamErrorText(), QStringLiteral("Device is busy"));
 }
 
-TEST(RecordWebcamFrameProviderTest, AppliesConfiguredChromaAtRequestedPreviewSize) {
-    RecordWebcamFrameProvider provider;
-    QImage green(2, 2, QImage::Format_RGBA8888);
-    green.fill(QColor(0, 255, 0));
-    provider.submitFrame(green);
-    provider.setChromaKey(true, 0, 255, 0, 0.01f, 0.01f, 0.0f);
-
-    QSize source_size;
-    const QImage keyed = provider.requestImage(QStringLiteral("frame"), &source_size, QSize(1, 1));
-    ASSERT_EQ(keyed.size(), QSize(1, 1));
-    EXPECT_EQ(source_size, QSize(2, 2));
-    EXPECT_EQ(keyed.pixelColor(0, 0).alpha(), 0);
-
-    QImage red(2, 2, QImage::Format_RGBA8888);
-    red.fill(QColor(255, 0, 0));
-    provider.submitFrame(red);
-    const QImage foreground = provider.requestImage(QStringLiteral("frame"), nullptr, QSize(1, 1));
-    EXPECT_EQ(foreground.pixelColor(0, 0).alpha(), 255);
-}
-
-TEST(RecordWebcamFrameProviderTest, NeverUpscalesProviderWorkPastSourceResolution) {
-    RecordWebcamFrameProvider provider;
-    QImage frame(320, 180, QImage::Format_RGBA8888);
-    frame.fill(Qt::red);
-    provider.submitFrame(frame);
-
-    QSize source_size;
-    const QImage requested = provider.requestImage(QStringLiteral("frame"), &source_size, QSize(1920, 1080));
-    EXPECT_EQ(source_size, QSize(320, 180));
-    EXPECT_EQ(requested.size(), QSize(320, 180));
-}
-
 TEST(RecordViewModelAdapterTest, ClampsMetersAndGatesSessionActions) {
     RecordViewModel source;
     RecordViewModelAdapter adapter(&source);
+    SeedWindowIdentities(adapter, source);
     adapter.setMeters(-0.5, 0.4, 1.5);
     EXPECT_DOUBLE_EQ(adapter.systemMeter(), 0.0);
     EXPECT_DOUBLE_EQ(adapter.appMeter(), 0.4);
@@ -662,6 +814,7 @@ TEST(RecordViewModelAdapterTest, FormatsLiveDiagnosticsAtAdapterCadence) {
     source.av_drift_available = true;
     source.av_drift_ms = -4.6;
     RecordViewModelAdapter adapter(&source);
+    SeedWindowIdentities(adapter, source);
 
     EXPECT_EQ(adapter.bitrateText(), QStringLiteral("10.0 Mb/s"));
     EXPECT_EQ(adapter.droppedFramesText(), QStringLiteral("3"));
@@ -670,7 +823,9 @@ TEST(RecordViewModelAdapterTest, FormatsLiveDiagnosticsAtAdapterCadence) {
 
 TEST(RecordViewModelAdapterTest, RoutesNarrowCommandsWithoutServiceExposure) {
     RecordViewModel source;
+    source.SetState(UiRecordingState::Ready);
     RecordViewModelAdapter adapter(&source);
+    SeedWindowIdentities(adapter, source);
     int starts = 0;
     int selected_index = -1;
     int selected_mode = -1;
@@ -744,6 +899,7 @@ TEST(RecordViewModelAdapterTest, SourceButtonStatesPreserveSelectedIdentity) {
     RecordViewModel source;
     source.selected_target_index = -1;
     RecordViewModelAdapter adapter(&source);
+    SeedWindowIdentities(adapter, source);
     EXPECT_EQ(adapter.sourceButtonText(), QStringLiteral("Select source"));
     source.targets = {{exosnap::engine::CaptureTarget::Kind::Monitor, 1, "Display 1: 2560x1440 at (0, 0)"},
                       {exosnap::engine::CaptureTarget::Kind::Window, 2, "Google Chrome"}};
@@ -767,6 +923,7 @@ TEST(RecordViewModelAdapterTest, SourceButtonStatesPreserveSelectedIdentity) {
 TEST(RecordViewModelAdapterTest, ConfidenceIndicatorsRemainDecorativeAndIntentionalOffIsNeutral) {
     RecordViewModel source;
     RecordViewModelAdapter adapter(&source);
+    SeedWindowIdentities(adapter, source);
     const auto indicators = adapter.confidenceIndicators();
     ASSERT_EQ(indicators.size(), 3);
     for (const auto& indicator : indicators) {
@@ -777,6 +934,63 @@ TEST(RecordViewModelAdapterTest, ConfidenceIndicatorsRemainDecorativeAndIntentio
     }
 }
 
+TEST(RecordViewModelAdapterTest, HiddenRulesDeduplicateCountsAndDropStillDemandWithoutRetargeting) {
+    RecordViewModel source;
+    source.state = UiRecordingState::Ready;
+    source.targets = {{engine::CaptureTarget::Kind::Window, 42, "Document - Editor"},
+                      {engine::CaptureTarget::Kind::Window, 43, "Document - Editor"}};
+    source.selected_target_index = 0;
+    source.capture_mode = CaptureMode::Window;
+    RecordViewModelAdapter adapter(&source);
+    adapter.setWindowIdentities({{42, QStringLiteral("window:42:10:20:1")}, {43, QStringLiteral("window:43:10:20:1")}},
+                                {{42, QStringLiteral("editor")}, {43, QStringLiteral("editor")}});
+    adapter.synchronize();
+    QStringList demanded;
+    QObject::connect(&adapter, &RecordViewModelAdapter::visibleTargetIdentitiesChanged,
+                     [&demanded](const auto& identities) { demanded = identities; });
+    adapter.setVisibleTargetIdentities({QStringLiteral("window:42:10:20:1"), QStringLiteral("window:43:10:20:1")});
+    adapter.hideWindowInstance(QStringLiteral("window:42:10:20:1"));
+    EXPECT_EQ(adapter.hiddenWindowCount(), 1);
+    EXPECT_EQ(demanded, QStringList{QStringLiteral("window:43:10:20:1")});
+    EXPECT_EQ(source.selected_target_index, 0);
+    EXPECT_TRUE(adapter.selectedTargetAvailable());
+    adapter.addTitleRule(QStringLiteral("window:42:10:20:1"), QStringLiteral("Document"), QStringLiteral("contains"),
+                         false, false);
+    EXPECT_EQ(adapter.hiddenWindowCount(), 2);
+    EXPECT_EQ(adapter.windowSearchMatchCount(QStringLiteral("absent")), 0);
+    EXPECT_EQ(adapter.hiddenWindowCount(), 2);
+    EXPECT_TRUE(demanded.empty());
+    adapter.setShowHiddenWindows(true);
+    EXPECT_TRUE(demanded.empty());
+    adapter.setVisibleTargetIdentities({QStringLiteral("window:43:10:20:1")});
+    EXPECT_EQ(demanded, QStringList{QStringLiteral("window:43:10:20:1")});
+}
+TEST(RecordViewModelAdapterTest, ConfirmationRejectsUnwitnessedTargetAndUsesFreshCallback) {
+    RecordViewModel source;
+    source.state = UiRecordingState::Ready;
+    source.targets = {{engine::CaptureTarget::Kind::Window, 42, "Document"}};
+    RecordViewModelAdapter adapter(&source);
+    EXPECT_TRUE(adapter.targetOptions().front().toMap().value(QStringLiteral("identity")).toString().isEmpty());
+    EXPECT_FALSE(adapter.confirmTarget(QStringLiteral("window:42"), 1));
+    const QString original = QStringLiteral("window:42:10:20:1");
+    adapter.setWindowIdentities({{42, original}}, {{42, QStringLiteral("editor")}});
+    adapter.synchronize();
+    QString fresh = original;
+    int confirmations = 0;
+    adapter.setTargetConfirmation([&](const QString& identity, int mode) {
+        if (identity != fresh || mode != 1)
+            return false;
+        ++confirmations;
+        return true;
+    });
+    EXPECT_TRUE(adapter.confirmTarget(original, 1));
+    fresh = QStringLiteral("window:42:10:20:2");
+    EXPECT_FALSE(adapter.confirmTarget(original, 1));
+    EXPECT_EQ(confirmations, 1);
+    source.state = UiRecordingState::Recording;
+    adapter.synchronize();
+    EXPECT_FALSE(adapter.confirmTarget(fresh, 1));
+}
 } // namespace
 } // namespace exosnap::quick
 
@@ -788,6 +1002,7 @@ TEST(SourceConfidencePolicy, ExpectedLossAndIntentionalMuteRemainDistinct) {
     source.audio_ui_state.source_rows = {{engine::AudioSourceKind::Sys, true, false},
                                          {engine::AudioSourceKind::Mic, true, false}};
     RecordViewModelAdapter adapter(&source);
+    SeedWindowIdentities(adapter, source);
     adapter.setDeviceState(true, true, true);
     EXPECT_EQ(adapter.confidenceIndicators()[0].toMap().value("tone").toString(), "success");
     adapter.setAudioSourceHealth(engine::AudioSourceKindBit(engine::AudioSourceKind::Mic));
@@ -798,4 +1013,37 @@ TEST(SourceConfidencePolicy, ExpectedLossAndIntentionalMuteRemainDistinct) {
     EXPECT_EQ(adapter.confidenceIndicators()[2].toMap().value("tone").toString(), "error");
     adapter.setDeviceState(true, false, false, QStringLiteral("Camera unavailable"));
     EXPECT_EQ(adapter.confidenceIndicators()[2].toMap().value("tone").toString(), "neutral");
+}
+
+TEST(RecordViewModelAdapterTest, ReadOnlyOrUnboundVisualPresentationRejectsOverlayCommands) {
+    using namespace exosnap;
+    using quick::RecordViewModelAdapter;
+    RecordViewModel source;
+    source.SetState(UiRecordingState::Ready);
+    RecordViewModelAdapter adapter(&source);
+    int rectangles = 0;
+    int visibility = 0;
+    QObject::connect(&adapter, &RecordViewModelAdapter::webcamOverlayRectRequested,
+                     [&](const QRectF&) { ++rectangles; });
+    QObject::connect(&adapter, &RecordViewModelAdapter::webcamOutputVisibleRequested, [&](bool) { ++visibility; });
+    adapter.setWebcamPresentation({0.1, 0.2, 0.25, 0.25}, false, 1.0, true, false);
+    EXPECT_FALSE(adapter.webcamOverlayEditable());
+    adapter.requestWebcamOverlayRect({0.2, 0.3, 0.25, 0.25});
+    adapter.requestWebcamOutputVisible(false);
+    EXPECT_EQ(rectangles, 0);
+    EXPECT_EQ(visibility, 0);
+
+    adapter.setWebcamPresentation({0.1, 0.2, 0.25, 0.25}, false, 1.0, true, true);
+    EXPECT_TRUE(adapter.webcamOverlayEditable());
+    adapter.requestWebcamOverlayRect({0.2, 0.3, 0.25, 0.25});
+    adapter.requestWebcamOutputVisible(false);
+    EXPECT_EQ(rectangles, 1);
+    EXPECT_EQ(visibility, 1);
+
+    source.SetState(UiRecordingState::Stopping);
+    EXPECT_FALSE(adapter.webcamOverlayEditable());
+    adapter.requestWebcamOverlayRect({0.2, 0.3, 0.25, 0.25});
+    adapter.requestWebcamOutputVisible(false);
+    EXPECT_EQ(rectangles, 1);
+    EXPECT_EQ(visibility, 1);
 }

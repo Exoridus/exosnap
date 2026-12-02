@@ -16,7 +16,9 @@ ExoCard {
         }
         if (target === SettingsAdapter.FrameRate)
             return root.settings.expertMode ? frameRateExpert : frameRateControl;
-        return root.settings.expertMode ? qualityExpert : qualityControl;
+        return root.settings.constantQualityRelevant
+            ? (root.settings.expertMode ? qualityExpert : qualityControl)
+            : (root.settings.expertMode ? rateControlControl : changeQualityMode);
     }
     title: qsTr("Video quality & timing")
 
@@ -31,7 +33,7 @@ Expert mode replaces this ladder with the rate-control mode and ExoSnap's qualit
         // Expert states the same setting twice: the rows below expose the
         // rate-control mode and the CQ value this tier is a name for. Same swap
         // the Frame rate row makes.
-        visible: !root.settings.expertMode
+        visible: !root.settings.expertMode && root.settings.constantQualityRelevant
         Layout.fillWidth: true
 
         ExoSelect {
@@ -46,6 +48,21 @@ Expert mode replaces this ladder with the rate-control mode and ExoSnap's qualit
     }
 
     ExoSettingRow {
+        label: root.settings.rateControlLabel
+        hint: qsTr("Quality is controlled by the video bitrate")
+        stacked: root.stacked
+        visible: !root.settings.expertMode && !root.settings.constantQualityRelevant
+        Layout.fillWidth: true
+
+        ExoButton {
+            id: changeQualityMode
+            text: qsTr("Change in Expert")
+            Layout.fillWidth: true
+            onClicked: root.settings.expertMode = true
+        }
+    }
+
+    ExoSettingRow {
         label: qsTr("Rate control")
         info: qsTr("Constant quality targets a look and lets the bitrate move with the scene. Variable bitrate aims at an average and allows peaks. Constant bitrate holds one rate at all times, which only matters when the file has to fit a fixed budget.")
         stacked: root.stacked
@@ -53,6 +70,7 @@ Expert mode replaces this ladder with the rate-control mode and ExoSnap's qualit
         Layout.fillWidth: true
 
         ExoSelect {
+            id: rateControlControl
             options: root.settings.rateControlOptions
             value: root.settings.rateControl
             enabled: !root.settings.controlsLocked
@@ -69,7 +87,7 @@ Expert mode replaces this ladder with the rate-control mode and ExoSnap's qualit
 Screen content with small text degrades earlier than video does, so the useful range for recording a desktop is narrower than the scale suggests.")
         readout: root.settings.nativeQuantizerHint
         stacked: root.stacked
-        visible: root.settings.expertMode
+        visible: root.settings.expertMode && root.settings.constantQualityRelevant
         Layout.fillWidth: true
 
         ExoNumberField {
@@ -135,21 +153,6 @@ Screen content with small text degrades earlier than video does, so the useful r
     }
 
     ExoSettingRow {
-        label: qsTr("Preview frame rate")
-        hint: qsTr("Off hides framing and camera placement. Recording rate is unchanged.")
-        stacked: root.stacked
-        Layout.fillWidth: true
-
-        ExoSelect {
-            options: root.settings.previewFrameRateOptions
-            value: root.settings.previewFrameRate
-            Layout.fillWidth: true
-            Accessible.name: qsTr("Preview frame rate")
-            onValueActivated: value => root.settings.previewFrameRate = value
-        }
-    }
-
-    ExoSettingRow {
         label: qsTr("Frame timing")
         hint: qsTr("Constant rate · editor-friendly")
         stacked: root.stacked
@@ -208,10 +211,6 @@ Screen content with small text degrades earlier than video does, so the useful r
     // a diagnostic.
     ExoSettingRow {
         label: qsTr("Encoding on")
-        // An adapter name is a long value -- "NVIDIA GeForce RTX 5070 Ti" elides
-        // in the shared slot -- so this row takes the wide one, for the same
-        // reason the resolved output path does.
-        controlWidth: ExoTheme.controlSlotWide
         hint: root.settings.encodeAdapterName.length > 0
               // Short enough to survive the narrower label column this row's
               // wide value slot leaves. "Fixed by" already carries "not a
@@ -221,16 +220,13 @@ Screen content with small text degrades earlier than video does, so the useful r
         stacked: root.stacked
         Layout.fillWidth: true
 
-        // A select that is disabled by contract rather than by state. The answer
-        // is a device name that can be absent, still being probed, or one of
-        // several, and right-aligned bare text had no way to say which of those
-        // it was showing -- "Detecting..." in the same rung as a real adapter
-        // name read as an adapter called Detecting.
-        //
-        // Disabled permanently, and not a door to a future selector: the encoder
-        // opens on the device the capture already opened, so there is nothing
-        // here to choose. Offering the choice would mean offering a combination
-        // the pipeline cannot honour.
+        // A select with exactly the one device the pipeline can use: the encoder
+        // opens on the device the capture already opened. It stays an ordinary,
+        // enabled select rather than a disabled one, so it reads like every other
+        // choice on the page and can grow more entries without changing shape.
+        // The answer can be absent or still being probed, which a select states
+        // through its placeholder instead of bare text that read as a device
+        // called "Detecting".
         ExoSelect {
             options: root.settings.encodeAdapterName.length > 0
                      ? [{
@@ -242,7 +238,6 @@ Screen content with small text degrades earlier than video does, so the useful r
                      : []
             value: root.settings.encodeAdapterName
             placeholderText: qsTr("(detecting…)")
-            enabled: false
             Layout.fillWidth: true
             Accessible.name: qsTr("Encoding on")
         }

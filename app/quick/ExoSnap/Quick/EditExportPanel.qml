@@ -1,271 +1,416 @@
+pragma ComponentBehavior: Bound
 import QtQuick
 import QtQuick.Controls
 import QtQuick.Layouts
+import QtQuick.Dialogs
 
-// Export panel of the Edit rail: an embedded card under the Details card, never
-// a modal over the clip it was started from.
-//
-// Order inside the card is title → status → output rows. The status area is what
-// changes, so it sits where the card is anchored; at the 860×700 minimum window
-// it stays readable and the output rows are what scrolls out of view instead.
-// Nothing above the status moves between states.
-//
-//   Options --(action bar)--> Running --+-- ok --> Done
-//                                       +-- err -> Failed --Retry--> Running
-Rectangle {
+// Export as a context of the right panel. A view of EditExportAdapter only:
+// options, review, job state and result all live there, so closing the panel or
+// switching context never changes the job, and reopening shows it as it is.
+ColumnLayout {
     id: root
-
+    objectName: "editExportPanel"
+    required property EditSessionAdapter session
     required property EditExportAdapter exporter
-    signal chooseAnotherFolderRequested()
+    readonly property int jobState: exporter.state
+    readonly property bool settings: jobState === EditExportAdapter.Options || jobState === EditExportAdapter.Review
+    readonly property bool working: jobState === EditExportAdapter.Preparing || jobState === EditExportAdapter.Running
+        || jobState === EditExportAdapter.Cancelling
+    readonly property var outcome: exporter.reviewOutcome
+    readonly property bool planned: outcome.audioSummary !== undefined
+    readonly property bool mixed: (outcome.outputAudioTracks || []).some(track => track.role === "mix")
+    spacing: 0
 
-    readonly property bool showsStatus: root.exporter.state !== EditExportAdapter.Options
-    readonly property bool succeeded: root.exporter.state === EditExportAdapter.Done
+    // Keyboard opening lands on what the state is about: the first setting, the
+    // running job's cancel action, or the first result action.
+    function focusFirst(): void {
+        const target = root.settings ? formatSelect : primaryAction.visible && primaryAction.enabled ? primaryAction : secondaryAction;
+        target.forceActiveFocus(Qt.TabFocusReason);
+    }
 
-    implicitHeight: layout.implicitHeight + 2 * ExoTheme.spacingLg
-    color: ExoTheme.surface
-    border.width: 1
-    border.color: ExoTheme.line
-    radius: ExoTheme.radiusLg
-
-    ColumnLayout {
-        id: layout
-
-        spacing: ExoTheme.spacingMd
-        anchors {
-            fill: parent
-            margins: ExoTheme.spacingLg
+    function stateText(): string {
+        switch (root.jobState) {
+        case EditExportAdapter.Preparing: return qsTr("Preparing…");
+        case EditExportAdapter.Running: return qsTr("Exporting %1%").arg(root.exporter.progressPercent);
+        case EditExportAdapter.Cancelling: return qsTr("Cancelling…");
+        case EditExportAdapter.Done: return qsTr("Export complete");
+        case EditExportAdapter.Failed: return qsTr("Export failed");
+        case EditExportAdapter.Review: return qsTr("Ready to export");
+        default: return "";
         }
+    }
 
-        Label {
-            text: qsTr("Export")
-            textFormat: Text.PlainText
-            color: ExoTheme.text
-            Layout.fillWidth: true
-            font {
-                family: ExoTheme.sansFamily
-                pixelSize: ExoTheme.fontBody
-                weight: Font.DemiBold
-            }
-        }
-
-        // ---- Status: running ----
-        ColumnLayout {
-            spacing: ExoTheme.spacingSm
-            visible: root.exporter.running
-            Layout.fillWidth: true
-
+    component FieldLabel: Label {
+        Layout.fillWidth: true
+        color: ExoTheme.textSecondary
+        font.family: ExoTheme.sansFamily
+        font.pixelSize: ExoTheme.fontCaption
+        wrapMode: Text.Wrap
+    }
+    component BodyText: Label {
+        Layout.fillWidth: true
+        wrapMode: Text.Wrap
+        color: ExoTheme.textSecondary
+        font.family: ExoTheme.sansFamily
+        font.pixelSize: ExoTheme.fontSecondary
+    }
+    component Divider: Rectangle {
+        Layout.fillWidth: true
+        implicitHeight: 1
+        color: ExoTheme.line
+    }
+    // One of two stacked result choices: a title, a sub line and, when it cannot
+    // be chosen, the reason in place of the sub line.
+    component ResultOption: Button {
+        id: option
+        property string detail: ""
+        property string disabledReason: ""
+        Layout.fillWidth: true
+        checkable: true
+        focusPolicy: Qt.TabFocus
+        padding: ExoTheme.spacingSm
+        Accessible.name: text
+        Accessible.description: enabled ? detail : disabledReason
+        contentItem: ColumnLayout {
+            spacing: 2
             Label {
-                text: root.exporter.state === EditExportAdapter.Cancelling ? qsTr("Cancelling…") : qsTr("Exporting…")
-                textFormat: Text.PlainText
-                color: ExoTheme.text
                 Layout.fillWidth: true
-                font {
-                    family: ExoTheme.sansFamily
-                    pixelSize: ExoTheme.fontSecondary
-                    weight: Font.DemiBold
-                }
+                text: option.text
+                wrapMode: Text.Wrap
+                color: option.enabled ? ExoTheme.text : ExoTheme.textDim
+                font.family: ExoTheme.sansFamily
+                font.pixelSize: ExoTheme.fontBody
             }
-
-            ExoProgressBar {
-                value: root.exporter.progressPercent / 100
+            Label {
                 Layout.fillWidth: true
-            }
-
-            ExoButton {
-                text: qsTr("Cancel")
-                compact: true
-                enabled: root.exporter.state === EditExportAdapter.Running
-                Layout.alignment: Qt.AlignRight
-                onClicked: root.exporter.cancel()
+                text: option.enabled ? option.detail : option.disabledReason
+                visible: text.length > 0
+                wrapMode: Text.Wrap
+                color: ExoTheme.textSecondary
+                font.family: ExoTheme.sansFamily
+                font.pixelSize: ExoTheme.fontCaption
             }
         }
-
-        // ---- Status: result ----
-        ColumnLayout {
+        background: Rectangle {
+            radius: ExoTheme.radiusSm
+            color: option.checked ? ExoTheme.surfaceRaised : option.hovered ? ExoTheme.hoverTint(ExoTheme.surface) : "transparent"
+            border.width: 1
+            border.color: option.visualFocus ? ExoTheme.text : option.checked ? ExoTheme.accent : ExoTheme.line
+        }
+    }
+    component Banner: Rectangle {
+        id: banner
+        property color tint: ExoTheme.accent
+        property int glyph: ExoGlyph.Check
+        property alias text: bannerText.text
+        Layout.fillWidth: true
+        implicitHeight: bannerRow.implicitHeight + 2 * ExoTheme.spacingSm
+        radius: ExoTheme.radiusSm
+        color: Qt.rgba(tint.r, tint.g, tint.b, 0.14)
+        RowLayout {
+            id: bannerRow
+            anchors.fill: parent
+            anchors.margins: ExoTheme.spacingSm
             spacing: ExoTheme.spacingSm
-            visible: root.showsStatus && !root.exporter.running
-            Layout.fillWidth: true
-
-            RowLayout {
-                spacing: ExoTheme.spacingSm
+            ExoGlyph {
+                Layout.alignment: Qt.AlignTop
+                kind: banner.glyph
+                color: banner.tint
+                Accessible.ignored: true
+            }
+            Label {
+                id: bannerText
                 Layout.fillWidth: true
+                wrapMode: Text.Wrap
+                color: ExoTheme.text
+                font.family: ExoTheme.sansFamily
+                font.pixelSize: ExoTheme.fontSecondary
+            }
+        }
+    }
 
-                ExoBadge {
-                    text: root.succeeded ? qsTr("OK") : qsTr("ERR")
-                    tone: root.succeeded ? "pass" : "blocker"
-                }
+    ExoScrollView {
+        id: body
+        Layout.fillWidth: true
+        Layout.fillHeight: true
+        contentWidth: availableWidth
+        clip: true
+        rightPadding: ExoTheme.spacingMd
+        ScrollBar.horizontal.policy: ScrollBar.AlwaysOff
 
-                Label {
-                    text: root.succeeded ? qsTr("Export complete") : qsTr("Export failed")
-                    textFormat: Text.PlainText
-                    color: root.succeeded ? ExoTheme.successText : ExoTheme.errorText
+        ColumnLayout {
+            width: body.availableWidth
+            spacing: ExoTheme.spacingMd
+
+            // Settings. Every field writes straight into the adapter's options.
+            ColumnLayout {
+                Layout.fillWidth: true
+                visible: root.settings
+                spacing: ExoTheme.spacingSm
+                FieldLabel { text: qsTr("Format") }
+                ExoSelect {
+                    id: formatSelect
+                    objectName: "editExportFormat"
                     Layout.fillWidth: true
-                    font {
-                        family: ExoTheme.sansFamily
-                        pixelSize: ExoTheme.fontSecondary
-                        weight: Font.DemiBold
+                    options: root.exporter.containerOptions.concat([{value: "webm", label: "WebM", selectable: false,
+                        reason: qsTr("WebM export is not available yet.")}])
+                    value: root.exporter.containerKey
+                    Accessible.name: qsTr("Export format")
+                    onValueActivated: value => root.exporter.containerKey = value
+                }
+                BodyText {
+                    objectName: "editExportDestinationHint"
+                    text: root.exporter.destinationText
+                    font.pixelSize: ExoTheme.fontCaption
+                }
+                Divider {}
+                FieldLabel { text: qsTr("Range") }
+                ExoSelect {
+                    objectName: "editExportSpan"
+                    Layout.fillWidth: true
+                    options: [
+                        {value: "entire", label: qsTr("Entire timeline"), selectable: true},
+                        {value: "occupied", label: qsTr("Occupied content"), selectable: true},
+                        {value: "result", label: qsTr("Result range"), selectable: true},
+                        {value: "time", label: qsTr("I/O time range"), selectable: true},
+                        {value: "selected", label: qsTr("Selected clips"), selectable: true}
+                    ]
+                    value: root.exporter.spanKey
+                    Accessible.name: qsTr("Export range")
+                    onValueActivated: value => {
+                        root.exporter.setTimeSelectionUs(root.session.timeSelectionInUs, root.session.timeSelectionOutUs);
+                        root.exporter.spanKey = value;
+                    }
+                }
+                FieldLabel { text: qsTr("Size") }
+                ExoSelect {
+                    objectName: "editExportProfiles"
+                    Layout.fillWidth: true
+                    options: root.exporter.profileOptions
+                    value: root.exporter.profileKey
+                    Accessible.name: qsTr("Export size")
+                    onValueActivated: value => root.exporter.profileKey = value
+                }
+                Divider {}
+                FieldLabel { text: qsTr("Result") }
+                ResultOption {
+                    objectName: "editExportFinishedStereo"
+                    text: qsTr("Finished stereo mix")
+                    detail: qsTr("Enabled audio tracks mixed with their clip and track settings. Solo and preview volume do not affect export.")
+                    checked: root.exporter.modeKey === "finishedStereo"
+                    onClicked: {
+                        root.exporter.modeKey = "finishedStereo";
+                        checked = Qt.binding(() => root.exporter.modeKey === "finishedStereo");
+                    }
+                }
+                ResultOption {
+                    objectName: "editExportOriginalStreams"
+                    text: qsTr("Keep original streams")
+                    detail: qsTr("Copies the source audio tracks unchanged where the edit allows it.")
+                    checked: root.exporter.modeKey === "originalStreams"
+                    onClicked: {
+                        root.exporter.modeKey = "originalStreams";
+                        checked = Qt.binding(() => root.exporter.modeKey === "originalStreams");
                     }
                 }
             }
 
-            // What was written, on two lines that each elide rather than one run
-            // that wrapped anywhere. The file name is the part a reader scans
-            // for, so it gets its own line and never breaks; the folder is
-            // supporting detail below it. Middle elision keeps both ends — the
-            // drive and the extension — which is what makes an elided path
-            // readable at all. The full path is one hover away, and the same
-            // string is on the clipboard-free route the reveal action takes.
-            Label {
-                text: root.succeeded ? root.exporter.outputFileName : root.exporter.errorText
-                textFormat: Text.PlainText
-                elide: Text.ElideMiddle
-                wrapMode: root.succeeded ? Text.NoWrap : Text.WordWrap
-                color: root.succeeded ? ExoTheme.text : ExoTheme.textMuted
+            // Summary of the prepared export, formerly the modal review.
+            Rectangle {
+                objectName: "editExportSummary"
                 Layout.fillWidth: true
-                Layout.minimumWidth: 0
-                font {
-                    family: ExoTheme.monoFamily
-                    pixelSize: ExoTheme.fontCaption
+                visible: root.jobState === EditExportAdapter.Review
+                implicitHeight: summary.implicitHeight + 2 * ExoTheme.spacingSm
+                radius: ExoTheme.radiusSm
+                color: ExoTheme.surfaceRaised
+                ColumnLayout {
+                    id: summary
+                    anchors.fill: parent
+                    anchors.margins: ExoTheme.spacingSm
+                    spacing: ExoTheme.spacingXs
+                    BodyText {
+                        color: ExoTheme.text
+                        text: qsTr("%1 to %2 · %3 video · %4")
+                            .arg(root.outcome.path === "Copy" ? qsTr("Copy") : qsTr("Render"))
+                            .arg(root.outcome.container || "")
+                            .arg(root.outcome.videoCodec || "")
+                            .arg(root.outcome.outputFile || "")
+                    }
+                    BodyText {
+                        objectName: "editExportAudioSummary"
+                        visible: root.planned
+                        text: qsTr("Audio: %1").arg(root.outcome.audioSummary || "")
+                    }
+                    BodyText {
+                        visible: root.outcome.path === "Copy" && !root.planned
+                        text: qsTr("All %1 source audio tracks will be copied: %2")
+                            .arg((root.outcome.outputAudioTracks || []).length)
+                            .arg((root.outcome.outputAudioTracks || []).map(track => track.name).join(", ") || qsTr("none"))
+                    }
+                    BodyText {
+                        visible: root.planned ? root.mixed : root.outcome.path === "Render"
+                        text: root.outcome.videoOnly
+                            ? qsTr("Video-only render. No audio tracks will be included.")
+                            : root.planned
+                                ? qsTr("Enabled audio (%1) is mixed into one 48 kHz stereo %3 track: %2")
+                                    .arg((root.outcome.selectedTracks || []).length)
+                                    .arg((root.outcome.selectedTracks || []).map(track => track.name).join(", "))
+                                    .arg(((root.outcome.outputAudioTracks || [])[0] || {}).codec || "")
+                                : qsTr("Selected tracks (%1) will be mixed into one 48 kHz stereo PCM24 track: %2")
+                                    .arg((root.outcome.selectedTracks || []).length)
+                                    .arg((root.outcome.selectedTracks || []).map(track => track.name).join(", "))
+                    }
+                    BodyText {
+                        visible: root.planned ? root.mixed : root.outcome.path === "Render"
+                        text: qsTr("Other tracks will not be included: %1")
+                            .arg((root.outcome.excludedTracks || []).map(track => track.name).join(", ") || qsTr("none"))
+                    }
+                    BodyText {
+                        visible: root.planned || root.outcome.path === "Render"
+                        text: qsTr("Original source recordings remain unchanged.")
+                    }
+                    BodyText {
+                        visible: root.outcome.replaceExisting === true
+                        color: ExoTheme.warningText
+                        text: qsTr("The existing destination file will be replaced.")
+                    }
                 }
-
-                // QCR-509. The full output path was hover-only; the visible
-                // run is a middle-elided file name.
-                Accessible.role: Accessible.StaticText
-                Accessible.name: root.succeeded ? root.exporter.outputFileName : root.exporter.errorText
-                Accessible.description: root.succeeded ? root.exporter.outputPath : ""
-
-                HoverHandler {
-                    id: resultHover
-                }
-
-                ToolTip.visible: root.succeeded && resultHover.hovered
-                ToolTip.text: root.exporter.outputPath
             }
 
-            Label {
-                text: root.exporter.outputFolder
-                textFormat: Text.PlainText
-                elide: Text.ElideMiddle
-                visible: root.succeeded && text.length > 0
-                color: ExoTheme.textMuted
+            // Job and result.
+            Banner {
+                objectName: "editExportDoneBanner"
+                visible: root.jobState === EditExportAdapter.Done
+                text: qsTr("Export complete.")
+            }
+            Banner {
+                objectName: "editExportErrorBanner"
+                visible: root.jobState === EditExportAdapter.Failed
+                tint: ExoTheme.errorText
+                glyph: ExoGlyph.Warning
+                text: root.exporter.errorText
+            }
+            ColumnLayout {
                 Layout.fillWidth: true
-                Layout.minimumWidth: 0
-                font {
-                    family: ExoTheme.monoFamily
-                    pixelSize: ExoTheme.fontEyebrow
+                visible: !root.settings && root.exporter.outputFileName.length > 0
+                spacing: 2
+                FieldLabel { text: qsTr("File") }
+                Label {
+                    objectName: "editExportFileName"
+                    Layout.fillWidth: true
+                    text: root.exporter.outputFileName
+                    elide: Text.ElideMiddle
+                    color: ExoTheme.text
+                    font.family: ExoTheme.sansFamily
+                    font.pixelSize: ExoTheme.fontBody
+                }
+                FieldLabel { text: qsTr("Folder"); Layout.topMargin: ExoTheme.spacingXs }
+                Label {
+                    Layout.fillWidth: true
+                    text: root.exporter.outputFolder
+                    elide: Text.ElideMiddle
+                    color: root.jobState === EditExportAdapter.Failed && root.exporter.destinationFailure ? ExoTheme.errorText : ExoTheme.text
+                    font.family: ExoTheme.sansFamily
+                    font.pixelSize: ExoTheme.fontSecondary
                 }
             }
-
-            // A RowLayout here would report the buttons' natural widths as its
-            // own minimum, and a layout honours minimums over the box it was
-            // given -- at the 240 px rail that forced every sibling row 32 px
-            // past the card's right margin, under the scroll bar. A Flow has no
-            // such minimum: it wraps to a second line instead of overflowing.
-            Flow {
-                spacing: ExoTheme.spacingSm
+            ColumnLayout {
                 Layout.fillWidth: true
-
-                // One action, not two. "Open folder" and "Show in Explorer" were
-                // two borderless text runs for one user task: the second opens
-                // the same folder AND selects the file in it, so it does
-                // everything the first did. Two labels for one outcome is a
-                // choice the user has to make and cannot win.
-                ExoButton {
-                    text: qsTr("Show in folder")
-                    leadingGlyph: ExoGlyph.Folder
-                    compact: true
-                    visible: root.succeeded
-                    onClicked: root.exporter.revealFile()
+                visible: root.working
+                spacing: ExoTheme.spacingXs
+                ExoProgressBar {
+                    objectName: "editExportProgressBar"
+                    Layout.fillWidth: true
+                    value: root.exporter.progressPercent / 100
                 }
-
-                ExoButton {
-                    text: root.exporter.destinationFailure ? qsTr("Choose another folder") : qsTr("Try again")
-                    // The glyph follows the label: only one of the two branches
-                    // opens a folder, and "Try again" with a folder icon promises
-                    // a dialog that never comes.
-                    leadingGlyph: root.exporter.destinationFailure ? ExoGlyph.Folder : ExoGlyph.Invalid
-                    compact: true
-                    visible: !root.succeeded
-                    enabled: root.exporter.destinationFailure
-                    onClicked: root.chooseAnotherFolderRequested()
+                Label {
+                    objectName: "editExportProgress"
+                    Layout.fillWidth: true
+                    text: root.jobState === EditExportAdapter.Preparing ? qsTr("Preparing export…")
+                        : root.jobState === EditExportAdapter.Cancelling ? qsTr("Cancelling…")
+                        : qsTr("%1%").arg(root.exporter.progressPercent)
+                    color: ExoTheme.text
+                    font.family: ExoTheme.monoFamily
+                    font.pixelSize: ExoTheme.fontSecondary
+                    Accessible.name: qsTr("Exporting %1%").arg(root.exporter.progressPercent)
                 }
+                BodyText { text: qsTr("You can keep editing. Changes made now are not part of this export.") }
+            }
+            BodyText {
+                objectName: "editExportOutdated"
+                visible: root.exporter.resultOutdated
+                text: qsTr("The edit changed after this export. New export uses the current state.")
             }
         }
+    }
 
-        Rectangle {
-            color: ExoTheme.line
-            visible: root.showsStatus
+    // Fixed footer with exactly one primary action per state.
+    Rectangle {
+        Layout.fillWidth: true
+        implicitHeight: 1
+        color: ExoTheme.line
+    }
+    GridLayout {
+        Layout.fillWidth: true
+        Layout.topMargin: 10
+        columns: !secondaryAction.visible || primaryAction.implicitWidth + secondaryAction.implicitWidth + columnSpacing <= root.width ? 2 : 1
+        columnSpacing: ExoTheme.spacingSm
+        rowSpacing: ExoTheme.spacingSm
+        ExoButton {
+            id: secondaryAction
+            objectName: root.jobState === EditExportAdapter.Review ? "editExportReviewCancel" : "editExportSecondary"
             Layout.fillWidth: true
-            Layout.preferredHeight: 1
+            Layout.preferredHeight: 32
+            visible: text.length > 0
+            text: root.jobState === EditExportAdapter.Review ? qsTr("Back")
+                : root.jobState === EditExportAdapter.Done ? qsTr("New export")
+                : root.jobState === EditExportAdapter.Failed ? qsTr("Back to settings") : ""
+            onClicked: {
+                if (root.jobState === EditExportAdapter.Review)
+                    root.exporter.discardPreparedExport();
+                else
+                    root.exporter.reset();
+                Qt.callLater(root.focusFirst);
+            }
         }
-
-        // ---- Output rows: present in every state, disabled while a run is in
-        // flight so the target can never change under a running export. ----
-        GridLayout {
-            columns: 2
-            columnSpacing: ExoTheme.spacingSm
-            rowSpacing: ExoTheme.spacingSm
-            enabled: !root.exporter.running
+        ExoButton {
+            id: primaryAction
+            objectName: root.jobState === EditExportAdapter.Review ? "editExportReviewConfirm"
+                : root.working ? "editCancelExport" : "editExportPrimary"
             Layout.fillWidth: true
-
-            Label {
-                text: qsTr("Container")
-                textFormat: Text.PlainText
-                color: ExoTheme.textMuted
-                font {
-                    family: ExoTheme.sansFamily
-                    pixelSize: ExoTheme.fontCaption
+            Layout.preferredHeight: 32
+            tone: root.working ? "neutral" : "primary"
+            enabled: root.jobState === EditExportAdapter.Cancelling ? false
+                : root.jobState === EditExportAdapter.Options ? root.session.durationUs > 0 : true
+            text: {
+                switch (root.jobState) {
+                case EditExportAdapter.Options: return qsTr("Export…");
+                case EditExportAdapter.Review:
+                    return root.planned ? qsTr("Export")
+                        : root.outcome.path === "Render" ? qsTr("Render with selected tracks") : qsTr("Start copy");
+                case EditExportAdapter.Done: return qsTr("Show in folder");
+                case EditExportAdapter.Failed:
+                    return root.exporter.destinationFailure ? qsTr("Choose another folder…") : qsTr("Try again");
+                default: return qsTr("Cancel export");
                 }
             }
-
-            ExoSelect {
-                objectName: "editExportContainerSelect"
-                options: root.exporter.containerOptions
-                value: root.exporter.containerKey
-                Layout.fillWidth: true
-                onValueActivated: value => root.exporter.containerKey = value
-            }
-
-            Label {
-                text: qsTr("Save")
-                textFormat: Text.PlainText
-                color: ExoTheme.textMuted
-                font {
-                    family: ExoTheme.sansFamily
-                    pixelSize: ExoTheme.fontCaption
+            onClicked: {
+                switch (root.jobState) {
+                case EditExportAdapter.Options: root.exporter.chooseDestination(); break;
+                case EditExportAdapter.Review: root.exporter.confirmPreparedExport(); break;
+                case EditExportAdapter.Done: root.exporter.revealFile(); break;
+                case EditExportAdapter.Failed:
+                    if (root.exporter.destinationFailure) retryFolder.open();
+                    else root.exporter.retry();
+                    break;
+                default: root.exporter.cancel(); break;
                 }
             }
-
-            ExoSelect {
-                objectName: "editExportSaveModeSelect"
-                options: root.exporter.saveModeOptions
-                value: root.exporter.saveModeKey
-                Layout.fillWidth: true
-                onValueActivated: value => root.exporter.saveModeKey = value
-            }
         }
-
-        Label {
-            text: qsTr("Changes are applied only when exported.")
-            textFormat: Text.PlainText
-            color: ExoTheme.textMuted
-            Layout.fillWidth: true
-            font {
-                family: ExoTheme.sansFamily
-                pixelSize: ExoTheme.fontCaption
-            }
-        }
-
-        Label {
-            text: root.exporter.destinationText
-            textFormat: Text.PlainText
-            wrapMode: Text.WordWrap
-            color: ExoTheme.textMuted
-            Layout.fillWidth: true
-            font {
-                family: ExoTheme.sansFamily
-                pixelSize: ExoTheme.fontCaption
-            }
-        }
+    }
+    FolderDialog {
+        id: retryFolder
+        title: qsTr("Choose another folder")
+        onAccepted: root.exporter.retryInFolder(selectedFolder)
     }
 }

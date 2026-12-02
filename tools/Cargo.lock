@@ -416,6 +416,7 @@ dependencies = [
  "hex",
  "regex",
  "resvg",
+ "roxmltree",
  "serde",
  "serde_json",
  "sha2",
@@ -432,9 +433,14 @@ dependencies = [
  "anyhow",
  "base64",
  "clap",
+ "hex",
  "serde",
  "serde_json",
+ "sha2",
+ "tempfile",
  "windows",
+ "wmi",
+ "zip",
 ]
 
 [[package]]
@@ -447,6 +453,7 @@ dependencies = [
  "ed25519-dalek",
  "exo-guest",
  "hex",
+ "png",
  "rcgen",
  "regex",
  "rustls",

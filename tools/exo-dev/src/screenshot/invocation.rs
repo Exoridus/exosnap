@@ -6,7 +6,7 @@
 
 use clap::{Args, ValueEnum};
 
-/// Navigation destinations, in the product's navigation order. The index is
+/// Navigation destinations with stable control-channel indices. The index is
 /// what `--visual-page` takes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 pub enum Page {
@@ -15,6 +15,7 @@ pub enum Page {
     Diagnostics,
     Logs,
     About,
+    Edit,
 }
 
 impl Page {
@@ -25,6 +26,7 @@ impl Page {
             Page::Diagnostics => 2,
             Page::Logs => 3,
             Page::About => 4,
+            Page::Edit => 5,
         }
     }
 
@@ -35,6 +37,7 @@ impl Page {
             Page::Diagnostics => "diagnostics",
             Page::Logs => "logs",
             Page::About => "about",
+            Page::Edit => "edit",
         }
     }
 }
@@ -59,7 +62,9 @@ pub enum Popup {
     SourcePicker,
     SourcePickerWindows,
     SourcePickerSearch,
+    SourcePickerFilters,
     NotificationHub,
+    Gamepad,
 }
 
 impl Popup {
@@ -68,7 +73,9 @@ impl Popup {
             Popup::SourcePicker => "source-picker",
             Popup::SourcePickerWindows => "source-picker-windows",
             Popup::SourcePickerSearch => "source-picker-search",
+            Popup::SourcePickerFilters => "source-picker-filters",
             Popup::NotificationHub => "notification-hub",
+            Popup::Gamepad => "gamepad",
         }
     }
 }
@@ -77,6 +84,9 @@ impl Popup {
 /// (appearance, accent, window size, scale) lives here.
 #[derive(Args, Clone, Debug, Default, PartialEq)]
 pub struct ShotSpec {
+    /// Native Controller3D pilot fixture. Requires --exe pointing to the pilot.
+    #[arg(long)]
+    pub controller3d: Option<String>,
     /// Navigation destination. The app's landing page when omitted.
     #[arg(long, value_enum)]
     pub page: Option<Page>,
@@ -89,9 +99,16 @@ pub struct ShotSpec {
     #[arg(long)]
     pub overlay_state: Option<String>,
     /// Edit workspace fixture (`EXOSNAP_VISUAL_EDIT_SCENARIO`), for example
-    /// `edit-trimmed`. Needs the Record page.
+    /// `edit-selected-clip`. Defaults to the Edit page.
     #[arg(long)]
     pub edit: Option<String>,
+    /// Recording settings card (`EXOSNAP_VISUAL_PROFILE_SECTION`).
+    #[arg(long)]
+    pub profile: Option<String>,
+    /// Recording workspace fixture: `overlay-menu`, `gamepad`, `gamepad-hidden`, `gamepad-menu`, `gamepad-device-menu`, `review-audio`, or `review-edit`
+    /// (`EXOSNAP_VISUAL_RECORD_PANEL`).
+    #[arg(long, conflicts_with = "profile")]
+    pub record_panel: Option<String>,
     /// Diagnostics fixture (`EXOSNAP_VISUAL_DIAG_SCENARIO`), for example `issues`.
     #[arg(long)]
     pub diag: Option<String>,
@@ -116,10 +133,10 @@ pub struct ShotSpec {
     #[arg(long, value_enum)]
     pub popup: Option<Popup>,
     /// Named modal dialog: `close-guard`, `preset-delete`, `preset-rename`,
-    /// `preset-save-as`. Preset dialogs need `--page settings`.
+    /// `preset-save-as`. Preset dialogs use `--page settings`.
     #[arg(long)]
     pub dialog: Option<String>,
-    /// Expert arrangement of Settings and Diagnostics.
+    /// Expert recording-profile controls.
     #[arg(long)]
     pub expert: bool,
     /// Scroll position as a fraction of the page's scrollable range (0 to 1).
@@ -138,6 +155,9 @@ pub struct ShotSpec {
     /// Opens every collapsed element on the page before the capture.
     #[arg(long)]
     pub expand_all: bool,
+    /// Closes every collapsible element on the page before the capture.
+    #[arg(long, conflicts_with = "expand_all")]
+    pub collapse_all: bool,
     /// Deterministic moving content on the desktop. Implies the live preview.
     #[arg(long)]
     pub desktop_pattern: bool,
@@ -277,10 +297,17 @@ impl ShotSpec {
     /// none. The state joins everything else the spec selects (lifecycle
     /// state, fixture, dialog, popup, arrangement) and is `default` when
     /// nothing is selected.
-    /// The page part of a file name. The app lands on Record, and every
-    /// selection without its own page flag belongs to Record too.
+    /// The page part of a file name. Edit fixtures default to Edit; other
+    /// selections without a page flag use the app's Record landing page.
     pub fn page_id(&self) -> &'static str {
-        self.page.unwrap_or(Page::Record).id()
+        if self.controller3d.is_some() {
+            return "controller3d";
+        }
+        self.effective_page().unwrap_or(Page::Record).id()
+    }
+
+    fn effective_page(&self) -> Option<Page> {
+        self.page.or_else(|| self.edit.as_ref().map(|_| Page::Edit))
     }
 
     pub fn derived_name(&self) -> String {
@@ -290,9 +317,12 @@ impl ShotSpec {
                 parts.push(format!("{prefix}{value}"));
             }
         };
+        push("", &self.controller3d);
         push("", &self.record_state);
         push("", &self.overlay_state);
         push("", &self.edit);
+        push("profile-", &self.profile);
+        push("panel-", &self.record_panel);
         push("", &self.diag);
         push("live-", &self.diag_live);
         push("", &self.log);
@@ -326,6 +356,9 @@ impl ShotSpec {
         if self.expand_all {
             parts.push("expanded".to_string());
         }
+        if self.collapse_all {
+            parts.push("collapsed".to_string());
+        }
         let state = if parts.is_empty() {
             "default".to_string()
         } else {
@@ -350,7 +383,7 @@ impl ShotSpec {
             args.push(flag.to_string());
             args.push(value);
         };
-        if let Some(page) = self.page {
+        if let Some(page) = self.effective_page() {
             value("--visual-page", page.index().to_string());
         }
         if let Some(state) = &self.record_state {
@@ -386,6 +419,7 @@ impl ShotSpec {
         flag(self.live_preview, "--visual-live-preview");
         flag(self.full_page, "--visual-full-page");
         flag(self.expand_all, "--visual-expand-all");
+        flag(self.collapse_all, "--visual-collapse-all");
 
         let mut env = Vec::new();
         let mut seed = |name: &str, value: &Option<String>| {
@@ -393,7 +427,10 @@ impl ShotSpec {
                 env.push((name.to_string(), value.clone()));
             }
         };
+        seed("EXOSNAP_VISUAL_CONTROLLER3D", &self.controller3d);
         seed("EXOSNAP_VISUAL_EDIT_SCENARIO", &self.edit);
+        seed("EXOSNAP_VISUAL_PROFILE_SECTION", &self.profile);
+        seed("EXOSNAP_VISUAL_RECORD_PANEL", &self.record_panel);
         seed("EXOSNAP_VISUAL_DIAG_SCENARIO", &self.diag);
         seed("EXOSNAP_VISUAL_DIAG_LIVE", &self.diag_live);
         seed("EXOSNAP_VISUAL_LOG_SCENARIO", &self.log);
@@ -426,6 +463,17 @@ pub fn sanitize(name: &str) -> String {
 mod tests {
     use super::*;
 
+    #[test]
+    fn controller3d_fixture_has_its_own_namespace_and_seed() {
+        let spec = ShotSpec {
+            controller3d: Some("ghost-full".into()),
+            ..ShotSpec::default()
+        };
+        let (_, env) = spec.invocation(&variant(), "out.png");
+        assert_eq!(spec.page_id(), "controller3d");
+        assert_eq!(spec.derived_name(), "controller3d_ghost-full");
+        assert!(env.contains(&("EXOSNAP_VISUAL_CONTROLLER3D".into(), "ghost-full".into())));
+    }
     fn variant() -> Variant {
         Variant {
             appearance: Appearance::Light,
@@ -440,19 +488,39 @@ mod tests {
 
     #[test]
     fn a_page_is_passed_as_its_navigation_index() {
+        for (page, index) in [
+            (Page::Record, "0"),
+            (Page::Settings, "1"),
+            (Page::Diagnostics, "2"),
+            (Page::Logs, "3"),
+            (Page::About, "4"),
+            (Page::Edit, "5"),
+        ] {
+            let spec = ShotSpec {
+                page: Some(page),
+                ..ShotSpec::default()
+            };
+            let (args, _) = spec.invocation(&variant(), "out.png");
+            let at = args.iter().position(|a| a == "--visual-page").unwrap();
+            assert_eq!(args[at + 1], index);
+        }
+    }
+
+    #[test]
+    fn edit_fixture_routes_to_edit_without_a_page_flag() {
         let spec = ShotSpec {
-            page: Some(Page::Diagnostics),
+            edit: Some("edit-trimmed".to_string()),
             ..ShotSpec::default()
         };
         let (args, _) = spec.invocation(&variant(), "out.png");
-        let at = args.iter().position(|a| a == "--visual-page").unwrap();
-        assert_eq!(args[at + 1], "2");
+        assert!(args.windows(2).any(|w| w == ["--visual-page", "5"]));
+        assert_eq!(spec.page_id(), "edit");
     }
 
     #[test]
     fn fixtures_become_environment_seeds_not_arguments() {
         let spec = ShotSpec {
-            page: Some(Page::Record),
+            page: Some(Page::Edit),
             edit: Some("edit-trimmed".to_string()),
             ..ShotSpec::default()
         };
@@ -510,7 +578,7 @@ mod tests {
             edit: Some("edit-trimmed".to_string()),
             ..ShotSpec::default()
         };
-        assert_eq!(edit.derived_name(), "record_edit-trimmed");
+        assert_eq!(edit.derived_name(), "edit_edit-trimmed");
     }
 
     #[test]

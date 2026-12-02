@@ -1,77 +1,54 @@
 # ExoSnap contributor and agent rules
 
-## Product and architecture
+## Orientation and ownership
 
-ExoSnap is a Windows-native C++ recording engine with a Qt 6 / Qt Quick frontend. Business/product policy stays in C++; QML owns presentation, layout and interaction. Qt Widgets remains for the main application's native tray integration and for native OS surfaces (file dialogs, installers), not a second product frontend; the standalone updater renders with Qt Quick.
+ExoSnap is a Windows-native C++20 recording engine with a Qt 6 / Qt Quick frontend. C++ owns product policy; QML owns presentation and interaction. Qt Widgets is limited to native integration such as the tray and OS dialogs; the updater and Setup use Qt Quick.
 
-Read relevant source/tests first. [Product specification](docs/product-spec.md) owns behavior, defaults, navigation and terminology; update it in the same change when behavior moves. [Architecture overview](docs/architecture/overview.md) maps subsystem constraints. Do not duplicate product policy in agent instructions.
+Act as a responsible long-term maintainer: fix root causes and directly affected callers, edge cases, and regressions, not just symptoms. Reuse existing abstractions, preserve architecture and performance constraints, and implement the smallest complete, maintainable change. Do not broaden product scope or refactor unrelated code. Existing contracts, validation rules, and approval boundaries take precedence. Report incidental findings and out-of-subsystem root causes with evidence and a proposed follow-up rather than silently expanding scope.
 
-Keep capture, encode, mux, diagnostics and UI responsibilities separate. UI submits editable source rows; the engine resolves tracks. Container/codec reconciliation is shared C++ policy, not QML logic. A hotkey start activates Record only when the window is already visible. Prefer explicit lifecycle state machines and structured models. Every metric needs a source, meaning, cadence and consumer; an unmeasured value is unavailable, never a fabricated zero. Measure before optimizing.
+Read task-relevant source and tests. Consult the [product specification](docs/product-spec.md) for behavior and terminology, the [architecture overview](docs/architecture/overview.md) for subsystem boundaries, and the [documentation index](docs/README.md) for other authoritative docs. Load only what the task needs. Update the canonical product/architecture document when changing its contract; do not reproduce product policy here.
 
-## Durable documentation
+Keep capture, encoding, muxing, diagnostics, and UI responsibilities separate. UI submits editable source rows; C++ resolves tracks and container/codec policy. Prefer explicit lifecycle state machines and structured models. Every reported metric needs a real source, cadence, meaning, and consumer; unavailable data is not fabricated zero. Measure before optimizing.
 
-`main` documents the current system. Pull requests and Git preserve development history. [Documentation index](docs/README.md) defines the authorities: product behavior, thematic architecture, developer workflows, accepted unimplemented designs, and future-only roadmap.
+## Documentation and source
 
-Before documenting a decision, ask whether a future contributor needs it to understand or safely modify the current system, then find the existing canonical owner. Create a document only when no owner fits. Preserve non-obvious ownership, lifetime, failure and security lessons without narrating prior attempts. A plausible rejected approach needs rationale only when it could otherwise be reintroduced unsafely.
+- `main` documents the current system; PRs/Git preserve development history. Durable docs explain current decisions and non-obvious safety/ownership contracts, not private work logs. Accepted unimplemented designs must say so. Keep audits, plans, agent notes, and evidence untracked, never referenced in committed files. Do not create decision/plan archives or duplicate canonical documents.
+- Prefer self-explanatory code. Comments/JSDoc explain non-obvious invariants, ownership, compatibility, or caller-facing constraints. Do not embed task IDs, PR/commit history, agent narratives, private paths, or machine-specific paths in source/API docs. Shipped diagnostic/scenario identifiers are real data contracts, not development provenance.
+- Developer prose and comments are English with ASCII punctuation; write prose in long lines, breaking only at paragraph or meaningful boundaries, as required by CONTRIBUTING. Wrap user-facing Qt strings for translation. English is the fallback; German localization uses proper ä/ö/ü/ß.
 
-Private implementation plans, research, audits, evidence and agent working notes stay untracked. They are not authority and must never be linked from committed source or public docs. Do not create numbered decision archives, completed implementation-plan archives or generated review-history directories. Implemented designs are absorbed into product/architecture/dev authorities and removed. Accepted future designs state their exact status.
+## Development environment and diagnostics
 
-The documentation gate checks structure/references; editorial review checks truth and ownership. Do not build brittle prose-style linters. CHANGELOG and legal dependency provenance retain their distinct historical responsibilities.
+- Primary environment: Windows 11 x64, PowerShell 7 (`pwsh`), CMake, and Rust. Use `rg` with explicit roots/globs. Do not assume GNU shell semantics or invoke WSL for repository work.
+- Shared automation belongs in Rust: `cargo exo-dev`, `exo-verify`, and disposable-guest `exo-guest`. Do not add standalone PowerShell/Python/Bash/batch/C# helper automation. PowerShell/Bash may provide minimal shell or hook glue; CMake configures builds. Documented exact-path external packaging adapters are exceptions.
+- Keep tool output compact. Redirect verbose output to untracked logs; report exit status, relevant failure excerpts, and log path. Never conceal errors or infer success from omitted output. Inspect installed media tools (`ffprobe`, `ffmpeg`, `mpv`, VLC) before declaring them missing.
+- Never synthesize input or take desktop focus without same-turn coordination **and confirmation that the machine is free**; earlier permission is insufficient. Semantic UI Automation is not permission to disrupt the desktop. Do not bypass human-only/read-only classifications via undocumented APIs. Never automate UAC/Secure Desktop or physical power actions. For restorable environment setters, use the documented `exosnap-envctl` snapshot/transaction and restore sequence; never auto-bind an unbound device.
+- Prefer deterministic adapter/QML, `--visual-test`, and safe launch checks before live interaction. A simulated/offscreen test does not prove real capture, audio output, native drag, D3D11 rendering, or capture exclusion. Use production binaries/endpoints for release acceptance. See [harnesses](docs/dev/harness-and-tracing.md), [live verification](docs/dev/live-verify.md), and [release verification](docs/dev/release-verify.md).
 
-## Command environment
+## Validation and change discipline
 
-Primary development uses Windows 11 x64 and PowerShell 7. Run commands through `pwsh` with Windows paths/quoting. Use `rg` / `rg --files`, then native PowerShell operations. Pass explicit roots and `--glob` rather than relying on shell wildcard expansion by native commands. The presence of an individual Coreutils command does not imply a GNU shell; do not invoke the Windows WSL launcher for repository work.
+- Keep tasks within their subsystem unless a real dependency requires integration. Assign disjoint ownership to parallel workers. Do not claim planned features or unobserved hardware behavior as working.
+- Iterate with targeted tests (`cargo exo-dev verify --fast` and focused `cargo exo-dev test` runs). Before completion, run `cargo exo-dev verify --full` once on the final tree for the local hygiene, format, packaging/privacy/egress, and Rust tooling gate. For changes affecting native code, use `cargo exo-dev test` to build and test the affected tree locally when required; disclose any checks not run. Debug/Release build and CTest coverage, blocking clang-tidy, and cppcheck are enforced by PR CI, not by `verify --full`. Never report those checks as locally verified unless they were actually run. See [build and test](docs/dev/build-and-test.md).
+- Test receipts (`Testing/last-run-receipt.json`) must match the current tree and be marked reusable. Builds share host locks. Disclose `--no-build`, `--allow-stale`, missing hardware, or any other limitation instead of presenting stale results as proof.
 
-Media tools include ffprobe, ffmpeg, ffplay, MPV (`mpv`) and VLC where installed. Check `Get-Command` and resolve an installed tool before declaring it absent from a long-lived process's PATH. Prefer noninteractive ffprobe for inspection. Opening a GUI player follows the same desktop-coordination rules as driving the app.
+## Pull requests, reviews, and releases
 
-## Driving applications and Windows
+- Use a branch from current `origin/next` and open PRs against `next`. Use `cargo exo-dev pr open` and `cargo exo-dev pr merge` with their policy checks. For dependent changes, prefer supported native stacks only if every level retains required CI/review and the repository's PR authorization controls; set `--base next`. Squash per PR; avoid stacking unrelated changes.
+- Merging **each exact PR** requires explicit approval. `pr merge --confirm` is only a mechanical guard. Before auto-merge, require independent review of the exact head **outside the authoring context** and resolve findings; author comments, `neutral`, `skipped`, or empty checks are not a passed independent review. Use the reviewed `--expected-head` and monitor queued heads; **if the head changes, cancel auto-merge and requalify before enabling it again**. Never bypass the PR helper/approval via `gh stack merge`.
+- For selective branch refreshes, use `cargo exo-dev pr update-branch` with the actual base/head SHAs and the documented acceptance-update coordination for drafts or uncertain CI. Do not sweep all PRs after a `next` push or erase uncertain update intent. Consult [CONTRIBUTING](CONTRIBUTING.md#opening-and-merging-a-pull-request) for the full command and race contract.
+- Tag pushes, GitHub releases, and package-manager submissions each need explicit approval of that exact operation in the current interaction or approval at the release environment gate. Green checks alone never authorize publication.
+- Do not change branch protection, merge queues, required CI, or review gates as part of normal work. Keep PR/workstream state and validation evidence in private untracked notes.
 
-The developer may be using the same machine. Never synthesize mouse/keyboard input or take focus without same-turn coordination and confirmation that the machine is free. Earlier permission does not carry forward. Prefer semantic application control or structural UI Automation over coordinate input, but do not treat either as permission to disrupt the desktop.
+## Worktrees and storage
 
-UAC and Secure Desktop are never scripted. Explain the requested action and leave the decision to the operator. Physical unplug/repower remains physical. For supported restorable environment setters, inspect `exosnap-envctl snapshot` and use its declared transaction mechanism; pair begin with restore and leave the journal clean. An unbound alias requires deliberate binding, not automatic device selection. Human/read-only classifications must not be bypassed with an undocumented API.
+- Use `.worktrees/<short-name>/` for linked checkouts and `.workspace` for untracked notes/evidence. Document justified exceptions for Windows path limits, isolated/cloud filesystems, or incompatible tooling in private notes. Independently managed clones retain their own ownership. Each checkout owns its writable CMake/Ninja `build/` and Cargo `tools/target/`; share compatible artifact caches, not mutable build graphs or generated QML.
+- Retain active and open-PR worktrees and useful warm builds. After merge, retire the worktree once remote commits, clean state, inactivity, locks, and evidence retention are verified. If cleanup is blocked, report the exact blocker. Remove through Git, never forced removal, branch deletion, or broad recursive cleaning; never silently relocate the primary checkout. Do not delete an unmerged worktree without an explicit preserve/discard decision.
 
-A simple launch/smoke check is allowed when it does not seize input. Use adapter/QML tests and `--visual-test` for deterministic behavior/composition before a live run. Know their limits: Edit decode needs real media; capture-excluded overlays cannot be judged from screenshots/PrintWindow; native interactive drag is not programmatic movement. State what remains unobserved.
+## Visual evidence for Qt Quick PRs
 
-`--auto-record` and bare/visual harness modes are argument-configured, not input synthesis. Keep configuration/output isolated and scratch artifacts untracked. Release acceptance uses the production control endpoint against official bytes, not a separately instrumented replacement binary. See [Harnesses](docs/dev/harness-and-tracing.md), [Live Verify](docs/dev/live-verify.md) and [Release verification](docs/dev/release-verify.md).
-
-## Release and merge authority
-
-Preparing or testing a release does not authorize publication. Creating or pushing a version tag, publishing a GitHub release and submitting a package-manager version each require the user's explicit approval of that exact operation in the current interaction, or the maintainer's approval at the `release` environment gate of the release workflow. A green verification report is evidence, not permission.
-
-Use `cargo exo-dev pr open` and `cargo exo-dev pr merge` for their validation rules. `pr merge --confirm` is a mechanical guard, not authorization. Pass it only after approval to merge that exact pull request. Work in a branch and preserve Git history.
-
-## Source hygiene and language
-
-Prefer self-explanatory code. Comments explain non-obvious correctness, safety, invariants, ownership/ordering, compatibility workarounds or intentional deviations, not what a line visibly does. API documentation is concise and caller-facing: behavior, constraints, side effects and edge cases, not a restatement of names/types.
-
-No task/audit IDs, commits, issues, pull-request numbers, branch/worktree names, private paths, agent/session narrative or machine-specific paths in source/API documentation. Replace a decision-number pointer with the invariant itself. Link a current architecture section only when larger context is genuinely necessary. Shipped diagnostic/scenario identifiers are actual data contracts, not review provenance.
-
-Developer prose and code comments are English with ASCII punctuation. Preserve technically meaningful notation, names/diacritics and localized strings; identifiers remain ASCII. Rewrite a sentence instead of substituting double hyphens for an em dash. Prefer a second sentence to a prose semicolon. Commands/operators retain required syntax.
-
-Markdown follows the same writing rules. Use fences for literal commands/files/logs/code, not a box around prose. Use a table/list when the set itself is a lookup reference; ordinary explanations stay prose. Write long prose lines with breaks at meaningful boundaries, not a fixed column. Correct text being changed without an unrelated tree-wide style sweep.
-
-Wrap user-visible text for Qt translation as it is written. Current shipped UI is English; German localization is planned. German text uses natural ä/ö/ü/ß, not ASCII transliteration. A font/encoding defect is fixed at that layer. Developer docs remain English regardless of locales.
-
-## Change discipline and validation
-
-Keep work scoped to a subsystem unless a technical dependency requires integration. Record incidental polish separately instead of silently broadening scope. Parallel workers need disjoint file ownership. Do not silently expand product scope or mark a planned control as working.
-
-Use the smallest sufficient build/tests during iteration. Before completion run the full required gate once for the finished tree, including format, diff whitespace, Debug/tests/static checks and Release requirements. Avoid re-running an identical expensive sequence without new evidence to gain. Hardware/visual verification follows the release risk and declared acceptance boundary, not an assumed universal green from fixtures.
-
-`cargo exo-dev test` is the test entry point. It builds the selected tree, isolates Qt/configuration and publishes `Testing/last-run-receipt.json`. Read `reusable`; stale binaries or incomplete test census cannot prove current code. Build and test use a shared host lock per build directory. `--no-build`/`--allow-stale` weaken the claim and must be disclosed.
-
-```powershell
-cargo exo-dev test
-cargo exo-dev test --filter recorder_core.
-cargo exo-dev test --exclude-label live
-cargo exo-dev verify --fast
-cargo exo-dev verify --full
-```
-
-[Build and test](docs/dev/build-and-test.md) covers tools, receipts and documentation checks. Existing probes answer hardware questions before another probe is added. The disposable guest is test infrastructure, not proof of real physical hardware.
+- For visible changes, maintain the PR's cumulative **Visual evidence** section with current captures for each affected surface/state/theme/size. Cover Dark and Light, relevant focus/error states, and responsive sizes when affected. Replace only invalidated evidence; technical-only changes need no recapture.
+- Use revision-matched `cargo exo-dev screenshot` fixtures (inspect `list`, capture targeted `shot` or `sweep`), and inspect the actual images/clips and manifest. PNG by default; short GIF only for motion where stills are insufficient. Do not claim software captures prove native hardware. Never upload personal desktops, window titles, or secrets without explicit authorization.
+- Attach evidence with identifying state/theme/size and honest source revision to the Draft PR, not just a local path or expiring artifact. Follow [harness capture/upload/cleanup](docs/dev/harness-and-tracing.md#deterministic-visual-capture), use scoped temp output, and delete only disposable files after successful upload. If evidence cannot be attached, keep the PR Draft and disclose the limitation. Explain when visual evidence genuinely does not apply.
 
 ## Commits and reporting
 
-[CONTRIBUTING](CONTRIBUTING.md) owns commit/review policy. Use an English Conventional Commits subject, `type(scope): summary`, with `!` for a breaking change. Do not pre-append the pull request's own number; the merge helper adds it once. Rationale, evidence and breaking-change guidance belong in the pull request.
-
-Do not edit CHANGELOG on an ordinary branch. The release-cut tool derives entries from merged subjects. Keep final reports concise and factual: changed behavior/docs, exact checks run, outcomes and remaining limits. Do not claim tests, hardware observations or publication that did not occur.
+Use English Conventional Commits (`type(scope): summary`), with `!` for breaking changes. Do not prepend the PR number or edit CHANGELOG for ordinary PRs. [CONTRIBUTING](CONTRIBUTING.md) owns details. Report what changed, exact checks run, results, and remaining limitations concisely and accurately.

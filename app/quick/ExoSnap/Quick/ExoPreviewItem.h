@@ -1,5 +1,6 @@
 #pragma once
 
+#include "GamepadOverlay.h"
 #include "PreviewMetricsSnapshot.h"
 #include "PreviewUpdateScheduler.h"
 #include "RecordPreviewAdapter.h"
@@ -10,7 +11,10 @@
 #include <QRectF>
 #include <QSize>
 
+#include <exosnap/engine/overlay_shader.h>
 #include <exosnap/engine/preview_tap.h>
+#include <exosnap/engine/recorder_session.h>
+#include <exosnap/engine/visual_scene_runtime.h>
 
 #include <array>
 #include <atomic>
@@ -36,6 +40,11 @@ class ExoPreviewItem : public QQuickItem {
     Q_PROPERTY(bool frameReady READ frameReady NOTIFY frameReadyChanged FINAL)
     Q_PROPERTY(QSize sourceSize READ sourceSize NOTIFY sourceSizeChanged FINAL)
     Q_PROPERTY(QString errorText READ errorText NOTIFY errorTextChanged FINAL)
+    // Transient placement of the identified editing item, in source-content coordinates.
+    Q_PROPERTY(bool webcamVisible READ webcamVisible WRITE setWebcamVisible NOTIFY webcamVisibleChanged FINAL)
+    Q_PROPERTY(QRectF webcamRect READ webcamRect WRITE setWebcamRect NOTIFY webcamRectChanged FINAL)
+    Q_PROPERTY(exosnap::quick::GamepadOverlay* gamepadOverlay READ gamepadOverlay WRITE setGamepadOverlay NOTIFY
+                   gamepadOverlayChanged FINAL)
 
   public:
     explicit ExoPreviewItem(QQuickItem* parent = nullptr);
@@ -58,9 +67,24 @@ class ExoPreviewItem : public QQuickItem {
     [[nodiscard]] QSize sourceSize() const;
     [[nodiscard]] const QString& errorText() const noexcept;
 
+    [[nodiscard]] bool webcamVisible() const noexcept;
+    void setWebcamVisible(bool visible);
+    [[nodiscard]] QRectF webcamRect() const noexcept;
+    void setWebcamRect(const QRectF& rect);
+    // GUI-thread ownership handoff. The render owner registers and prepares its own consumer.
+    void setVisualRuntime(std::shared_ptr<exosnap::engine::VisualSceneRuntime>,
+                          exosnap::engine::SceneItemId placement_item);
+    void visualContentChanged();
+    GamepadOverlay* gamepadOverlay() const {
+        return gamepad_overlay_.data();
+    }
+    void setGamepadOverlay(GamepadOverlay* overlay);
+
     // GUI-thread handoff. Ownership of nt_handle transfers to this item. The
     // handle is opened and closed on the scene-graph render thread.
-    void presentSharedTexture(void* nt_handle, uint32_t width, uint32_t height, exosnap::engine::PreviewTapDesc tap);
+    // Already-composited sources receive only hidden editing overlays.
+    void presentSharedTexture(void* nt_handle, uint32_t width, uint32_t height,
+                              const exosnap::engine::PreviewTapDesc& tap, bool overlays_composited = false);
     void clearSharedTexture();
 
     // GUI thread. One scene update because something the preview shows may have
@@ -93,6 +117,7 @@ class ExoPreviewItem : public QQuickItem {
         exosnap::engine::PreviewTapDesc tap{};
         quint64 generation = 0;
         bool clear = false;
+        bool overlays_composited = false;
     };
 
     static constexpr size_t kMetricWindow = 1024;
@@ -178,6 +203,9 @@ class ExoPreviewItem : public QQuickItem {
     void frameReadyChanged();
     void sourceSizeChanged();
     void errorTextChanged();
+    void webcamVisibleChanged();
+    void webcamRectChanged();
+    void gamepadOverlayChanged();
 
   protected:
     QSGNode* updatePaintNode(QSGNode* old_node, UpdatePaintNodeData*) override;
@@ -186,6 +214,7 @@ class ExoPreviewItem : public QQuickItem {
     // QWindow emits no signal, but it is the transition that ends the window's
     // non-renderable stretch — so it is where an owed frame becomes payable.
     bool eventFilter(QObject* watched, QEvent* event) override;
+    void publishPixelDemand();
 
   private:
     friend class RecordPreviewAdapter;
@@ -194,6 +223,7 @@ class ExoPreviewItem : public QQuickItem {
     bool queueRetainedSource();
     void applyRenderState(bool ready, const QSize& size, const QString& error);
     void postRenderState(quint64 generation, bool ready, QSize size, QString error);
+    void webcamOverlayChanged();
     // The render-thread-owned half of this item's state. Never null.
     [[nodiscard]] Metrics& metrics() const noexcept {
         return render_link_->metrics;
@@ -232,6 +262,14 @@ class ExoPreviewItem : public QQuickItem {
     QMetaObject::Connection scene_graph_initialized_connection_;
     QMetaObject::Connection screen_changed_connection_;
     QMetaObject::Connection frame_swapped_connection_;
+
+    std::shared_ptr<exosnap::engine::VisualSceneRuntime> visual_runtime_;
+    exosnap::engine::SceneItemId placement_item_;
+    bool webcam_visible_ = false;
+    QRectF webcam_rect_{0.0, 0.0, 1.0, 1.0};
+    QPointer<GamepadOverlay> gamepad_overlay_;
+    QMetaObject::Connection gamepad_connection_;
+    quint64 visual_revision_ = 1;
 
     bool frame_ready_ = false;
     QSize source_size_;

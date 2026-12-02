@@ -1,11 +1,13 @@
 #include "ReadyFrameCaptureService.h"
+#include "visual_scene_consumer.h"
 
-#include "../../../../libs/engine/src/gpu_compositor.h"
+#include <exosnap/engine/gpu_compositor.h>
 
 #include <exosnap/engine/cursor_sprite.h>
 #include <exosnap/engine/gpu_hdr_tonemap.h>
 #include <exosnap/engine/preview_shared_texture.h>
 #include <exosnap/engine/webcam_placement.h>
+#include <gamepad/gamepad.h>
 
 #include <QMetaObject>
 #include <QThreadPool>
@@ -17,6 +19,7 @@
 #include <wrl/client.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -190,33 +193,28 @@ bool cropToBgra(ID3D11Device* device, ID3D11DeviceContext* context, ID3D11Textur
     return true;
 }
 
-bool drawWebcam(exosnap::engine::GpuCompositor& compositor, const WebcamSettings& settings, const QImage& input,
-                int width, int height, std::string& error) {
-    if (!settings.enabled || input.isNull())
-        return true;
-    const QImage frame = input.convertToFormat(QImage::Format_ARGB32);
-    exosnap::engine::WebcamPlacement placement;
-    placement.x = settings.overlay.x_norm;
-    placement.y = settings.overlay.y_norm;
-    placement.w = settings.overlay.w_norm;
-    placement.h = settings.overlay.h_norm;
-    placement.mirror = settings.mirror;
-    const exosnap::engine::WebcamPixelRect rect =
-        exosnap::engine::MapWebcamPlacementToContent(placement, 0, 0, width, height);
-    if (!rect.IsValid())
-        return true;
-
-    const auto key = settings.chroma_key.active_color();
-    exosnap::engine::ChromaKeyParams chroma;
-    chroma.enabled = settings.chroma_key.enabled;
-    chroma.r = key.r;
-    chroma.g = key.g;
-    chroma.b = key.b;
-    chroma.tolerance = settings.chroma_key.tolerance;
-    chroma.softness = settings.chroma_key.softness;
-    chroma.spill_reduction = settings.chroma_key.spill_reduction;
-    return compositor.DrawWebcam(frame.constBits(), frame.width(), frame.height(), rect, settings.mirror, chroma, error,
-                                 settings.opacity);
+bool drawVisualScene(exosnap::engine::GpuCompositor& compositor,
+                     const exosnap::engine::VisualSceneConsumer::Frame& frame, int width, int height,
+                     std::string& error) {
+    const exosnap::engine::WebcamPixelRect content{0, 0, width, height};
+    size_t index = 0;
+    for (const auto& view : frame.Items()) {
+        if (view.sprites) {
+            if (!compositor.DrawVisualSprite(index, view.token, view.resource_id, *view.sprites, content, error))
+                return false;
+        } else if (view.gpu) {
+            if (!compositor.DrawVisualGpu(view.gpu->view, view.image_rect, view.item->properties.placement.mirror,
+                                          error, view.image_opacity))
+                return false;
+        } else if (view.cache_valid &&
+                   !compositor.DrawVisualImage(view.token, view.resource_id, view.image_sequence, view.image,
+                                               view.image_rect, view.item->properties.placement.mirror,
+                                               view.item->chroma_key, error, view.image_opacity)) {
+            return false;
+        }
+        ++index;
+    }
+    return true;
 }
 
 bool drawCursor(exosnap::engine::GpuCompositor& compositor, const ReadyFrameSource& source, const QRect& crop,
@@ -316,12 +314,24 @@ void captureOnWorker(ReadyFrameSource source, ReadyFrameComposition composition,
         fail("No Ready preview frame is available");
         return;
     }
-
     std::string error;
     ComPtr<ID3D11Device> device;
     ComPtr<ID3D11DeviceContext> context;
     if (!createDevice(device, context, error)) {
         fail(std::move(error));
+        return;
+    }
+    std::unique_ptr<exosnap::engine::VisualSceneConsumer> consumer;
+    if (composition.visual_runtime) {
+        auto prepared = exosnap::engine::VisualSceneConsumer::Prepare(
+            composition.visual_runtime, {context.Get(), exosnap::engine::NextDeviceGeneration()});
+        if (!prepared.succeeded()) {
+            fail(prepared.error()->context);
+            return;
+        }
+        consumer = std::move(*prepared.value());
+    } else if (!composition.required_gpu_tokens.empty()) {
+        fail("Ready visual runtime is unavailable");
         return;
     }
     ComPtr<ID3D11Device1> device1;
@@ -394,15 +404,50 @@ void captureOnWorker(ReadyFrameSource source, ReadyFrameComposition composition,
         return;
     }
 
+    exosnap::engine::VisualSceneConsumer::Frame visual_frame;
+    if (consumer) {
+        bool sampled = false;
+        const bool waiting_for_gpu = !composition.required_gpu_tokens.empty();
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(waiting_for_gpu ? 5000 : 8);
+        do {
+            if (consumer->NeedsRefresh()) {
+                auto refreshed = consumer->Refresh();
+                if (!refreshed.succeeded()) {
+                    fail(refreshed.error()->context);
+                    return;
+                }
+                if (*refreshed.value() == exosnap::engine::ReadResult::Busy) {
+                    Sleep(waiting_for_gpu ? 5 : 1);
+                    continue;
+                }
+            }
+            visual_frame =
+                consumer->Sample({gamepad::NowCapture100ns()}, {0, 0, crop.width(), crop.height()},
+                                 exosnap::engine::VisualCompositionMode::Recording, composition.required_gpu_tokens);
+            if (visual_frame.HasGpuFrames(composition.required_gpu_tokens)) {
+                sampled = true;
+                break;
+            }
+            visual_frame = {};
+            Sleep(waiting_for_gpu ? 5 : 1);
+        } while (std::chrono::steady_clock::now() < deadline);
+        if (!sampled) {
+            fail("Ready visual scene did not become available before the capture deadline");
+            return;
+        }
+    }
     exosnap::engine::GpuCompositor compositor;
     if (!compositor.Init(device.Get(), context.Get(), crop.width(), crop.height(), error) ||
+        (consumer && (!compositor.PrepareVisualImages(consumer->ImageSources(), error) ||
+                      !compositor.PrepareVisualSprites(consumer->ItemCount(), error))) ||
         !compositor.BeginFrame(bgra.Get(), error) ||
-        !drawWebcam(compositor, composition.webcam, composition.webcam_frame, crop.width(), crop.height(), error) ||
-        (composition.video.capture_cursor && !drawCursor(compositor, source, crop, error))) {
+        (composition.video.capture_cursor && !drawCursor(compositor, source, crop, error)) ||
+        !drawVisualScene(compositor, visual_frame, crop.width(), crop.height(), error)) {
         fail(std::move(error));
         return;
     }
 
+    visual_frame = {};
     std::vector<uint8_t> pixels;
     if (!readback(device.Get(), context.Get(), compositor.Result(), static_cast<uint32_t>(crop.width()),
                   static_cast<uint32_t>(crop.height()), pixels, error)) {
@@ -415,11 +460,11 @@ void captureOnWorker(ReadyFrameSource source, ReadyFrameComposition composition,
 } // namespace
 
 void ReadyFrameCaptureService::Capture(QThreadPool& pool, const ReadyFrameSource& source,
-                                       ReadyFrameComposition composition, Callback callback) {
+                                       const ReadyFrameComposition& composition, Callback callback) {
     // The payload is captured by copy, not moved into a mutable lambda: only a
     // const-callable closure converts to the std::function overload of
-    // QThreadPool::start. Nothing here is expensive to copy — QImage is
-    // implicitly shared and the rest is a handful of small settings structs.
+    // QThreadPool::start. Nothing here is expensive to copy: the camera frame
+    // is a shared immutable snapshot and the rest is a handful of small settings structs.
     // Ownership of source.shared_handle still reaches exactly one worker, which
     // closes it.
     pool.start([source, composition, callback]() { captureOnWorker(source, composition, callback); });

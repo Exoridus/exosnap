@@ -41,12 +41,12 @@ pub fn scenarios() -> Vec<Scenario> {
         // exercises the minimized geometry WGC reports.
         Scenario {
             id: "capture.minimized-window-quiet",
-            revision: 2,
+            revision: 3,
             title: "A minimized quiet window keeps recording without a stall notice",
             class: ScenarioClass::Contract,
-            contract: "a minimized window with a measured halt in captured frames stays free of a new stall notice while recording continues, resumes capturing when restored, and finalizes",
+            contract: "a minimized window with a measured halt in captured frames stays free of a new stall notice while recording continues, supplies new frames to the recording when restored, and finalizes",
             lane: Lane::Gpu,
-            also: &[],
+            also: &[Lane::Preflight],
             tier: Tier::Required,
             requires: &[
                 Capability::InteractiveDesktop,
@@ -132,11 +132,9 @@ fn configure(app: &mut App) -> Step {
             ("video.container", json!("MKV")),
             ("video.videoCodec", json!("H.264")),
             ("video.frameRate", json!(30)),
-            ("audio.systemEnabled", json!(false)),
-            ("audio.appEnabled", json!(false)),
-            ("audio.microphoneEnabled", json!(false)),
         ],
-    )
+    )?;
+    common::disable_recording_audio(app)
 }
 
 fn notifications(app: &mut App) -> Step<Value> {
@@ -236,15 +234,18 @@ fn judge_quiet(notice: Option<&str>, pipeline: &Value) -> Step {
 
 fn judge_resumed(quiet: &Value, restored: &Value) -> Step {
     judge_running(restored)?;
-    let before = quiet["capture"]["framesCaptured"]
-        .as_f64()
-        .ok_or_else(|| Stop::infra("the quiet pipeline sample has no capture.framesCaptured"))?;
-    let after = restored["capture"]["framesCaptured"]
-        .as_f64()
-        .ok_or_else(|| Stop::infra("the restored pipeline sample has no capture.framesCaptured"))?;
+    let accepted = |snapshot: &Value| {
+        snapshot["retainedFrames"]["screenGenerationChanges"]
+            .as_f64()
+            .ok_or_else(|| {
+                Stop::infra("the pipeline sample has no retainedFrames.screenGenerationChanges")
+            })
+    };
+    let before = accepted(quiet)?;
+    let after = accepted(restored)?;
     product_ensure!(
         after > before,
-        "capture did not resume after the window was restored ({before} to {after} frames)"
+        "the recording accepted no fresh screen frames after restore ({before} to {after})"
     );
     Ok(())
 }
@@ -385,12 +386,10 @@ fn window_geometry_live(ctx: &mut Context) -> Step {
             ("video.videoCodec", json!("H.264")),
             ("video.frameRate", json!(30)),
             ("video.cfr", json!(true)),
-            ("audio.systemEnabled", json!(false)),
-            ("audio.appEnabled", json!(false)),
-            ("audio.microphoneEnabled", json!(false)),
             ("app.hideWindowFromCapture", json!(true)),
         ],
     )?;
+    common::disable_recording_audio(&mut app)?;
     let mut stimulus = Stimulus::start(
         ctx,
         StimulusOptions {
@@ -404,7 +403,7 @@ fn window_geometry_live(ctx: &mut Context) -> Step {
     common::select_window(&mut app, &stimulus.title)?;
     let selected = common::record_snapshot(&mut app)?;
     product_ensure!(
-        selected["sourceKindText"] == "WINDOW",
+        selected["captureMode"] == 1,
         "the product selected {:?} instead of the stimulus window",
         selected["sourceKindText"]
     );
@@ -514,12 +513,10 @@ fn region_contract(ctx: &mut Context) -> Step {
             ("video.videoCodec", json!("H.264")),
             ("video.frameRate", json!(30)),
             ("video.cfr", json!(true)),
-            ("audio.systemEnabled", json!(false)),
-            ("audio.appEnabled", json!(false)),
-            ("audio.microphoneEnabled", json!(false)),
             ("app.hideWindowFromCapture", json!(true)),
         ],
     )?;
+    common::disable_recording_audio(&mut app)?;
     let mut stimulus = Stimulus::start(
         ctx,
         StimulusOptions {
@@ -552,7 +549,7 @@ fn region_contract(ctx: &mut Context) -> Step {
         .map_err(|refusal| Stop::infra(format!("record.selectRegion was refused: {refusal}")))?;
     let selected = common::record_snapshot(&mut app)?;
     product_ensure!(
-        selected["sourceKindText"] == "REGION",
+        selected["captureMode"] == 2,
         "the product reports {:?}, not REGION",
         selected["sourceKindText"]
     );
@@ -654,7 +651,7 @@ fn region_selector_interaction(ctx: &mut Context) -> Step {
     common::select_display(&mut app, &device)?;
     let before = common::record_snapshot(&mut app)?;
     product_ensure!(
-        before["sourceKindText"] == "SCREEN",
+        before["captureMode"] == 0,
         "the display target reads {:?}, not SCREEN",
         before["sourceKindText"]
     );
@@ -675,7 +672,7 @@ fn region_selector_interaction(ctx: &mut Context) -> Step {
     let committed = app
         .client
         .poll("record.snapshot", json!({}), secs(10.0), |snapshot| {
-            snapshot["sourceKindText"] == "REGION" && snapshot["sourceName"] == "Screen region"
+            snapshot["captureMode"] == 2
         })?
         .ok_or_else(|| Stop::fail("the pointer drag produced no committed region"))?;
     let drag_w = end.0 - start.0;
@@ -703,7 +700,7 @@ fn region_selector_interaction(ctx: &mut Context) -> Step {
     let restored = app
         .client
         .poll("record.snapshot", json!({}), secs(10.0), |snapshot| {
-            snapshot["sourceKindText"] == "SCREEN"
+            snapshot["captureMode"] == 0
         })?
         .ok_or_else(|| Stop::fail("Escape did not restore the previous capture target"))?;
     product_ensure!(
@@ -761,24 +758,21 @@ mod tests {
 
     #[test]
     fn a_restored_window_must_resume_a_running_capture() {
-        let quiet = json!({"lifecycle": "recording", "capture": {"framesCaptured": 90}});
-        judge_resumed(
-            &quiet,
-            &json!({"lifecycle": "recording", "capture": {"framesCaptured": 150}}),
-        )
-        .unwrap();
+        let sample = |lifecycle: &str, captured: u32, accepted: u32| {
+            json!({
+                "lifecycle": lifecycle,
+                "capture": {"framesCaptured": captured},
+                "retainedFrames": {"screenGenerationChanges": accepted},
+            })
+        };
+        let quiet = sample("recording", 90, 60);
+        judge_resumed(&quiet, &sample("recording", 150, 90)).unwrap();
         assert!(matches!(
-            judge_resumed(
-                &quiet,
-                &json!({"lifecycle": "recording", "capture": {"framesCaptured": 90}})
-            ),
+            judge_resumed(&quiet, &sample("recording", 150, 60)),
             Err(Stop::Fail(_))
         ));
         assert!(matches!(
-            judge_resumed(
-                &quiet,
-                &json!({"lifecycle": "failed", "capture": {"framesCaptured": 150}})
-            ),
+            judge_resumed(&quiet, &sample("failed", 150, 90)),
             Err(Stop::Fail(_))
         ));
     }

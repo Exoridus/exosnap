@@ -4,11 +4,13 @@ use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
+use anyhow::Context as _;
+
 use crate::evidence;
 use crate::host_lock::{self, HostLock, LockKind};
 use crate::msvc;
-use crate::plan::{Check, Event, Plan};
-use crate::process::{StepExit, StepRunner, tail};
+use crate::plan::{Check, Event};
+use crate::process::{StepExit, StepRunner};
 use crate::profile::ProfileSpec;
 use crate::run::{Executor, Outcome, Status};
 use crate::step::StepId;
@@ -58,8 +60,6 @@ struct Opts<'a> {
     cwd: Option<&'a Path>,
     /// Print and record the first compiler, linker or generator error.
     first_error: bool,
-    /// The exit code a script uses to say the tool it delegates to is missing.
-    tool_missing_exit: Option<i32>,
     env: &'a [(String, String)],
 }
 
@@ -67,7 +67,7 @@ pub struct RealExecutor {
     ctx: Context,
     msvc_ready: bool,
     failed_tests: Vec<String>,
-    tests_unfiltered: bool,
+    test_log: Option<PathBuf>,
     /// Inherit marks of the host locks the running step holds.
     lock_env: Vec<(String, String)>,
     /// The locks, MSVC import and environment the test runner uses.
@@ -75,15 +75,12 @@ pub struct RealExecutor {
 }
 
 impl RealExecutor {
-    pub fn new(ctx: Context, plan: &Plan) -> RealExecutor {
-        let tests_unfiltered = plan.check(StepId::Tests).is_some_and(|c| {
-            c.applicable && c.evidence_str("filter").unwrap_or_default().is_empty()
-        });
+    pub fn new(ctx: Context) -> RealExecutor {
         RealExecutor {
             ctx,
             msvc_ready: false,
             failed_tests: Vec::new(),
-            tests_unfiltered,
+            test_log: None,
             lock_env: Vec::new(),
             tests_host: Box::new(crate::test::host::RealHost::default()),
         }
@@ -104,20 +101,7 @@ impl RealExecutor {
             StepExit::Code(0) => Outcome::pass("").with_log(&log_text),
             StepExit::NotFound => {
                 let reason = format!("{program} is not installed or not on PATH");
-                println!();
-                println!("---- {name} ----");
-                println!("{reason}");
-                Outcome::new(Status::ToolMissing, reason).with_log(&log_text)
-            }
-            StepExit::Code(code) if Some(code) == opts.tool_missing_exit => {
-                let reason = tail(&log, usize::MAX)
-                    .into_iter()
-                    .find(|line| line.contains("NOT_RUN"))
-                    .map(|line| line.trim().to_string())
-                    .unwrap_or_else(|| "the tool it delegates to is not installed".into());
-                println!();
-                println!("---- {name} ----");
-                println!("{reason}");
+
                 Outcome::new(Status::ToolMissing, reason).with_log(&log_text)
             }
             StepExit::Code(code) => {
@@ -125,12 +109,8 @@ impl RealExecutor {
                 if opts.first_error
                     && let Some(first) = evidence::first_build_error(&log)
                 {
-                    println!();
-                    println!("---- {name} first error ----");
-                    println!("{first}");
                     detail = format!("{detail}; first error: {first}");
                 }
-                self.ctx.runner.print_tail(name, &log);
                 Outcome::fail(detail).with_log(&log_text)
             }
         }
@@ -148,7 +128,9 @@ impl RealExecutor {
         }
         match msvc::environment() {
             Ok(Some((compiler, variables))) => {
-                println!("msvc: {}", compiler.display());
+                if !self.ctx.runner.output_mode().is_silent() {
+                    println!("msvc: {}", compiler.display());
+                }
                 self.ctx.runner.env = variables
                     .into_iter()
                     .map(|(k, v)| (OsString::from(k), OsString::from(v)))
@@ -187,7 +169,7 @@ impl RealExecutor {
             let path = (kind == LockKind::Tree).then_some(tree.as_path());
             let lock = host_lock::acquire(kind, path, &holder)
                 .map_err(|error| Outcome::fail(format!("{error:#}")))?;
-            if lock.waited().as_secs() >= 2 {
+            if lock.waited().as_secs() >= 2 && !self.ctx.runner.output_mode().is_silent() {
                 let what = match kind {
                     LockKind::Tree => format!("tree lock on {}", tree.display()),
                     LockKind::Build => "host build lock".to_string(),
@@ -201,62 +183,6 @@ impl RealExecutor {
             held.push(lock);
         }
         Ok(held)
-    }
-
-    fn script_tests(&self) -> Outcome {
-        let dir = self.ctx.repo_root.join("scripts/tests");
-        let mut suites: Vec<PathBuf> = std::fs::read_dir(&dir)
-            .map(|entries| {
-                entries
-                    .filter_map(Result::ok)
-                    .map(|e| e.path())
-                    .filter(|p| p.is_file() && p.to_string_lossy().ends_with(".tests.ps1"))
-                    .collect()
-            })
-            .unwrap_or_default();
-        suites.sort();
-        let mut left_to_ctest = 0;
-        if self.tests_unfiltered {
-            let covered = evidence::ctest_script_suites(&self.ctx.repo_root);
-            let before = suites.len();
-            suites.retain(|p| {
-                let name = p.file_name().unwrap().to_string_lossy().into_owned();
-                !covered.contains(&name)
-            });
-            left_to_ctest = before - suites.len();
-        }
-        for suite in &suites {
-            let name = suite.file_name().unwrap().to_string_lossy().into_owned();
-            let stem = name.trim_end_matches(".ps1");
-            let outcome = self.step(
-                &format!("script-tests.{stem}"),
-                "pwsh",
-                vec![
-                    "-NoProfile".into(),
-                    "-NonInteractive".into(),
-                    "-File".into(),
-                    suite.display().to_string(),
-                ],
-                Opts::default(),
-            );
-            if outcome.status != Status::Pass {
-                let mut failed = Outcome::new(
-                    if outcome.status == Status::ToolMissing {
-                        Status::ToolMissing
-                    } else {
-                        Status::Fail
-                    },
-                    format!("{name} failed"),
-                );
-                failed.evidence = outcome.evidence;
-                return failed;
-            }
-        }
-        let mut detail = format!("{} script test file(s)", suites.len());
-        if left_to_ctest > 0 {
-            detail.push_str(&format!("; {left_to_ctest} left to CTest"));
-        }
-        Outcome::pass(detail)
     }
 
     /// `exo-verify.exe` built from the current tree, so a step that needs its
@@ -327,29 +253,14 @@ impl RealExecutor {
         Outcome::pass("format, clippy, tests")
     }
 
-    /// Runs an in-process (native) check. Writes the step's log to the same
-    /// place a spawned process's would land, so `--failure-tail-lines` and the
-    /// receipt's evidence work unchanged; streams that log inside a
-    /// `::group::`/`::endgroup::` pair in CI, matching how `StepRunner::run`
-    /// streams a child process's output; and turns `f`'s result into an
-    /// `Outcome` that can never pass silently.
-    ///
-    /// `f` returns the text to write to the step's log (typically the rendered
-    /// violations or findings) alongside the `Outcome` to report. An `Err`
-    /// becomes `Status::Fail`, printing the same `---- {name} ----` / reason
-    /// block the process path prints for a missing tool -- except when the
-    /// error downcasts to `ToolMissing`, which instead becomes
-    /// `Status::ToolMissing`: a required tool that is absent is never
-    /// conflated with an ordinary failure.
+    /// Persists native diagnostics before presenting them through the same
+    /// console policy as external steps. Missing tools remain a separate verdict.
     fn native(&self, name: &str, f: impl FnOnce() -> anyhow::Result<(String, Outcome)>) -> Outcome {
         let (log_text, mut outcome) = match f() {
             Ok(pair) => pair,
             Err(error) => match error.downcast::<ToolMissing>() {
                 Ok(missing) => {
                     let reason = missing.0;
-                    println!();
-                    println!("---- {name} ----");
-                    println!("{reason}");
                     (reason.clone(), Outcome::new(Status::ToolMissing, reason))
                 }
                 Err(error) => {
@@ -358,24 +269,27 @@ impl RealExecutor {
                 }
             },
         };
-
         let log_path = self.ctx.runner.log_path(name);
-        match std::fs::create_dir_all(&self.ctx.runner.log_dir)
+        if let Err(error) = std::fs::create_dir_all(&self.ctx.runner.log_dir)
             .and_then(|()| std::fs::write(&log_path, &log_text))
         {
-            Ok(()) => outcome = outcome.with_log(&log_path.display().to_string()),
-            Err(error) => eprintln!("exo-dev: could not write {}: {error}", log_path.display()),
+            return Outcome::fail(format!("could not persist {}: {error}", log_path.display()));
         }
-
-        if self.ctx.runner.stream {
-            println!("::group::{name}");
-            for line in log_text.lines() {
-                println!("{line}");
+        outcome = outcome.with_log(&log_path.display().to_string());
+        if self.ctx.runner.streams() {
+            print!("{log_text}");
+            if !log_text.is_empty() && !log_text.ends_with('\n') {
+                println!();
             }
-            println!("::endgroup::");
         }
-        if outcome.status == Status::Fail {
-            self.ctx.runner.print_tail(name, &log_path);
+        if matches!(outcome.status, Status::Fail | Status::ToolMissing) {
+            let detail = outcome.detail.lines().next().unwrap_or_default();
+            let status = format!(
+                "{}: {}",
+                outcome.status.as_str(),
+                detail.chars().take(500).collect::<String>()
+            );
+            self.ctx.runner.print_failure(name, &status, &log_path);
         }
         outcome
     }
@@ -509,6 +423,8 @@ impl RealExecutor {
                 )
             }
             StepId::DocsSuperpowersRemoved => {
+                let git = crate::git::Git::new(&ctx.repo_root);
+                let index_env: Vec<_> = git.index_file().map(|index| ("GIT_INDEX_FILE".to_string(), index.to_string_lossy().into_owned())).into_iter().collect();
                 let exo_verify = match self.exo_verify("docs-superpowers-removed") {
                     Ok(path) => path,
                     Err(outcome) => return outcome,
@@ -522,7 +438,7 @@ impl RealExecutor {
                         "--repo-root".to_string(),
                         self.ctx.repo_root.display().to_string(),
                     ],
-                    Opts::default(),
+                    Opts { env: &index_env, ..Opts::default() },
                 )
             }
             StepId::CommitPolicy => {
@@ -675,7 +591,15 @@ impl RealExecutor {
                     .to_vec(),
                 Opts::default(),
             ),
-            StepId::ScriptTests => self.script_tests(),
+            StepId::AutomationPolicy => self.native("automation-policy", || {
+                let findings = if self.ctx.staged {
+                    crate::automation_policy::check_staged(&self.ctx.repo_root)?
+                } else {
+                    crate::automation_policy::check(&self.ctx.repo_root)?
+                };
+                let ok = findings.is_empty();
+                Ok((findings.join("\n"), if ok { Outcome::pass("automation-policy: OK") } else { Outcome::fail("prohibited automation") }))
+            }),
             StepId::Rust => self.rust(),
             StepId::Configure => {
                 let mut args = vec!["--preset".to_string(), self.ctx.preset.clone()];
@@ -731,7 +655,7 @@ impl RealExecutor {
                     },
                 )
             }
-            StepId::Tests => {
+            StepId::QmlSmoke | StepId::Tests => {
                 let options = crate::test::runner::Options {
                     build_dir: ctx.tree(),
                     config: ctx.config.clone(),
@@ -741,6 +665,14 @@ impl RealExecutor {
                         .unwrap_or_default()
                         .to_string(),
                     jobs: ctx.jobs,
+                    required_tests: check.evidence.get("requiredTests")
+                        .and_then(serde_json::Value::as_array)
+                        .into_iter().flatten().filter_map(serde_json::Value::as_str)
+                        .map(str::to_string).collect(),
+                    build_targets: check.evidence.get("buildTargets")
+                        .and_then(serde_json::Value::as_array)
+                        .into_iter().flatten().filter_map(serde_json::Value::as_str)
+                        .map(str::to_string).collect(),
                     // The compiler environment an earlier step imported, so
                     // the runner's own build sees the same toolchain.
                     child_env: ctx.runner.env.clone(),
@@ -748,15 +680,26 @@ impl RealExecutor {
                 };
                 let host = self.tests_host.as_ref();
                 let mut failed = Vec::new();
-                let outcome = self.native("tests", || {
+                let mut test_log = None;
+                let outcome = self.native(check.name(), || {
                     let mut console = crate::test::host::Console::captured();
                     let result = crate::test::runner::run(&options, host, &mut console);
+                    test_log = Some(result.log.clone());
                     failed = result.failed_tests.clone();
+                    if check.id == StepId::QmlSmoke {
+                        for (source, name) in [(&result.log, "qml-smoke-ctest.log"),
+                            (&result.receipt_path, "qml-smoke-receipt.json")] {
+                            if source.is_file() {
+                                std::fs::copy(source, ctx.runner.log_dir.join(name))?;
+                            }
+                        }
+                    }
                     Ok((console.text().to_string(), tests_outcome(&result)))
                 });
                 failed.sort();
                 failed.dedup();
                 self.failed_tests = failed;
+                self.test_log = test_log;
                 outcome
             }
             StepId::CppCheck => self.native("cppcheck", || {
@@ -780,6 +723,20 @@ impl RealExecutor {
                     Outcome::fail("cppcheck reported findings")
                 };
                 Ok((log, outcome))
+            }),
+            StepId::ClangTidyQuick => self.native("clang-tidy-quick", || {
+                let changed: Vec<String> = serde_json::from_value(
+                    check.evidence.get("changedFiles").cloned().context("missing quick source scope")?,
+                )?;
+                let report = crate::lint::clang_tidy::run_quick(
+                    &ctx.repo_root, &ctx.tree(), &changed, 0, None, None, &ctx.runner.env,
+                )?;
+                let outcome = if let Some(reason) = &report.skip_reason {
+                    Outcome::new(Status::Skip, reason)
+                } else {
+                    Outcome::pass(format!("{} direct translation unit(s); full analysis still required", report.analyzed))
+                };
+                Ok((report.summary(), outcome))
             }),
             StepId::ClangTidy => {
                 // The compiler import has run (see `execute`): the fingerprint
@@ -805,6 +762,14 @@ impl RealExecutor {
                 let build_dir = self.ctx.tree();
                 let jobs = self.ctx.jobs;
                 self.native("clang-tidy", || {
+                    let preflight = if let Some(base) = base.as_deref() {
+                        let changed = crate::git::Git::new(&ctx.repo_root).scope_files(Some(base), false)?;
+                        Some(crate::lint::clang_tidy::run_quick(
+                            &ctx.repo_root, &build_dir, &changed, 0, None, None, &ctx.runner.env,
+                        )?)
+                    } else {
+                        None
+                    };
                     let report = crate::lint::clang_tidy::run_blocking(
                         &ctx.repo_root,
                         &build_dir,
@@ -814,6 +779,7 @@ impl RealExecutor {
                         None,
                         false,
                         None,
+                        &ctx.runner.env,
                     )?;
                     if report.tool_path.as_os_str().is_empty() {
                         // Nothing analysed: base scoping found no affected
@@ -821,10 +787,18 @@ impl RealExecutor {
                         // the human-readable reason.
                         return Ok((format!("{}\n", report.scope), Outcome::pass("")));
                     }
+                    report.write_profile(
+                        &ctx.runner.log_dir.join("clang-tidy-profile.json"),
+                        ctx.head.as_deref(),
+                        ctx.dirty,
+                    )?;
                     let mut log = format!(
                         "clang-tidy      : {}\n",
                         report.tool_path.display()
                     );
+                    if let Some(preflight) = preflight {
+                        log.push_str(&preflight.summary());
+                    }
                     log.push_str(&format!("compile database: {}\n", report.compile_db.display()));
                     log.push_str(&format!(
                         "blocking checks : {}\n",
@@ -962,7 +936,10 @@ impl Executor for RealExecutor {
     fn execute(&mut self, check: &Check) -> Outcome {
         // A step that starts compiler processes needs cl.exe. The import runs
         // before the locks so it does not lengthen their hold.
+        let quick_without_database = check.id == StepId::ClangTidyQuick
+            && !self.ctx.tree().join("compile_commands.json").is_file();
         if check.id.info().locks.build
+            && !quick_without_database
             && let Err(outcome) = self.ensure_compiler()
         {
             return outcome;
@@ -979,45 +956,13 @@ impl Executor for RealExecutor {
         outcome
     }
 
-    /// A failing QML test that reports only an exit code is not a test report.
-    /// Re-run the QuickTest binaries behind the failing names with `-o <file>,txt`
-    /// so the per-function diagnosis exists as evidence.
+    /// Returns retained output from the original test run without starting processes.
     fn diagnose(&mut self, _check: &Check, _outcome: &Outcome) -> Vec<String> {
-        let tree = self.ctx.tree();
-        let registration =
-            evidence::ctest_registration(&tree, &self.ctx.config, &self.ctx.runner.env);
-        if registration.is_empty() {
-            println!();
-            println!(
-                "no CTest registration could be read from {}; the QuickTest re-run is skipped",
-                tree.display()
-            );
-        }
-        let mut produced = Vec::new();
-        for command in evidence::qml_diagnostic_commands(
-            &self.failed_tests,
-            &registration,
-            &self.ctx.runner.log_dir,
-        ) {
-            if !Path::new(&command.file_path).is_file() {
-                continue;
-            }
-            let mut process = crate::process::command(&command.file_path);
-            process.args(&command.arguments);
-            for (key, value) in &self.ctx.runner.env {
-                process.env(key, value);
-            }
-            let _ = crate::process::query(process);
-            if command.output_path.is_file() {
-                println!();
-                println!("---- {} (QuickTest report) ----", command.test_name);
-                for line in tail(&command.output_path, 60) {
-                    println!("{line}");
-                }
-                produced.push(command.output_path.display().to_string());
-            }
-        }
-        produced
+        self.test_log
+            .iter()
+            .filter(|path| path.is_file())
+            .map(|path| path.display().to_string())
+            .collect()
     }
 }
 
@@ -1046,7 +991,7 @@ impl Executor for DryRunExecutor {
         if self.simulate_fail.iter().any(|name| name == check.name()) {
             // A simulated test failure carries a simulated failing test, or the
             // QML diagnostic contract would look satisfied for the wrong reason.
-            if check.id == StepId::Tests {
+            if matches!(check.id, StepId::Tests | StepId::QmlSmoke) {
                 self.failed_tests = vec![SIMULATED_QUICK_TEST.to_string()];
             }
             return Outcome::fail("simulated failure");
@@ -1076,6 +1021,48 @@ mod tests {
     use crate::profile::Profile;
     use crate::scope::Scope;
 
+    #[cfg(windows)]
+    #[test]
+    fn quick_without_a_database_skips_without_importing_or_building() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut executor = executor(&dir.path().join("logs"));
+        executor.ctx.repo_root = dir.path().to_path_buf();
+        std::fs::write(dir.path().join("a.cpp"), "").unwrap();
+        let scope = Scope::of(&["a.cpp".into()]);
+        let plan = plan::build(&plan::tests::input(Profile::PrePush, &scope));
+        let outcome = executor.execute(plan.check(StepId::ClangTidyQuick).unwrap());
+        assert_eq!(outcome.status, Status::Skip);
+        assert!(!executor.msvc_ready);
+        assert!(!executor.ctx.tree().exists());
+        assert!(outcome.detail.contains("no existing compilation database"));
+        let log = std::fs::read_to_string(outcome.evidence["log"].as_str().unwrap()).unwrap();
+        assert!(log.contains("SKIP") && log.contains("full blocking analysis remains required"));
+    }
+
+    #[test]
+    fn native_output_is_fully_persisted_in_compact_mode() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut executor = executor(dir.path());
+        executor.ctx.runner.output = crate::process::OutputMode::Compact;
+        let text = "native diagnostic\n".repeat(20_000);
+        let outcome = executor.native("large-native", || Ok((text.clone(), Outcome::pass("done"))));
+        assert_eq!(outcome.status, Status::Pass);
+        let log = outcome.evidence["log"].as_str().unwrap();
+        assert_eq!(std::fs::read_to_string(log).unwrap(), text);
+    }
+
+    #[test]
+    fn native_log_write_failure_cannot_report_pass() {
+        let dir = tempfile::tempdir().unwrap();
+        let blocked = dir.path().join("file");
+        std::fs::write(&blocked, "occupied").unwrap();
+        let executor = executor(&blocked);
+        let outcome = executor.native("native", || Ok(("complete".into(), Outcome::pass("done"))));
+        assert_eq!(outcome.status, Status::Fail);
+        assert!(outcome.detail.contains("could not persist"));
+        assert!(!outcome.evidence.contains_key("log"));
+    }
+
     fn executor(log_dir: &Path) -> RealExecutor {
         let scope = Scope::everything();
         let input = plan::tests::input(Profile::PrePush, &scope);
@@ -1097,12 +1084,12 @@ mod tests {
             dirty: false,
             runner: StepRunner {
                 log_dir: log_dir.to_path_buf(),
-                stream: false,
+                output: crate::process::OutputMode::Silent,
                 failure_tail_lines: 5,
                 env: Vec::new(),
             },
         };
-        RealExecutor::new(ctx, &plan)
+        RealExecutor::new(ctx)
     }
 
     /// The Tests step against a real configured tree whose one QuickTest
@@ -1153,12 +1140,63 @@ mod tests {
             ["quick.qml.fixture"]
         );
 
-        // The QuickTest diagnosis reads the same names.
-        let registration = evidence::ctest_registration(&build, "Debug", &[]);
-        let commands =
-            evidence::qml_diagnostic_commands(&executor.failed_tests, &registration, logs.path());
-        assert_eq!(commands.len(), 1);
-        assert_eq!(commands[0].test_name, "quick.qml.fixture");
+        assert_eq!(
+            executor.diagnose(plan.check(StepId::Tests).unwrap(), &outcome),
+            [full_log.display().to_string()]
+        );
+    }
+
+    #[test]
+    fn native_diagnosis_never_restarts_missing_qt_log() {
+        use crate::test_support::test_runner::cmake_path;
+
+        let root = tempfile::tempdir().unwrap();
+        let marker = root.path().join("restarted.txt");
+        let source = root.path().join("console_fixture.rs");
+        let binary = root.path().join(if cfg!(windows) {
+            "console_fixture.exe"
+        } else {
+            "console_fixture"
+        });
+        std::fs::write(
+            &source,
+            format!("fn main() {{ std::fs::write({marker:?}, b\"restarted\").unwrap(); }}"),
+        )
+        .unwrap();
+        let built = crate::process::command("rustc")
+            .arg(&source)
+            .arg("-o")
+            .arg(&binary)
+            .output()
+            .unwrap();
+        assert!(
+            built.status.success(),
+            "{}",
+            String::from_utf8_lossy(&built.stderr)
+        );
+        std::fs::write(root.path().join("CTestTestfile.cmake"), format!(
+            "add_test(quick.qml.fixture \"{}\")\nset_tests_properties(quick.qml.fixture PROPERTIES LABELS \"phase.hermetic;quicktest\")\n", cmake_path(&binary)
+        )).unwrap();
+        let original = root.path().join("original-ctest.log");
+        std::fs::write(&original, "Qt platform plugin could not be initialized\n").unwrap();
+        let mut executor = executor(root.path());
+        executor.ctx.build_dir = root.path().display().to_string();
+        executor.failed_tests = vec!["quick.qml.fixture".into()];
+        executor.test_log = Some(original.clone());
+        let scope = Scope::everything();
+        let plan = plan::build(&plan::tests::input_for_spec(
+            plan::tests::full_test_spec(false),
+            &scope,
+        ));
+        let diagnostics = executor.diagnose(
+            plan.check(StepId::Tests).unwrap(),
+            &Outcome::fail("startup failed"),
+        );
+        assert!(
+            !marker.exists(),
+            "diagnosis restarted the registered test executable"
+        );
+        assert_eq!(diagnostics, [original.display().to_string()]);
     }
 
     #[test]
@@ -1188,6 +1226,9 @@ mod tests {
     fn run_result(exit_code: i32, reasons: &[&str]) -> crate::test::runner::RunResult {
         use crate::test::receipt::{Freshness, Receipt};
         let receipt = Receipt {
+            build_targets: Vec::new(),
+            resolved_test_targets: Vec::new(),
+            failure_classification: None,
             run_id: String::new(),
             started_utc: String::new(),
             finished_utc: None,

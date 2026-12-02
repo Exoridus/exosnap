@@ -39,6 +39,74 @@ fn check<'a>(receipt: &'a Value, name: &str) -> &'a Value {
 }
 
 #[test]
+fn compact_output_reports_each_executed_check_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_exo-dev"))
+        .args([
+            "verify",
+            "--profile",
+            "ci-lint",
+            "--event",
+            "push",
+            "--dry-run",
+            "--output",
+            "compact",
+            "--result-path",
+        ])
+        .arg(dir.path().join("receipt.json"))
+        .current_dir(repo_root())
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert!(text.contains("RUN sanity"), "{text}");
+    assert_eq!(text.matches("PASS sanity ").count(), 1, "{text}");
+    assert!(!text.contains("simulated"), "{text}");
+    assert!(text.contains("summary:"), "{text}");
+}
+
+#[test]
+fn silent_output_keeps_the_receipt_and_failure_exit() {
+    let dir = tempfile::tempdir().unwrap();
+    let receipt = dir.path().join("receipt.json");
+    let output = Command::new(env!("CARGO_BIN_EXE_exo-dev"))
+        .args([
+            "verify",
+            "--profile",
+            "ci-lint",
+            "--event",
+            "push",
+            "--dry-run",
+            "--simulate-fail",
+            "format",
+            "--output",
+            "silent",
+            "--result-path",
+        ])
+        .arg(&receipt)
+        .current_dir(repo_root())
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(
+        output.stdout.is_empty(),
+        "{}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    assert!(
+        output.stderr.is_empty(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let result: Value = serde_json::from_slice(&std::fs::read(receipt).unwrap()).unwrap();
+    assert_eq!(result["result"], "failed");
+}
+
+#[test]
 fn an_all_green_scoped_run_exits_zero_and_says_so() {
     let dir = tempfile::tempdir().unwrap();
     let (code, receipt) = exo_dev(
@@ -54,6 +122,34 @@ fn an_all_green_scoped_run_exits_zero_and_says_so() {
 // Build and tests moved off pre-commit/pre-push (see profile::LOCAL_STEPS):
 // ci-build-debug is where they now block, so that is what these two
 // simulated-failure tests exercise.
+
+#[test]
+fn an_early_qml_failure_stops_build_analysis_and_full_tests() {
+    let dir = tempfile::tempdir().unwrap();
+    let (code, receipt) = exo_dev(
+        &[
+            "verify",
+            "--profile",
+            "ci-build-debug",
+            "--event",
+            "pull_request",
+            "--dry-run",
+            "--simulate-fail",
+            "qml-smoke",
+        ],
+        &dir.path().join("r.json"),
+    );
+    assert_ne!(code, 0);
+    if cfg!(windows) {
+        assert_eq!(check(&receipt, "qml-smoke")["status"], "FAIL");
+        for name in ["build", "clang-tidy", "tests"] {
+            assert!(
+                ["NOT_RUN", "SKIPPED_DEPENDENCY"]
+                    .contains(&check(&receipt, name)["status"].as_str().unwrap())
+            );
+        }
+    }
+}
 
 #[test]
 fn a_simulated_build_failure_exits_non_zero_and_skips_the_tests() {
@@ -193,4 +289,17 @@ fn ci_lint_plans_the_build_free_cppcheck_pass() {
     );
     assert_eq!(code, 0);
     assert!(planned_names(&receipt).contains(&"cppcheck".to_string()));
+}
+
+#[test]
+fn quick_clang_tidy_requires_an_explicit_base() {
+    let output = Command::new(env!("CARGO_BIN_EXE_exo-dev"))
+        .args(["lint", "clang-tidy", "--quick"])
+        .current_dir(repo_root())
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(error.contains("--base"), "{error}");
+    assert!(!error.contains("unexpected argument"), "{error}");
 }

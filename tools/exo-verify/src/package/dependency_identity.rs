@@ -102,6 +102,11 @@ const EXPECTED_VENDORED: &[(&str, &str, &str)] = &[
         "header only (NVENC entry points, resolved at runtime)",
     ),
     ("fonts", "app/assets/fonts", "compiled into the Qt resource"),
+    (
+        "controller-artwork",
+        "app/assets/gamepad",
+        "compiled into the Qt resource",
+    ),
 ];
 
 const FFMPEG_LIBRARY_MAJORS: &[&str] = &["AVFORMAT", "AVCODEC", "AVUTIL", "SWRESAMPLE"];
@@ -208,6 +213,7 @@ pub fn derive(repo_root: &Path) -> Result<DependencyInventory> {
     entries.push(ffmpeg_entry(&ffmpeg_text)?);
 
     let third_party_text = std::fs::read_to_string(&third_party_path)?;
+    entries.push(sdl_entry(&third_party_text)?);
     for (name, linkage) in EXPECTED_FETCH_CONTENT {
         let Some(pin) = fetch_content_pin(&third_party_text, name) else {
             bail!(
@@ -235,6 +241,23 @@ pub fn derive(repo_root: &Path) -> Result<DependencyInventory> {
     }
 
     Ok(DependencyInventory { entries })
+}
+
+fn sdl_entry(text: &str) -> Result<DependencyEntry> {
+    static PIN: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+        r"(?is)FetchContent_Declare\(\s*sdl3\s+URL\s+(https://github\.com/libsdl-org/SDL/releases/download/release-([0-9.]+)/SDL3-devel-[0-9.]+-VC\.zip)\s+URL_HASH\s+SHA256=([0-9a-f]{64})\s"
+    ).unwrap()
+    });
+    let Some(pin) = PIN.captures(text) else {
+        bail!("dependency identity: no readable SDL3 SDK URL, version and SHA-256 pin");
+    };
+    Ok(DependencyEntry {
+        version: Some(pin[2].to_string()),
+        source: Some(pin[1].to_string()),
+        archive_sha256: Some(pin[3].to_ascii_lowercase()),
+        ..DependencyEntry::named("SDL3", "dynamic, application-local runtime")
+    })
 }
 
 /// The FFmpeg entry: the archive is pinned by tag and SHA-256 rather than by
@@ -333,6 +356,7 @@ mod tests {
         );
         write(root, "third_party/nvidia/nvEncodeAPI.h", "#pragma once");
         write(root, "app/assets/fonts/font.txt", "font");
+        write(root, "app/assets/gamepad/controller.svg", "<svg/>");
         write(
             root,
             "cmake/VendorFFmpeg.cmake",
@@ -368,6 +392,9 @@ mod tests {
             )
         })
         .collect();
+        let declarations = format!(
+            "{declarations}\nFetchContent_Declare(\n sdl3\n URL https://github.com/libsdl-org/SDL/releases/download/release-3.4.20/SDL3-devel-3.4.20-VC.zip\n URL_HASH SHA256=1EC3009655EE37B1F73E52B3B120ACC5AFD8ABAF9532F3303B1Bf1DFE91B5969\n)\n"
+        );
         write(root, "third_party/CMakeLists.txt", &declarations);
         dir
     }
@@ -395,6 +422,25 @@ mod tests {
                 .unwrap_or_else(|| panic!("'{expected}' is missing from the dependency identity"));
             assert!(entry.source.is_some(), "'{expected}' has no source");
         }
+    }
+
+    #[test]
+    fn sdl_records_the_runtime_archive_pin_without_gameinput() {
+        let inventory = derive(&repo_root()).unwrap();
+        let entry = inventory.find("SDL3").expect("SDL3 runtime missing");
+        assert!(inventory.find("GameInput").is_none());
+        assert_eq!(entry.version.as_deref(), Some("3.4.20"));
+        assert_eq!(
+            entry.archive_sha256.as_deref(),
+            Some("1ec3009655ee37b1f73e52b3b120acc5afd8abaf9532f3303b1bf1dfe91b5969")
+        );
+        assert!(
+            entry
+                .source
+                .as_deref()
+                .unwrap()
+                .ends_with("SDL3-devel-3.4.20-VC.zip")
+        );
     }
 
     #[test]

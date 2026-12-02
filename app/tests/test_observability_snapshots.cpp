@@ -13,6 +13,7 @@
 #include "observability/EnvironmentSnapshot.h"
 #include "observability/EventQuery.h"
 #include "observability/PipelineSnapshotJson.h"
+#include "observability/SessionQuery.h"
 #include "observability/SettingsSnapshot.h"
 #include "observability/WindowIdentity.h"
 
@@ -20,14 +21,20 @@
 #include "diagnostics/EngineLogBridge.h"
 #include "diagnostics/StructuredLog.h"
 
+#include "../../libs/engine/src/pipeline_diagnostics_aggregator.h"
+
 #include <gtest/gtest.h>
 
 #include <QCoreApplication>
+#include <QDir>
+#include <QFile>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QJsonValue>
+#include <QTemporaryDir>
 
+#include <chrono>
 #include <filesystem>
 #include <string>
 
@@ -35,6 +42,31 @@ using namespace exosnap;
 using namespace exosnap::observability;
 
 namespace {
+
+TEST(SessionQuery, LegacyFailureDetailsAreNotExposed) {
+    QTemporaryDir temporary;
+    ASSERT_TRUE(temporary.isValid());
+    ASSERT_TRUE(QDir(temporary.path()).mkdir(QStringLiteral("reports")));
+    const QJsonObject failure{{QStringLiteral("phase"), QStringLiteral("Mux")},
+                              {QStringLiteral("hresult"), QStringLiteral("0x80004005")},
+                              {QStringLiteral("detail"), QStringLiteral("Open \"D:/Private Folder/\u00e9tude.mkv\"")}};
+    QFile file(temporary.filePath(QStringLiteral("reports/session-legacy.json")));
+    ASSERT_TRUE(file.open(QIODevice::WriteOnly));
+    const auto bytes = QJsonDocument(QJsonObject{{QStringLiteral("error"), failure}}).toJson();
+    ASSERT_EQ(file.write(bytes), bytes.size());
+    file.close();
+
+    const QString original_log = diagnostics::AppLog::logFilePath();
+    diagnostics::AppLog::setLogFilePathForTesting(temporary.filePath(QStringLiteral("exosnap.log")));
+    const QJsonObject reply = SessionReportById(QStringLiteral("legacy"));
+    diagnostics::AppLog::setLogFilePathForTesting(original_log);
+
+    ASSERT_TRUE(reply.value(QStringLiteral("available")).toBool());
+    const auto error = reply.value(QStringLiteral("report")).toObject().value(QStringLiteral("error")).toObject();
+    EXPECT_EQ(error.value(QStringLiteral("phase")).toString(), QStringLiteral("Mux"));
+    EXPECT_EQ(error.value(QStringLiteral("hresult")).toString(), QStringLiteral("0x80004005"));
+    EXPECT_FALSE(error.contains(QStringLiteral("detail")));
+}
 
 QCoreApplication* EnsureApplication() {
     if (auto* existing = QCoreApplication::instance())
@@ -87,10 +119,12 @@ exosnap::engine::RecordingDiagnosticsSnapshot HealthyRecording() {
     s.capture.acquire_peak_ms = 2.1;
 
     s.compositor.active = true;
+    s.compositor.timing_availability = exosnap::engine::MetricAvailability::Available;
     s.compositor.latest_ms = 0.5;
     s.compositor.frames_composed = 749;
 
     s.video_encoder.frames_encoded = 748;
+    s.video_encoder.timing_availability = exosnap::engine::MetricAvailability::Available;
     s.video_encoder.frames_submitted = 748;
     s.video_encoder.latest_ms = 3.0;
     s.video_encoder.p99_ms = 3.1;
@@ -158,6 +192,33 @@ TEST(PipelineSnapshotJson, ProblemDropsUseTheEngineDefinitionAndNotTheTotal) {
               static_cast<double>(s.capture.frames_dropped_problem()));
 }
 
+TEST(PipelineSnapshotJson, QueueIdentityAndByteMeasurementsKeepUnknownValuesNull) {
+    auto snapshot = HealthyRecording();
+    snapshot.video_queue.retained_bytes = 128;
+    snapshot.video_queue.peak_retained_bytes = 256;
+    snapshot.video_queue.byte_capacity = 64;
+    snapshot.audio_queue.byte_capacity = 32 * 1024 * 1024;
+    const auto json = PipelineSnapshotToJson(snapshot);
+    EXPECT_EQ(At(json, {"videoQueue", "identity"}).toString(), QStringLiteral("encodedMux"));
+    EXPECT_EQ(At(json, {"audioQueue", "identity"}).toString(), QStringLiteral("audioPremux"));
+    EXPECT_EQ(At(json, {"videoQueue", "retainedBytes"}).toDouble(), 128);
+    EXPECT_EQ(At(json, {"videoQueue", "peakRetainedBytes"}).toDouble(), 256);
+    EXPECT_EQ(At(json, {"videoQueue", "byteCapacity"}).toDouble(), 64);
+    EXPECT_EQ(At(json, {"audioQueue", "byteCapacity"}).toDouble(), 32 * 1024 * 1024);
+    EXPECT_TRUE(At(json, {"audioQueue", "retainedBytes"}).isNull());
+    EXPECT_TRUE(At(json, {"audioQueue", "peakRetainedBytes"}).isNull());
+}
+
+TEST(PipelineSnapshotJson, VfrEncoderHeartbeatsStaySeparateFromCfrDuplicates) {
+    auto snapshot = HealthyRecording();
+    snapshot.capture.frames_duplicated = 5;
+    snapshot.capture.vfr_encoder_heartbeats = 72;
+    const auto json = PipelineSnapshotToJson(snapshot);
+    EXPECT_EQ(At(json, {"capture", "duplicates"}).toDouble(), 5);
+    EXPECT_EQ(At(json, {"capture", "vfrEncoderHeartbeats"}).toDouble(), 72);
+    EXPECT_EQ(At(json, {"capture", "problemDrops"}).toDouble(), 0);
+}
+
 TEST(PipelineSnapshotJson, WindowCaptureReportsPresentCadenceAsUnsupportedNotMerelyMissing) {
     exosnap::engine::RecordingDiagnosticsSnapshot s = HealthyRecording();
     s.capture.source_type = exosnap::engine::CaptureSourceType::Window;
@@ -195,9 +256,50 @@ TEST(PipelineSnapshotJson, TimingsAreNamedAsCpuSubmissionAndNeverAsGpuTime) {
     EXPECT_EQ(At(json, {"encoder", "timingSemantics"}).toString(), QStringLiteral("submitToBitstreamReady"));
     EXPECT_EQ(At(json, {"captureTiming", "semantics"}).toString(), QStringLiteral("cpuAcquireAndCopy"));
     EXPECT_EQ(At(json, {"disk", "latencySemantics"}).toString(), QStringLiteral("bufferedWriteCall"));
-    // This pipeline takes no GPU timestamp. If a key ever appears that claims
-    // one, it has to be backed by a real measurement first.
+    // Independent GPU pass samples cannot back a frame-wide value.
     EXPECT_FALSE(json.value(QStringLiteral("compositor")).toObject().contains(QStringLiteral("gpuTimeMs")));
+}
+
+TEST(PipelineSnapshotJson, TimingWindowsExpireIndependentlyOfRecordingActivityAndContainerSupport) {
+    using namespace exosnap::engine;
+    using namespace std::chrono_literals;
+    PipelineDiagnosticsAggregator agg;
+    DiagnosticsStaticConfig config;
+    config.split_supported = true;
+    agg.Reset(1, config);
+    SessionStats stats;
+    stats.encoded_video_packets = 1;
+    const auto start = std::chrono::steady_clock::time_point{} + 10s;
+    const auto before = PipelineSnapshotToJson(agg.BuildSnapshot(start, stats, DiagnosticsLifecycle::Recording, 0.0));
+    EXPECT_TRUE(At(before, {"disk", "latestWriteMs"}).isNull());
+
+    agg.OnCompositorSubmit(start, 0.0, true);
+    agg.OnEncodeLatency(start, 0.0);
+    agg.OnDiskWrite(start, 0.0, 512);
+    const auto measured =
+        PipelineSnapshotToJson(agg.BuildSnapshot(start + 10ms, stats, DiagnosticsLifecycle::Recording, 0.01));
+    EXPECT_TRUE(At(measured, {"compositor", "latestMs"}).isDouble());
+    EXPECT_EQ(At(measured, {"encoder", "p99Ms"}).toDouble(-1.0), 0.0);
+    EXPECT_EQ(At(measured, {"disk", "latestWriteMs"}).toDouble(-1.0), 0.0);
+
+    const auto expired =
+        PipelineSnapshotToJson(agg.BuildSnapshot(start + 2100ms, stats, DiagnosticsLifecycle::Paused, 0.01));
+    EXPECT_TRUE(At(expired, {"compositor", "active"}).toBool());
+    EXPECT_EQ(At(expired, {"encoder", "framesEncoded"}).toDouble(), 1.0);
+    EXPECT_EQ(At(expired, {"disk", "bytesWritten"}).toDouble(), 512.0);
+    EXPECT_TRUE(At(expired, {"compositor", "latestMs"}).isNull());
+    EXPECT_TRUE(At(expired, {"encoder", "p99Ms"}).isNull());
+    EXPECT_TRUE(At(expired, {"mux", "latestWriteMs"}).isNull());
+    EXPECT_TRUE(At(expired, {"disk", "latestWriteMs"}).isNull());
+    EXPECT_TRUE(At(expired, {"mux", "reorderPackets"}).isDouble());
+
+    config.split_supported = false;
+    agg.Reset(2, config);
+    agg.OnDiskWrite(start, 1.0, 512);
+    const auto without_splits =
+        PipelineSnapshotToJson(agg.BuildSnapshot(start + 10ms, stats, DiagnosticsLifecycle::Recording, 0.01));
+    EXPECT_EQ(At(without_splits, {"disk", "latestWriteMs"}).toDouble(-1.0), 1.0);
+    EXPECT_TRUE(At(without_splits, {"mux", "reorderPackets"}).isNull());
 }
 
 TEST(PipelineSnapshotJson, EncoderInitIsOmittedUntilAnEncoderWasConfigured) {
@@ -394,6 +496,12 @@ TEST(DiagnosticsResultsJson, OptimisationBundlesIntoTheTipChipAndIsNotAlwaysVisi
 // settings.snapshot
 // ---------------------------------------------------------------------------
 
+TEST(SettingsSnapshotJson, ObsoleteEditorPreferenceIsNotReported) {
+    const QJsonObject app = SettingsSnapshotToJson({}).value(QStringLiteral("app")).toObject();
+    EXPECT_TRUE(app.contains(QStringLiteral("showNotifications")));
+    EXPECT_FALSE(app.contains(QStringLiteral("openEditorWhenFinished")));
+}
+
 TEST(SettingsSnapshotJson, RequestedAndEffectiveDifferencesAreReportedFieldByField) {
     SettingsSnapshotInputs inputs;
     inputs.requested = MakeDefaultPreset().config;
@@ -463,6 +571,28 @@ TEST(SettingsSnapshotJson, RunningLevelComesFromTheEncoderAndNotFromASecondCopyO
     EXPECT_EQ(At(json, {"effective", "video", "encoderPreset"}).toString(), QStringLiteral("P6"));
     EXPECT_EQ(At(json, {"running", "encoderPreset"}).toString(), QStringLiteral("P6"));
     EXPECT_TRUE(At(json, {"running", "live"}).toBool());
+}
+
+TEST(SettingsSnapshotJson, AdvancedNvencDiagnosticsDistinguishRequestedAndRunningValues) {
+    SettingsSnapshotInputs inputs;
+    inputs.requested = MakeDefaultPreset().config;
+    inputs.requested.output.nvenc_tuning.bframes = 3;
+    inputs.requested.output.nvenc_tuning.multipass = exosnap::engine::NvencMultipass::FullResolution;
+    inputs.effective = inputs.requested;
+    inputs.running.valid = true;
+    inputs.running.bframes = 2;
+    inputs.running.backend_b_ref_mode = "middle";
+    inputs.running.backend_multipass = "single";
+    inputs.running.input_slots = 24;
+    inputs.running.output_depth = 22;
+    const auto json = SettingsSnapshotToJson(inputs);
+    EXPECT_EQ(At(json, {"requested", "video", "nvencTuning", "bframes"}).toInt(), 3);
+    EXPECT_EQ(At(json, {"requested", "video", "nvencTuning", "multipass"}).toString(), "full");
+    EXPECT_EQ(At(json, {"running", "bframes"}).toInt(), 2);
+    EXPECT_EQ(At(json, {"running", "backendBRefMode"}).toString(), "middle");
+    EXPECT_EQ(At(json, {"running", "backendMultipass"}).toString(), "single");
+    EXPECT_EQ(At(json, {"running", "inputSlots"}).toInt(), 24);
+    EXPECT_EQ(At(json, {"running", "outputDepth"}).toInt(), 22);
 }
 
 TEST(SettingsSnapshotJson, TheOutputFolderIsReportedAsItsRootAndNeverInFull) {
@@ -717,6 +847,7 @@ TEST(EnvironmentSnapshotJson, PresentUnavailabilityNamesTheProvidersOwnState) {
     EXPECT_EQ(nothing_seen.value(QStringLiteral("reason")).toString(), QStringLiteral("noPresentObserved"));
     EXPECT_TRUE(nothing_seen.value(QStringLiteral("mode")).isNull());
     EXPECT_TRUE(nothing_seen.value(QStringLiteral("tearing")).isNull());
+    EXPECT_TRUE(nothing_seen.value(QStringLiteral("traceLostPresentCount")).isNull());
 
     diagnostics::PresentSample sample;
     sample.available = true;
@@ -734,6 +865,13 @@ TEST(EnvironmentSnapshotJson, PresentUnavailabilityNamesTheProvidersOwnState) {
     EXPECT_EQ(measured.value(QStringLiteral("mode")).toString(), QStringLiteral("independentFlip"));
     EXPECT_TRUE(measured.value(QStringLiteral("tearing")).toBool());
     EXPECT_EQ(measured.value(QStringLiteral("presentCount")).toDouble(), 900.0);
+    EXPECT_TRUE(measured.value(QStringLiteral("traceLostPresentCount")).isNull())
+        << "an uninstrumented backend must not report zero losses";
+
+    sample.trace_lost_present_count = 7;
+    inputs.present.sample = sample;
+    const QJsonObject incomplete = EnvironmentSnapshotToJson(inputs).value(QStringLiteral("present")).toObject();
+    EXPECT_EQ(incomplete.value(QStringLiteral("traceLostPresentCount")).toDouble(), 7.0);
 }
 
 TEST(EnvironmentSnapshotJson, AudioEndpointsCarryNamesAndDefaultsButNoEndpointIds) {
@@ -967,3 +1105,125 @@ TEST_F(EventQueryTest, TheQueryIsBoundedByTheRingAndNeverUnbounded) {
 }
 
 } // namespace
+
+TEST(PipelineSnapshotJson, VisualObservationsDistinguishUnavailableFromMeasuredZero) {
+    auto snapshot = HealthyRecording();
+    const auto missing = PipelineSnapshotToJson(snapshot);
+    EXPECT_EQ(At(missing, {"visual", "host", "availability"}).toString(), QStringLiteral("unavailable"));
+    EXPECT_TRUE(At(missing, {"visual", "host", "acceptedCpuImages"}).isNull());
+    EXPECT_TRUE(At(missing, {"visual", "host", "droppedCpuImageAttempts"}).isNull());
+    EXPECT_TRUE(At(missing, {"visual", "host", "busyHostReads"}).isNull());
+    EXPECT_EQ(At(missing, {"visual", "recordingSampler", "availability"}).toString(), QStringLiteral("unavailable"));
+    EXPECT_TRUE(At(missing, {"visual", "recordingSampler", "historySamples"}).isNull());
+    EXPECT_TRUE(At(missing, {"visual", "recordingSampler", "busyHistoryReads"}).isNull());
+    EXPECT_TRUE(At(missing, {"visual", "recordingSampler", "missingHistoryReads"}).isNull());
+    EXPECT_EQ(At(missing, {"visual", "providerSources", "availability"}).toString(), QStringLiteral("unavailable"));
+    EXPECT_TRUE(At(missing, {"visual", "providerSources", "rows"}).isNull());
+
+    snapshot.visual_runtime.emplace();
+    snapshot.visual_sampler = exosnap::engine::VisualSamplerCounters{1, 0, 0};
+    snapshot.visual_sources.emplace();
+    const auto measured = PipelineSnapshotToJson(snapshot);
+    EXPECT_EQ(At(measured, {"visual", "host", "availability"}).toString(), QStringLiteral("available"));
+    EXPECT_EQ(At(measured, {"visual", "host", "scope"}).toString(),
+              QStringLiteral("runtimeLifetimeAllSourcesAndConsumers"));
+    EXPECT_EQ(At(measured, {"visual", "host", "acceptedCpuImages"}).toDouble(-1), 0);
+    EXPECT_EQ(At(measured, {"visual", "host", "droppedCpuImageAttempts"}).toDouble(-1), 0);
+    EXPECT_EQ(At(measured, {"visual", "host", "busyHostReads"}).toDouble(-1), 0);
+    EXPECT_EQ(At(measured, {"visual", "recordingSampler", "availability"}).toString(), QStringLiteral("available"));
+    EXPECT_EQ(At(measured, {"visual", "recordingSampler", "scope"}).toString(),
+              QStringLiteral("recordingSessionVisibleItems"));
+    EXPECT_EQ(At(measured, {"visual", "recordingSampler", "historySamples"}).toDouble(-1), 1);
+    EXPECT_EQ(At(measured, {"visual", "recordingSampler", "busyHistoryReads"}).toDouble(-1), 0);
+    EXPECT_EQ(At(measured, {"visual", "recordingSampler", "missingHistoryReads"}).toDouble(-1), 0);
+    EXPECT_EQ(At(measured, {"visual", "providerSources", "availability"}).toString(), QStringLiteral("available"));
+    EXPECT_TRUE(At(measured, {"visual", "providerSources", "rows"}).toArray().isEmpty());
+    EXPECT_FALSE(
+        PipelineSnapshotToJson(exosnap::engine::RecordingDiagnosticsSnapshot{}).contains(QStringLiteral("visual")));
+}
+
+TEST(PipelineSnapshotJson, VisualSourceSelfReportDoesNotInventAHostObservation) {
+    auto snapshot = HealthyRecording();
+    exosnap::engine::VisualSourceDiagnostics reported;
+    reported.source_id = "source-a";
+    reported.type_id = "builtin.webcam";
+    reported.item_ids = {"item-a", "item-b"};
+    reported.runtime_generation = 4;
+    reported.request_revision = 7;
+    reported.provider_phase = "waiting";
+    reported.provider_error_code = 4;
+    exosnap::engine::VisualSourceDiagnostics unreported;
+    unreported.source_id = "source-b";
+    snapshot.visual_sources = std::vector{reported, unreported};
+    const auto json = PipelineSnapshotToJson(snapshot);
+    EXPECT_EQ(At(json, {"visual", "providerSources", "scope"}).toString(), QStringLiteral("currentAcceptedScene"));
+    const auto rows = At(json, {"visual", "providerSources", "rows"}).toArray();
+    ASSERT_EQ(rows.size(), 2);
+    const auto first = rows[0].toObject();
+    EXPECT_EQ(first.value(QStringLiteral("sourceId")).toString(), QStringLiteral("source-a"));
+    EXPECT_EQ(first.value(QStringLiteral("itemIds")).toArray().size(), 2);
+    EXPECT_EQ(first.value(QStringLiteral("runtimeGeneration")).toDouble(), 4);
+    EXPECT_EQ(first.value(QStringLiteral("requestRevision")).toDouble(), 7);
+    EXPECT_EQ(At(first, {"provider", "availability"}).toString(), QStringLiteral("available"));
+    EXPECT_EQ(At(first, {"provider", "phase"}).toString(), QStringLiteral("waiting"));
+    EXPECT_EQ(At(first, {"provider", "errorCode"}).toDouble(), 4);
+    const auto second = rows[1].toObject();
+    EXPECT_TRUE(second.value(QStringLiteral("runtimeGeneration")).isNull());
+    EXPECT_TRUE(second.value(QStringLiteral("requestRevision")).isNull());
+    EXPECT_EQ(At(second, {"provider", "availability"}).toString(), QStringLiteral("unavailable"));
+    EXPECT_TRUE(At(second, {"provider", "phase"}).isNull());
+    EXPECT_TRUE(At(second, {"provider", "errorCode"}).isNull());
+    EXPECT_TRUE(At(json, {"visual", "host", "acceptedCpuImages"}).isNull());
+    EXPECT_FALSE(first.contains(QStringLiteral("latestArrival")));
+    EXPECT_FALSE(first.contains(QStringLiteral("imageGeneration")));
+}
+
+TEST(PipelineSnapshotJson, NativeGamepadTimingSeparatesPendingQueriesAndMeasuredZero) {
+    engine::RecordingDiagnosticsSnapshot snapshot;
+    snapshot.valid = true;
+    engine::VisualSourceDiagnostics source;
+    source.native_gamepad.emplace();
+    source.native_gamepad->generation = 3;
+    source.native_gamepad->latest_sample_100ns = 1234;
+    source.native_gamepad->render_cpu.Add(0);
+    source.native_gamepad->render_cpu.Add(4);
+    source.native_gamepad->render_cpu.Add(2);
+    snapshot.visual_sources = std::vector{source};
+    snapshot.visual_runtime.emplace();
+    snapshot.visual_runtime->reserved_gpu_bytes = 0;
+    const auto json = PipelineSnapshotToJson(snapshot);
+    const auto rows = At(json, {"visual", "providerSources", "rows"}).toArray();
+    const auto native = rows[0].toObject().value("nativeGamepad").toObject();
+    EXPECT_EQ(native.value("generation").toDouble(), 3);
+    EXPECT_EQ(native.value("latestSample100ns").toDouble(), 1234);
+    const auto cpu = native.value("renderCpu").toObject();
+    EXPECT_EQ(cpu.value("samples").toDouble(), 3);
+    EXPECT_EQ(cpu.value("latestMs").toDouble(), 2);
+    EXPECT_EQ(cpu.value("averageMs").toDouble(), 2);
+    EXPECT_EQ(cpu.value("maximumMs").toDouble(), 4);
+    EXPECT_EQ(cpu.value("totalMs").toDouble(), 6);
+    EXPECT_TRUE(native.value("renderGpuSpan").toObject().value("latestMs").isNull());
+    EXPECT_EQ(native.value("renderGpuSpan").toObject().value("availability").toString(), "unavailable");
+    EXPECT_EQ(At(json, {"visual", "host", "reservedGpuBytes"}).toDouble(-1), 0);
+
+    snapshot.visual_sources->front().native_gamepad->render_gpu_span.Add(0);
+    const auto measured = PipelineSnapshotToJson(snapshot);
+    const auto gpu = At(measured, {"visual", "providerSources", "rows"})
+                         .toArray()[0]
+                         .toObject()
+                         .value("nativeGamepad")
+                         .toObject()
+                         .value("renderGpuSpan")
+                         .toObject();
+    EXPECT_EQ(gpu.value("availability").toString(), "available");
+    EXPECT_EQ(gpu.value("latestMs").toDouble(-1), 0);
+
+    snapshot.visual_sources->front().native_gamepad.reset();
+    snapshot.visual_runtime->reserved_gpu_bytes.reset();
+    const auto absent = PipelineSnapshotToJson(snapshot);
+    const auto missing =
+        At(absent, {"visual", "providerSources", "rows"}).toArray()[0].toObject().value("nativeGamepad").toObject();
+    EXPECT_EQ(missing.value("availability").toString(), "unavailable");
+    EXPECT_FALSE(missing.contains("renderCpu"));
+    EXPECT_TRUE(At(absent, {"visual", "host", "reservedGpuBytes"}).isNull());
+}

@@ -1,7 +1,15 @@
 #pragma once
 
+#include <exosnap/engine/audio_routing_model.h>
 #include <exosnap/engine/audio_track_model.h>
+#include <exosnap/engine/background_io.h>
 #include <exosnap/engine/color_metadata.h>
+#include <exosnap/engine/overlay_sprites.h>
+#include <exosnap/engine/record_request_id.h>
+#include <exosnap/engine/recording_media_types.h>
+#include <exosnap/engine/split_trigger_source.h>
+#include <exosnap/engine/visual_frame.h>
+#include <exosnap/engine/visual_scene_runtime.h>
 
 #include "backend_tuning.h"
 #include "codec_types.h"
@@ -25,19 +33,15 @@
 
 namespace exosnap::engine {
 
+struct AudioManifest1;
+
 // ---------------------------------------------------------------------------
-// WebcamFrameProvider — injected into RecorderConfig for compositing
+// Compatibility frame adapter for non-recording callers.
 // ---------------------------------------------------------------------------
 
-// Called by VideoThread to pull the latest webcam BGRA frame.
+// Supplies snapshots to compatibility adapters outside recorder composition.
 // Implementations must be thread-safe: TryGetFrame is called from VideoThread.
 // The provider must remain alive for the duration of Record().
-struct WebcamFrameSnapshot {
-    int width = 0;
-    int height = 0;
-    uint64_t generation = 0;
-    std::vector<uint8_t> bgra;
-};
 
 struct WebcamFrameProvider {
     // Returns true and fills out_width/out_height/out_bgra with the LATEST captured
@@ -59,51 +63,13 @@ struct WebcamFrameProvider {
     // Providers should override this to share their immutable published frame.
     virtual std::shared_ptr<const WebcamFrameSnapshot> Snapshot() {
         auto frame = std::make_shared<WebcamFrameSnapshot>();
-        if (!TryGetFrame(frame->width, frame->height, frame->bgra, frame->generation))
+        if (!TryGetFrame(frame->width, frame->height, frame->pixels, frame->generation))
             return {};
         return frame;
     }
     virtual ~WebcamFrameProvider() = default;
 };
 
-// ---------------------------------------------------------------------------
-// WebcamConfig
-// ---------------------------------------------------------------------------
-
-struct WebcamConfig {
-    bool enabled = false;
-
-    // Not owned — must outlive the recording session.  nullptr = disabled.
-    WebcamFrameProvider* frame_provider = nullptr;
-
-    // Overlay placement as fraction [0,1] of encode frame dimensions.
-    float overlay_x_norm = 0.0f;
-    float overlay_y_norm = 0.0f;
-    float overlay_w_norm = 0.25f;
-    float overlay_h_norm = 0.25f;
-
-    // Horizontal mirror (left/right flip) of the webcam image before compositing.
-    // No vertical flip is performed.  Must match the Record-preview mirror state.
-    bool mirror = false;
-
-    // Uniform overlay opacity [0,1]; 1.0 = fully opaque. Applied to the sprite's
-    // alpha after chroma keying, so keyed edges and overall fade compose correctly.
-    float opacity = 1.0f;
-
-    // Chroma key. chroma_r/g/b hold the resolved active key color (caller
-    // computes this from WebcamChromaKeySettings::active_color() before handing
-    // config to the engine; the engine never needs to know the color mode).
-    bool chroma_key_enabled = false;
-    uint8_t chroma_r = 0;
-    uint8_t chroma_g = 255;
-    uint8_t chroma_b = 0;
-    float chroma_tolerance = 0.40f;
-    float chroma_softness = 0.15f;
-    float chroma_spill_reduction = 0.30f;
-};
-
-// Live-mutable subset of WebcamConfig, updatable while Record() runs.
-// Device/resolution/fps are not here: changing those requires a capture restart.
 struct WebcamOverlayLive {
     bool enabled = false; // allows mid-recording show/hide of the PiP
     float overlay_x_norm = 0.0f;
@@ -126,21 +92,10 @@ struct WebcamOverlayLive {
     bool operator==(const WebcamOverlayLive&) const = default;
 };
 
-// What an overlay update actually put into effect. Returned rather than assumed,
-// because a caller cannot tell the three outcomes apart from the request alone:
-// the session may not be recording, the values may have been clamped on the way
-// in, and only an update that reached the state advances the sequence.
-//
-// `applied` is read back from the session after the store, not copied from the
-// request. A measurement that compared a recording against what was asked for
-// would report a clamp as a defect.
+// Accepted scene projection for legacy automation. The sequence is the accepted
+// ConfigRevision. Repeating unchanged settings can retain the same revision.
 struct AppliedWebcamOverlay {
-    // Advances only on an update that reached the session state. A caller can
-    // therefore tell a second identical request from a dropped one.
     uint64_t sequence = 0;
-    // The performance counter read immediately after the store, in the same
-    // 100 ns units the engine's timestamps use. A lower bound on when the state
-    // was in effect -- not the timestamp of any frame.
     uint64_t applied_qpc_100ns = 0;
     WebcamOverlayLive applied;
 };
@@ -214,14 +169,6 @@ struct CaptureRegion {
 };
 
 // Microphone channel mapping policy for MIC capture in M4 Phase 4.2.
-enum class MicChannelMode {
-    Auto,
-    PreserveStereo,
-    MonoMix,
-    LeftToStereo,
-    RightToStereo,
-};
-
 // ---------------------------------------------------------------------------
 // Split recording (SPLIT-RECORDING-R1 / SPLIT-BY-SIZE-R1)
 // ---------------------------------------------------------------------------
@@ -252,15 +199,6 @@ struct RecordingSplitSettings {
     bool operator==(const RecordingSplitSettings&) const = default;
 };
 
-// What triggered a split. Shared by the manual button and the global hotkey so
-// they route through the exact same typed command path.
-enum class SplitTriggerSource {
-    AutomaticDuration,
-    AutomaticSize,
-    ManualButton,
-    Hotkey,
-};
-
 // Metadata for one finalized media segment, emitted via SegmentCallback as each
 // segment's container is closed (including the final segment at session end).
 struct CompletedSegment {
@@ -275,6 +213,13 @@ struct CompletedSegment {
     // than inferred from an outstanding split request, which may never have
     // reached a boundary (a split asked for while paused, or just before stop).
     bool session_end = false;
+    std::shared_ptr<const AudioManifest1> audio_manifest;
+    std::shared_ptr<const RecordingMediaDescriptor> media_descriptor;
+    uint64_t session_start_ns = 0;
+    uint64_t duration_ns = 0;
+    std::optional<RecordingSegmentSeal> seal;
+    // The next writer's admitted path, if it opened successfully at this boundary.
+    std::filesystem::path next_path;
 };
 
 // Invoked from the mux worker thread as each segment is finalized. Must be
@@ -302,8 +247,8 @@ using SegmentCallback = std::function<void(const CompletedSegment&)>;
 // (preview_tap.h): SDR / HDR-tone-map / 4:4:4 sessions share a samplable SDR or
 // 10-bit surface (PreviewTapTransform::None); a native HDR10 session shares its
 // linear scRGB FP16 pre-encode surface (ScrgbHdr — tone-map before display).
-// The only session that never fires is the already-PQ R10G10B10A2 native
-// sub-path, which has no linear surface to share. Must be set before Record();
+// A PQ10 desktop is linearized before composition, so every session fires.
+// Must be set before Record();
 // the callback is captured at Record() start and does not survive
 // Stop()/Record() cycles.
 using PreviewSharedHandleCallback =
@@ -489,6 +434,9 @@ struct RecorderConfig {
     // Phase 2 legacy compatibility: empty plan means single audio track.
     AudioTrackPlan audio_track_plan;
 
+    // Authoritative when present. An empty resolved plan explicitly records no audio.
+    std::optional<ResolvedAudioPlan> resolved_audio_plan;
+
     // When false, no audio threads are started and audio_track_plan is ignored.
     // Default true preserves backward compatibility: empty plan -> WasapiLoopbackSrc.
     bool record_audio = true;
@@ -600,12 +548,15 @@ struct RecorderConfig {
     // (coordinates in virtual screen space). Target.kind must be Kind::Monitor.
     std::optional<CaptureRegion> crop_region;
 
-    // Optional webcam overlay composited into the recorded video.
-    WebcamConfig webcam;
+    // Host data retained by the session until all workers have ended.
+    std::shared_ptr<VisualSceneRuntime> visual_scene;
 
     // Automatic/manual segment splitting. Default Off == single-file recording.
     RecordingSplitSettings split;
 };
+
+// In-process identity for explicit configuration values. Not a persistent file or codec fingerprint.
+[[nodiscard]] std::string RuntimeConfigContentKey(const RecorderConfig& config);
 
 [[nodiscard]] inline constexpr EffectiveCaptureBackend ResolveCaptureBackend(const RecorderConfig& config) noexcept {
     return ResolveCaptureBackend(config.target.kind, config.capture_backend);
@@ -722,17 +673,6 @@ struct RecorderResult {
 // RecorderSession
 // ---------------------------------------------------------------------------
 
-// Identifies one recording from the moment a caller decides to record until the
-// matching Record() call returns, so Stop() can name the recording it means.
-using RecordRequestId = uint64_t;
-
-// Matches every recording. For a caller that never overlaps a stop with the
-// preparation of a different recording.
-inline constexpr RecordRequestId kUnscopedRecordRequest = 0;
-
-// Mints an id that no other call returns. Process-wide and thread-safe.
-[[nodiscard]] RecordRequestId NextRecordRequestId() noexcept;
-
 class RecorderSession {
   public:
     RecorderSession();
@@ -799,18 +739,23 @@ class RecorderSession {
     // request_id scopes the call exactly as it does for Stop().
     void SetAudioSourceMuted(AudioSourceKind kind, bool muted,
                              RecordRequestId request_id = kUnscopedRecordRequest) noexcept;
+    // Addresses a logical source in the active plan without restarting capture.
+    bool SetAudioSourceMuted(const AudioSourceId& id, bool muted, RecordRequestId request_id = kUnscopedRecordRequest);
 
     void SetSegmentCallback(SegmentCallback cb);
+    // Captured at Record(). Applies only to background index I/O, never mux payload.
+    void SetBackgroundIoAdmission(BackgroundIoAdmission admission);
+    [[nodiscard]] bool HasCommittedRecordingClipInterval(RecordRequestId request_id) const;
 
-    // Thread-safe live webcam overlay update. Honoured from the moment
-    // Record(request_id) has taken over the session state. No-op if request_id is
-    // not that recording (as for Stop()) or if the session was started without a
-    // webcam frame provider.
-    // Returns what was put into effect, or nothing when there is no live session
-    // to apply it to. See AppliedWebcamOverlay: the reported state is read back
-    // from the session, so a clamped request reports the clamped value.
-    std::optional<AppliedWebcamOverlay> UpdateWebcamOverlay(const WebcamOverlayLive& overlay,
-                                                            RecordRequestId request_id = kUnscopedRecordRequest);
+    // Returns a finite committed snapshot without waiting for new recorder output.
+    // The caller owns background journal/media reads and must recheck source identity.
+    Outcome<MediaIndexSnapshot> FreezeRecordingMediaIndex(RecordRequestId request_id = kUnscopedRecordRequest);
+
+    // The host scene last submitted by the compositor. Zero means no scene has reached it.
+    [[nodiscard]] std::optional<ConfigRevision>
+    CompositedVisualSceneRevision(RecordRequestId request_id = kUnscopedRecordRequest) const;
+    [[nodiscard]] std::optional<uint64_t>
+    CompositedVisualSceneSequence(RecordRequestId request_id = kUnscopedRecordRequest) const;
 
     // Register a stats callback invoked approximately every 264 ms from an
     // internal worker thread.  Must be set before calling Record().
@@ -841,16 +786,18 @@ class RecorderSession {
     void SetPreviewFramePublishedCallback(PreviewFramePublishedCallback cb);
 
     // Request a one-shot BGRA frame snapshot from the next composed video frame.
-    // The callback fires from VideoThread with (success, width, height, bgra_bytes, error).
-    // No-op if request_id is not the recording Record() is running (as for
-    // Stop()) or a snapshot is already pending. Accepted from the moment Record()
-    // has taken over the session state, so a request made before the first frame
-    // is served by that frame. If the session ends while the request is pending
-    // the callback fires with success=false.
+    // Requests are accepted once Record() takes over the session state and until
+    // snapshot admission closes during shutdown. A mismatched request_id or
+    // another pending snapshot causes the request to be ignored. The video
+    // worker delivers a served request. Record() delivers a failure for a
+    // pending request when preparation fails or the session ends.
     using FrameSnapshotCallback = std::function<void(bool, uint32_t, uint32_t, std::vector<uint8_t>, std::string)>;
     void RequestFrameSnapshot(FrameSnapshotCallback callback, RecordRequestId request_id = kUnscopedRecordRequest);
 
   private:
+    friend class RecorderSessionTestAccess;
+    RecorderResult RecordImpl(const RecorderConfig& config, RecordRequestId request_id,
+                              const std::function<void()>& on_prepared_output);
     struct Impl;
     Impl* m_impl = nullptr;
 };

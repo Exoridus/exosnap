@@ -4,9 +4,11 @@
 
 #include <QObject>
 #include <QString>
+#include <QVariantMap>
 #include <QtQmlIntegration/qqmlintegration.h>
 
 #include <functional>
+#include <optional>
 
 namespace exosnap::quick {
 
@@ -30,22 +32,11 @@ class ShellAdapter : public QObject {
     QML_ELEMENT
     QML_UNCREATABLE("ShellAdapter is provided by the application")
 
-    // Canonical navigation order (product decision):
-    // Record, Settings, Diagnostics, About — four direct destinations in the
-    // title band, in this order. Named here so a navigation request never has
-    // to spell a bare integer.
-    //
-    // LogsPage is retained as the LEGACY request spelling for the Logs view.
-    // The shell normalizes it to DiagnosticsPage plus DiagnosticsLogs, so the
-    // control channel and old callers keep working while the visible band has
-    // no fifth destination. AboutPage keeps its own identity (4); the legacy 3
-    // is never reinterpreted as About.
-    //
-    // Device is deliberately absent: it owned no user-selectable configuration,
-    // and its read-only adapter/encoder capability content now lives in
-    // Diagnostics, which is where what ExoSnap OBSERVES belongs.
+    // Navigation order is Record, Edit, Settings, Diagnostics, About.
+    // Numeric identities remain stable for automation and relaunch requests.
+    // LogsPage is the legacy alias for Diagnostics with its logs section.
   public:
-    enum Page { RecordPage = 0, SettingsPage = 1, DiagnosticsPage = 2, LogsPage = 3, AboutPage = 4 };
+    enum Page { RecordPage = 0, SettingsPage = 1, DiagnosticsPage = 2, LogsPage = 3, AboutPage = 4, EditPage = 5 };
     Q_ENUM(Page)
 
     // The Diagnostics destination's internal views: the overview and the full
@@ -53,6 +44,11 @@ class ShellAdapter : public QObject {
     // own -- the visible destination stays Diagnostics either way.
     enum DiagnosticsSection { DiagnosticsOverview = 0, DiagnosticsLogs = 1 };
     Q_ENUM(DiagnosticsSection)
+
+    enum EditPanel { EditMediaPanel = 0, EditDetailsPanel = 1 };
+    Q_ENUM(EditPanel)
+    enum EditSourceTab { EditHistoryTab = 0, EditMediaTab = 1, EditTransitionsTab = 2 };
+    Q_ENUM(EditSourceTab)
 
   private:
     // ── What is on screen, published by the frontend ──────────────────────────
@@ -75,13 +71,16 @@ class ShellAdapter : public QObject {
     // instead of a phantom fifth page.
     Q_PROPERTY(int diagnosticsSection READ diagnosticsSection WRITE setDiagnosticsSection NOTIFY
                    diagnosticsSectionChanged FINAL)
-    // QCR-001 again: an open edit session is state of the Record destination, so
-    // "the session is loaded" and "the workspace is on screen" are two different
-    // facts. This is the second one.
+    // Effective visibility of the resident Edit destination.
     Q_PROPERTY(bool editSurfaceVisible READ editSurfaceVisible WRITE setEditSurfaceVisible NOTIFY
                    editSurfaceVisibleChanged FINAL)
     Q_PROPERTY(
         bool sourcePickerOpen READ sourcePickerOpen WRITE setSourcePickerOpen NOTIFY sourcePickerOpenChanged FINAL)
+    // The Edit page's side panels as the page laid them out: mediaOpen,
+    // mediaPinned, mediaCanPin, detailsOpen, detailsPinned, detailsCanPin (bool)
+    // and sourceTab (EditSourceTab). Published by EditPage, which owns the
+    // overlay/pin rules; writing it changes nothing on screen.
+    Q_PROPERTY(QVariantMap editPanels READ editPanels WRITE setEditPanels NOTIFY editPanelsChanged FINAL)
 
     Q_PROPERTY(bool closeGuardActive READ closeGuardActive NOTIFY closeGuardChanged FINAL)
     Q_PROPERTY(QString closeGuardTitle READ closeGuardTitle NOTIFY closeGuardChanged FINAL)
@@ -105,6 +104,8 @@ class ShellAdapter : public QObject {
     void setEditSurfaceVisible(bool visible);
     [[nodiscard]] bool sourcePickerOpen() const noexcept;
     void setSourcePickerOpen(bool open);
+    [[nodiscard]] const QVariantMap& editPanels() const noexcept;
+    void setEditPanels(const QVariantMap& panels);
 
     [[nodiscard]] bool closeGuardActive() const noexcept;
     [[nodiscard]] const QString& closeGuardTitle() const noexcept;
@@ -134,6 +135,7 @@ class ShellAdapter : public QObject {
     // enum exists, and Q_ENUM means QML writes ShellAdapter.SettingsPage instead
     // of a 1 that silently means something else after a reorder.
     void navigateToPageRequested(Page page);
+    void audioProfileRequested();
 
     // The source picker, asked for from outside the Record page — today only the
     // control channel. Routed as a request rather than by writing
@@ -141,11 +143,17 @@ class ShellAdapter : public QObject {
     // Popup and the resident-after-first-open contract belong to RecordPage, and
     // a second opener would be a second policy.
     void sourcePickerRequested(bool open);
+    // The Edit side panels and the Media panel's tab, asked for from outside the
+    // page. EditPage applies them through its own toggles, so the narrow-window
+    // rule (one overlay at a time) and the pin width limit still decide.
+    void editPanelRequested(ShellAdapter::EditPanel panel, bool open, bool pinned);
+    void editSourceTabRequested(ShellAdapter::EditSourceTab tab);
 
     void currentPageChanged();
     void diagnosticsSectionChanged();
     void editSurfaceVisibleChanged();
     void sourcePickerOpenChanged();
+    void editPanelsChanged();
 
     void closeGuardChanged();
     // Every guard has cleared; the frontend may close the window now.
@@ -156,7 +164,8 @@ class ShellAdapter : public QObject {
     // otherwise leaves nothing behind that says whether the product refused, asked
     // something nobody saw, or failed to tear down. `kind` is one of the
     // CloseGuardKind keys.
-    void closeDecided(const QString& kind, bool recording, bool exporting, bool remuxing, bool finalizing);
+    void closeDecided(const QString& kind, bool recording, bool exporting, bool remuxing, bool finalizing,
+                      bool editor_dirty);
     // Effects the application must apply. Emitted rather than executed here so
     // the adapter keeps no service references.
     void cancelRemuxRequested();
@@ -166,24 +175,27 @@ class ShellAdapter : public QObject {
   private:
     // Applies the waivers collected so far to a freshly sampled state.
     [[nodiscard]] CloseGuardState currentState() const;
-    void publish(const CloseGuardPrompt& prompt);
+    void publish(const CloseGuardPrompt& prompt, const CloseGuardState& state);
     void clearPrompt();
 
     std::function<CloseGuardState()> state_provider_;
     CloseGuardPrompt prompt_;
+    CloseGuardState prompted_state_;
     // Conditions the user has already answered "proceed" for during this close
     // attempt. Without them the re-evaluation after a confirm would show the
     // same dialog forever, because the effects are asynchronous: cancelling a
     // remux or stopping a recording does not clear the underlying state within
     // this call.
-    bool waived_remux_ = false;
-    bool waived_export_ = false;
-    bool waived_recording_ = false;
+    std::optional<quint64> waived_remux_;
+    std::optional<quint64> waived_export_;
+    std::optional<quint64> waived_recording_;
+    std::optional<quint64> waived_editor_;
     bool active_ = false;
     int current_page_ = RecordPage;
     int diagnostics_section_ = DiagnosticsOverview;
     bool edit_surface_visible_ = false;
     bool source_picker_open_ = false;
+    QVariantMap edit_panels_;
 };
 
 } // namespace exosnap::quick

@@ -5,6 +5,7 @@
 #include "QuickPreviewRgbaConverter.h"
 #include "RecordPreviewAdapter.h"
 #include "RoundedRectClipGeometry.h"
+#include "visual_scene_consumer.h"
 
 #include <QEvent>
 #include <QMetaObject>
@@ -27,8 +28,10 @@
 #include <windows.h>
 #include <wrl/client.h>
 
+#include <exosnap/engine/gpu_compositor.h>
 #include <exosnap/engine/gpu_hdr_tonemap.h>
 #include <exosnap/engine/preview_shared_texture.h>
+#include <exosnap/engine/webcam_placement.h>
 
 #include <algorithm>
 #include <chrono>
@@ -130,6 +133,7 @@ class PreviewTextureNode final : public QSGNode {
             return;
         }
         context_ = device_context;
+        device_generation_ = engine::NextDeviceGeneration();
 
         ComPtr<ID3D11Device1> device1;
         HRESULT hr = device_->QueryInterface(IID_PPV_ARGS(device1.GetAddressOf()));
@@ -173,7 +177,12 @@ class PreviewTextureNode final : public QSGNode {
             return;
         }
 
-        ID3D11Texture2D* display_texture = local_texture_.Get();
+        // Recomposition always starts from the retained desktop or recording tap,
+        // so translucent editing overlays never accumulate over their old pixels.
+        source_texture_ = local_texture_.Get();
+        composition_mode_ = source.overlays_composited ? engine::VisualCompositionMode::CompositedPreview
+                                                       : engine::VisualCompositionMode::IdlePreview;
+        ID3D11Texture2D* display_texture = source_texture_;
         if (tap_.transform != exosnap::engine::PreviewTapTransform::None) {
             if (desc.Format != DXGI_FORMAT_R16G16B16A16_FLOAT) {
                 error = QStringLiteral("The preview transform requires an FP16 scRGB source.");
@@ -216,8 +225,8 @@ class PreviewTextureNode final : public QSGNode {
             }
             rgba_converter_ = std::make_unique<QuickPreviewRgbaConverter>();
             std::string conversion_error;
-            if (!rgba_converter_->initialize(device_.Get(), context_.Get(), local_texture_.Get(), sdr_texture_.Get(),
-                                             width_, height_, conversion_error)) {
+            if (!rgba_converter_->initialize(device_.Get(), context_.Get(), source_texture_, sdr_texture_.Get(), width_,
+                                             height_, conversion_error)) {
                 error = QStringLiteral("Initializing the Quick GPU format conversion failed: %1")
                             .arg(QString::fromStdString(conversion_error));
                 return;
@@ -274,6 +283,8 @@ class PreviewTextureNode final : public QSGNode {
         // state is otherwise inherited by the offscreen conversion pass.
         context_->ClearState();
         context_->CopyResource(local_texture_.Get(), shared_texture_.Get());
+        has_background_ = true;
+        visual_retries_ = 0;
         // The frame is already copied, so this pass still presents it. What a failed
         // release costs is every pass AFTER it: the mutex stays on the consumer key,
         // the producer's 0 ms acquire times out forever, and those passes would all
@@ -281,21 +292,10 @@ class PreviewTextureNode final : public QSGNode {
         // preview that has in fact stopped. Counted apart so the funnel shows it.
         if (FAILED(keyed_mutex_->ReleaseSync(exosnap::engine::kPreviewSharedProducerKey)))
             metrics.release_failures.fetch_add(1, std::memory_order_relaxed);
-        bool converted = true;
-        if (tone_mapper_ != nullptr) {
-            std::string tone_map_error;
-            if (!tone_mapper_->Convert(local_texture_.Get(), sdr_texture_.Get(), tone_map_error)) {
-                error = QString::fromStdString(tone_map_error);
-                converted = false;
-            }
-        } else if (rgba_converter_ != nullptr) {
-            std::string conversion_error;
-            if (!rgba_converter_->convert(conversion_error)) {
-                error = QString::fromStdString(conversion_error);
-                converted = false;
-            }
-        }
+        const bool converted = composeAndConvert(error);
         window->endExternalCommands();
+        if (visual_deferred_)
+            return ConsumeOutcome::TakenButDeferred;
         if (!converted) {
             metrics.conversion_failures.fetch_add(1, std::memory_order_relaxed);
             return ConsumeOutcome::TakenButFailed;
@@ -316,12 +316,128 @@ class PreviewTextureNode final : public QSGNode {
         return ConsumeOutcome::Presented;
     }
 
+    // Exclusive render maintenance at synchronization, before any frame acquisition.
+    bool maintainVisualScene(const std::shared_ptr<engine::VisualSceneRuntime>& runtime,
+                             engine::SceneItemId placement_item, bool draft_visible, const QRectF& draft_rect,
+                             quint64 revision, QString& error) {
+        visual_ready_ = false;
+        if (visual_runtime_ != runtime) {
+            visual_consumer_.reset();
+            visual_runtime_ = runtime;
+            visual_cache_maintenance_ = true;
+        }
+        if (revision != visual_revision_) {
+            visual_revision_ = revision;
+            visual_dirty_ = true;
+            visual_retries_ = 0;
+        }
+        placement_item_ = placement_item;
+        draft_visible_ = draft_visible;
+        draft_rect_ = draft_rect;
+        if (visual_runtime_ && !visual_consumer_) {
+            auto prepared = engine::VisualSceneConsumer::Prepare(visual_runtime_, {context_.Get(), device_generation_});
+            if (!prepared.succeeded()) {
+                error = QString::fromStdString(prepared.error()->context);
+                return false;
+            }
+            visual_consumer_ = std::move(*prepared.value());
+            visual_cache_maintenance_ = !visual_consumer_->NeedsRefresh();
+        } else if (visual_consumer_ && visual_consumer_->NeedsRefresh()) {
+            auto refreshed = visual_consumer_->Refresh();
+            if (!refreshed.succeeded()) {
+                error = QString::fromStdString(refreshed.error()->context);
+                return false;
+            }
+            if (*refreshed.value() == engine::ReadResult::Updated)
+                visual_cache_maintenance_ = true;
+            visual_dirty_ = true;
+            if (*refreshed.value() == engine::ReadResult::Busy) {
+                visual_ready_ = true;
+                return true;
+            }
+        }
+        const bool wants_composition = visual_consumer_ && visual_consumer_->HasItems(composition_mode_);
+        if (wants_composition && !compositor_initialized_) {
+            D3D11_TEXTURE2D_DESC desc{};
+            local_texture_->GetDesc(&desc);
+            std::string detail;
+            if (!compositor_.Init(device_.Get(), context_.Get(), width_, height_, detail, desc.Format,
+                                  tap_.paper_white_scale * 80.0f)) {
+                error = QString::fromStdString(detail);
+                return false;
+            }
+            compositor_initialized_ = true;
+            visual_cache_maintenance_ = true;
+        }
+        if (wants_composition != composes_) {
+            auto* next_source = wants_composition ? compositor_.Result() : local_texture_.Get();
+            if (rgba_converter_) {
+                std::string detail;
+                if (!rgba_converter_->initialize(device_.Get(), context_.Get(), next_source, sdr_texture_.Get(), width_,
+                                                 height_, detail)) {
+                    error = QString::fromStdString(detail);
+                    return false;
+                }
+            } else if (!tone_mapper_) {
+                auto* wrapper = QNativeInterface::QSGD3D11Texture::fromNative(
+                    next_source, window_, QSize(static_cast<int>(width_), static_cast<int>(height_)),
+                    QQuickWindow::TextureIsOpaque);
+                if (!wrapper) {
+                    error = QStringLiteral("Qt Quick could not wrap the composed preview texture.");
+                    return false;
+                }
+                image_node_->setTexture(wrapper);
+                delete std::exchange(texture_wrapper_, wrapper);
+            }
+            source_texture_ = next_source;
+            composes_ = wants_composition;
+            visual_dirty_ = true;
+        }
+        if (visual_cache_maintenance_) {
+            std::string detail;
+            const auto sources =
+                visual_consumer_ ? visual_consumer_->ImageSources() : std::span<const engine::VisualAddress>{};
+            if (!compositor_.PrepareVisualImages(sources, detail) ||
+                !compositor_.PrepareVisualSprites(visual_consumer_ ? visual_consumer_->ItemCount() : 0, detail)) {
+                error = QString::fromStdString(detail);
+                return false;
+            }
+            visual_cache_maintenance_ = false;
+        }
+        visual_ready_ = true;
+        return true;
+    }
+
     void preprocess() override {
         // Render thread, after the sync stage released the GUI thread. Nothing
         // below dereferences the item: the link is render-owned and its atomics
         // stay valid even while ~ExoPreviewItem runs on the other thread.
-        if (!valid_ || window_ == nullptr || link_ == nullptr ||
+        if (!valid_ || !visual_ready_ || window_ == nullptr || link_ == nullptr ||
             !link_->render_loop_active.load(std::memory_order_acquire)) {
+            return;
+        }
+        // A pass asked for by the camera alone, on a desktop with nothing new:
+        // re-compose the retained copy instead of looking at the transport,
+        // which has nothing to give and would book the look as contention.
+        const bool desktop_owed = scheduler_ == nullptr || scheduler_->HasUnrenderedPublish();
+        if (visual_dirty_ && has_background_ && !desktop_owed) {
+            QString error;
+            window_->beginExternalCommands();
+            context_->ClearState();
+            const bool composed = composeAndConvert(error);
+            window_->endExternalCommands();
+            if (!composed) {
+                conversion_error_active_ = true;
+                ExoPreviewItem::RenderLink::publishRenderState(link_, generation_, has_frame_, sourceSize(), error);
+            } else if (visual_deferred_) {
+                retryVisualComposition();
+            } else if (!has_frame_) {
+                has_frame_ = true;
+                if (image_node_)
+                    image_node_->setRect(target_rect_);
+                ExoPreviewItem::RenderLink::publishRenderState(link_, generation_, true, sourceSize(), {});
+            }
+            recordSceneFrame(link_->metrics);
             return;
         }
         // Before the acquire below, so a publish that races this pass stays
@@ -331,6 +447,8 @@ class PreviewTextureNode final : public QSGNode {
         const bool first_frame = !has_frame_;
         const ConsumeOutcome outcome = consume(window_, link_->metrics, error);
         const bool consumed = outcome == ConsumeOutcome::Presented;
+        if (outcome == ConsumeOutcome::TakenButDeferred)
+            retryVisualComposition();
         if (scheduler_ != nullptr) {
             // Both taken cases settle the generation. A frame that was taken and
             // then failed to convert is gone from the last-value slot for good, so
@@ -377,6 +495,8 @@ class PreviewTextureNode final : public QSGNode {
         geometry_rect_ = rect;
         geometry_radius_ = radius;
         geometry_top_radius_ = top_radius;
+        if (normalized_source_rect_ != normalized_source_rect)
+            visual_dirty_ = true; // the overlay is placed inside the content rectangle
         normalized_source_rect_ = normalized_source_rect;
         target_rect_ = rect;
         if (image_node_ != nullptr) {
@@ -392,13 +512,95 @@ class PreviewTextureNode final : public QSGNode {
         return valid_;
     }
     [[nodiscard]] QSize sourceSize() const {
-        return QSize(static_cast<int>(width_), static_cast<int>(height_));
+        return QSize(static_cast<int>(tap_.logical_width ? tap_.logical_width : width_),
+                     static_cast<int>(tap_.logical_height ? tap_.logical_height : height_));
     }
     [[nodiscard]] quint64 generation() const noexcept {
         return generation_;
     }
 
   private:
+    void retryVisualComposition() {
+        if (visual_retries_ < PreviewUpdateScheduler::kRetriesPerMiss) {
+            ++visual_retries_;
+            ExoPreviewItem::RenderLink::requestRetry(link_, generation_);
+        }
+    }
+
+    // Caller brackets external commands. Frame pins end after every synchronous upload.
+    bool composeAndConvert(QString& error) {
+        visual_deferred_ = false;
+        if (composes_) {
+            std::string compositor_error;
+            if (!drawVisualScene(compositor_error)) {
+                error = QString::fromStdString(compositor_error);
+                return false;
+            }
+            if (visual_deferred_)
+                return true;
+        }
+        visual_dirty_ = false;
+        if (tone_mapper_ != nullptr) {
+            std::string tone_map_error;
+            if (!tone_mapper_->Convert(source_texture_, sdr_texture_.Get(), tone_map_error)) {
+                error = QString::fromStdString(tone_map_error);
+                return false;
+            }
+        } else if (rgba_converter_ != nullptr) {
+            std::string conversion_error;
+            if (!rgba_converter_->convert(conversion_error)) {
+                error = QString::fromStdString(conversion_error);
+                return false;
+            }
+        }
+        return true;
+    }
+
+    bool drawVisualScene(std::string& error) {
+        if (!visual_consumer_)
+            return true;
+        const engine::WebcamPixelRect content{
+            qRound(normalized_source_rect_.x() * width_), qRound(normalized_source_rect_.y() * height_),
+            qRound(normalized_source_rect_.width() * width_), qRound(normalized_source_rect_.height() * height_)};
+        auto frame =
+            visual_consumer_->Sample(engine::CaptureTime100ns{gamepad::NowCapture100ns()}, content, composition_mode_);
+        if (frame.Deferred()) {
+            visual_deferred_ = true;
+            visual_dirty_ = true;
+            return true;
+        }
+        if (!compositor_.BeginFrame(local_texture_.Get(), error))
+            return false;
+        size_t item_index = 0;
+        for (const auto& view : frame.Items()) {
+            if (view.sprites) {
+                if (!compositor_.DrawVisualSprite(item_index, view.token, view.resource_id, *view.sprites, content,
+                                                  error))
+                    return false;
+            } else if (view.gpu || view.cache_valid) {
+                auto rect = view.image_rect;
+                if (draft_visible_ && view.item->id == placement_item_) {
+                    auto placement = view.item->properties.placement;
+                    placement.x = static_cast<float>(draft_rect_.x());
+                    placement.y = static_cast<float>(draft_rect_.y());
+                    placement.w = static_cast<float>(draft_rect_.width());
+                    placement.h = static_cast<float>(draft_rect_.height());
+                    rect = engine::MapWebcamPlacementToContent(placement, content.x, content.y, content.w, content.h);
+                }
+                const bool drawn =
+                    view.gpu ? compositor_.DrawVisualGpu(view.gpu->view, rect, view.item->properties.placement.mirror,
+                                                         error, view.image_opacity)
+                             : compositor_.DrawVisualImage(view.token, view.resource_id, view.image_sequence,
+                                                           view.image, rect, view.item->properties.placement.mirror,
+                                                           view.item->chroma_key, error, view.image_opacity);
+                if (!drawn)
+                    return false;
+            }
+            ++item_index;
+        }
+        return true;
+    }
+
     static void recordSceneFrame(ExoPreviewItem::Metrics& metrics) {
         const qint64 rendered_at = nowNs();
         const qint64 previous = metrics.last_scene_frame_ns.exchange(rendered_at, std::memory_order_relaxed);
@@ -429,19 +631,29 @@ class PreviewTextureNode final : public QSGNode {
     }
 
     void releaseGpuResources() {
+        visual_consumer_.reset();
+        visual_cache_maintenance_ = true;
         valid_ = false;
         has_frame_ = false;
+        has_background_ = false;
+        visual_deferred_ = false;
+        visual_retries_ = 0;
         // setTexture() intentionally has no null state. This helper only runs
         // while adopting into a fresh node; replacement deletes the old node
         // in updatePaintNode before constructing the new transport state.
         texture_wrapper_ = nullptr;
         rgba_converter_.reset();
         tone_mapper_.reset();
+        compositor_ = exosnap::engine::GpuCompositor{};
+        composes_ = false;
+        compositor_initialized_ = false;
+        source_texture_ = nullptr;
         sdr_texture_.Reset();
         local_texture_.Reset();
         keyed_mutex_.Reset();
         shared_texture_.Reset();
         context_.Reset();
+        device_generation_ = {};
         device_.Reset();
         width_ = 0;
         height_ = 0;
@@ -461,6 +673,7 @@ class PreviewTextureNode final : public QSGNode {
     QRectF normalized_source_rect_{0.0, 0.0, 1.0, 1.0};
 
     ComPtr<ID3D11Device> device_;
+    engine::DeviceGeneration device_generation_;
     ComPtr<ID3D11DeviceContext> context_;
     ComPtr<ID3D11Texture2D> shared_texture_;
     ComPtr<IDXGIKeyedMutex> keyed_mutex_;
@@ -468,6 +681,25 @@ class PreviewTextureNode final : public QSGNode {
     ComPtr<ID3D11Texture2D> sdr_texture_;
     std::unique_ptr<exosnap::engine::HdrToneMapper> tone_mapper_;
     std::unique_ptr<QuickPreviewRgbaConverter> rgba_converter_;
+    exosnap::engine::GpuCompositor compositor_;
+    bool composes_ = false;
+    bool has_background_ = false;
+    bool visual_deferred_ = false;
+    quint64 visual_retries_ = 0;
+    bool compositor_initialized_ = false;
+    // What the display conversion reads: the composite when this source takes
+    // the overlay, else the private copy.
+    ID3D11Texture2D* source_texture_ = nullptr;
+    std::shared_ptr<engine::VisualSceneRuntime> visual_runtime_;
+    std::unique_ptr<engine::VisualSceneConsumer> visual_consumer_;
+    engine::VisualCompositionMode composition_mode_ = engine::VisualCompositionMode::IdlePreview;
+    engine::SceneItemId placement_item_;
+    bool draft_visible_ = false;
+    QRectF draft_rect_;
+    bool visual_cache_maintenance_ = true;
+    bool visual_ready_ = false;
+    quint64 visual_revision_ = 0;
+    bool visual_dirty_ = false;
     exosnap::engine::PreviewTapDesc tap_{};
     uint32_t width_ = 0;
     uint32_t height_ = 0;
@@ -483,6 +715,10 @@ ExoPreviewItem::ExoPreviewItem(QQuickItem* parent) : QQuickItem(parent) {
     setFlag(ItemHasContents, true);
     setAcceptedMouseButtons(Qt::NoButton);
     render_link_->item = this;
+    connect(this, &QQuickItem::widthChanged, this, &ExoPreviewItem::publishPixelDemand);
+    connect(this, &QQuickItem::heightChanged, this, &ExoPreviewItem::publishPixelDemand);
+    connect(this, &QQuickItem::visibleChanged, this, &ExoPreviewItem::publishPixelDemand);
+    connect(this, &ExoPreviewItem::normalizedSourceRectChanged, this, &ExoPreviewItem::publishPixelDemand);
 }
 
 ExoPreviewItem::~ExoPreviewItem() {
@@ -490,6 +726,8 @@ ExoPreviewItem::~ExoPreviewItem() {
     // to a synchronization stage). Cutting the item out of it here is what makes
     // a publication that lands after this point a no-op rather than a
     // use-after-free; the render thread's half of the link stays valid.
+    if (visual_runtime_)
+        visual_runtime_->SetPreviewPixelDemand(std::nullopt);
     render_link_->item = nullptr;
     setPreviewAdapter(nullptr);
     QMutexLocker lock(&pending_mutex_);
@@ -572,7 +810,7 @@ const QString& ExoPreviewItem::errorText() const noexcept {
 }
 
 void ExoPreviewItem::presentSharedTexture(void* nt_handle, uint32_t width, uint32_t height,
-                                          exosnap::engine::PreviewTapDesc tap) {
+                                          const exosnap::engine::PreviewTapDesc& tap, bool overlays_composited) {
     Q_ASSERT(QThread::currentThread() == thread());
     const quint64 generation = next_generation_++;
     void* pending_handle = duplicateHandle(nt_handle);
@@ -580,8 +818,8 @@ void ExoPreviewItem::presentSharedTexture(void* nt_handle, uint32_t width, uint3
         QMutexLocker lock(&pending_mutex_);
         closeHandle(pending_.handle);
         closeHandle(retained_.handle);
-        retained_ = {nt_handle, width, height, tap, generation, false};
-        pending_ = {pending_handle, width, height, tap, generation, false};
+        retained_ = {nt_handle, width, height, tap, generation, false, overlays_composited};
+        pending_ = {pending_handle, width, height, tap, generation, false, overlays_composited};
     }
     active_generation_.store(generation, std::memory_order_release);
     if (pending_handle == nullptr) {
@@ -600,11 +838,71 @@ void ExoPreviewItem::clearSharedTexture() {
         closeHandle(pending_.handle);
         closeHandle(retained_.handle);
         retained_ = {};
-        pending_ = {nullptr, 0, 0, {}, generation, true};
+        pending_ = {nullptr, 0, 0, {}, generation, true, false};
     }
     active_generation_.store(generation, std::memory_order_release);
     renderLoopFlag().store(false, std::memory_order_release);
     applyRenderState(false, {}, {});
+    update();
+}
+
+bool ExoPreviewItem::webcamVisible() const noexcept {
+    return webcam_visible_;
+}
+
+void ExoPreviewItem::setWebcamVisible(bool visible) {
+    if (webcam_visible_ == visible)
+        return;
+    webcam_visible_ = visible;
+    emit webcamVisibleChanged();
+    webcamOverlayChanged();
+}
+
+QRectF ExoPreviewItem::webcamRect() const noexcept {
+    return webcam_rect_;
+}
+
+void ExoPreviewItem::setWebcamRect(const QRectF& rect) {
+    if (webcam_rect_ == rect)
+        return;
+    webcam_rect_ = rect;
+    emit webcamRectChanged();
+    webcamOverlayChanged();
+}
+
+void ExoPreviewItem::setVisualRuntime(std::shared_ptr<engine::VisualSceneRuntime> runtime,
+                                      engine::SceneItemId placement_item) {
+    Q_ASSERT(QThread::currentThread() == thread());
+    if (visual_runtime_ == runtime && placement_item_ == placement_item)
+        return;
+    if (visual_runtime_)
+        visual_runtime_->SetPreviewPixelDemand(std::nullopt);
+    visual_runtime_ = std::move(runtime);
+    publishPixelDemand();
+    placement_item_ = placement_item;
+    visualContentChanged();
+}
+
+void ExoPreviewItem::visualContentChanged() {
+    Q_ASSERT(QThread::currentThread() == thread());
+    ++visual_revision_;
+    requestSceneUpdate();
+}
+
+void ExoPreviewItem::setGamepadOverlay(GamepadOverlay* overlay) {
+    if (gamepad_overlay_ == overlay)
+        return;
+    QObject::disconnect(gamepad_connection_);
+    gamepad_overlay_ = overlay;
+    const auto refresh = [this]() { visualContentChanged(); };
+    if (overlay)
+        gamepad_connection_ = connect(overlay, &GamepadOverlay::frameChanged, this, refresh);
+    refresh();
+    emit gamepadOverlayChanged();
+}
+
+void ExoPreviewItem::webcamOverlayChanged() {
+    ++visual_revision_;
     update();
 }
 
@@ -639,7 +937,19 @@ const std::shared_ptr<PreviewUpdateScheduler>& ExoPreviewItem::updateScheduler()
     return update_scheduler_;
 }
 
+void ExoPreviewItem::publishPixelDemand() {
+    if (!visual_runtime_)
+        return;
+    visual_runtime_->SetPreviewPixelDemand(engine::ResolvePreviewPixelDemand(
+        width(), height(), window() ? window()->devicePixelRatio() : 0, normalized_source_rect_.width(),
+        normalized_source_rect_.height(), isVisible() && window() && window()->isExposed()));
+}
+
 bool ExoPreviewItem::eventFilter(QObject* watched, QEvent* event) {
+    if (watched == connected_window_ && event &&
+        (event->type() == QEvent::Expose || event->type() == QEvent::DevicePixelRatioChange ||
+         event->type() == QEvent::WindowStateChange))
+        publishPixelDemand();
     if (event != nullptr && event->type() == QEvent::Expose && watched == connected_window_)
         reissuePendingPresentation("expose");
     return QQuickItem::eventFilter(watched, event);
@@ -771,6 +1081,13 @@ QSGNode* ExoPreviewItem::updatePaintNode(QSGNode* old_node, UpdatePaintNodeData*
     if (node == nullptr)
         return nullptr;
 
+    QString visual_error;
+    if (node->valid() && !node->maintainVisualScene(visual_runtime_, placement_item_, webcam_visible_, webcam_rect_,
+                                                    visual_revision_, visual_error)) {
+        postRenderState(node->generation(), false, node->sourceSize(), visual_error);
+        node->setGeometryForRect({}, 0.0, 0.0, normalized_source_rect_);
+        return node;
+    }
     if (node->valid() && isVisible()) {
         node->setGeometryForRect(boundingRect(), corner_radius_, resolvedTopCornerRadius(), normalized_source_rect_);
     } else {
@@ -781,6 +1098,7 @@ QSGNode* ExoPreviewItem::updatePaintNode(QSGNode* old_node, UpdatePaintNodeData*
 
 void ExoPreviewItem::itemChange(ItemChange change, const ItemChangeData& value) {
     QQuickItem::itemChange(change, value);
+    publishPixelDemand();
     if (change == ItemVisibleHasChanged) {
         renderLoopFlag().store(value.boolValue, std::memory_order_release);
         if (value.boolValue)
@@ -806,8 +1124,10 @@ void ExoPreviewItem::itemChange(ItemChange change, const ItemChangeData& value) 
             // is genuinely still owed a render, so this adds no steady-state
             // work whatsoever.
             value.window->installEventFilter(this);
-            screen_changed_connection_ = connect(value.window, &QWindow::screenChanged, this,
-                                                 [this](QScreen*) { reissuePendingPresentation("screen-changed"); });
+            screen_changed_connection_ = connect(value.window, &QWindow::screenChanged, this, [this](QScreen*) {
+                publishPixelDemand();
+                reissuePendingPresentation("screen-changed");
+            });
             // Direct, and deliberately not bound to `this`: frameSwapped is
             // emitted on the render thread, and a queued hop would count the
             // swap whenever the GUI thread next ran rather than when it

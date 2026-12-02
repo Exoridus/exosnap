@@ -3,6 +3,7 @@
 // Windows implementation: WasapiLoopbackSrc (wraps WasapiLoopback).
 
 #include <cstdint>
+#include <optional>
 #include <string>
 
 namespace exosnap::engine {
@@ -31,6 +32,8 @@ struct RawAudioBuffer {
 struct AudioDeviceTiming {
     uint64_t device_position_ns = 0;
     uint64_t qpc_position_ns = 0;
+    uint64_t device_position_frames = 0;
+    bool device_position_frames_valid = false;
 };
 
 // Convert a device sample position (frames) to nanoseconds on that device's
@@ -84,6 +87,12 @@ class IAudioCaptureSource {
     // Number of frames ready in the pending buffer (0 = none).
     virtual uint32_t PendingFrameCount() = 0;
 
+    // After a successful empty poll at QPC Q, no future packet can contain samples
+    // older than Q minus this bound. Unknown prevents an idle finite-end seal.
+    virtual std::optional<uint64_t> MaxCaptureLatencyNs() const {
+        return std::nullopt;
+    }
+
     // Acquire the next available buffer. Only call when PendingFrameCount() > 0.
     virtual bool AcquireBuffer(RawAudioBuffer& out_buf, std::string& out_error) = 0;
 
@@ -94,6 +103,11 @@ class IAudioCaptureSource {
     virtual uint32_t Channels() const = 0;
     virtual AudioSampleFormat SampleFormat() const = 0;
     virtual const std::string& EndpointName() const = 0;
+
+    // Physical capture owns clock correction. Downstream consumers must not correct it again.
+    virtual bool ClockCorrected() const {
+        return false;
+    }
 
     // Raw platform HRESULT of the last fatal acquire failure (e.g. a WASAPI
     // endpoint that was invalidated mid-recording), or 0 (S_OK) when the source

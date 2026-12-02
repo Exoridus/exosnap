@@ -10,6 +10,13 @@ Keep source progress, emitted CFR cadence, GPU elapsed time and CPU submission t
 
 Engine snapshots carry availability alongside values. The application must not turn unavailable into zero, count an invalid snapshot twice, or carry deltas across session generations. Real-drop summaries consistently count backpressure, processing failures and undrained encoder output, not benign coalescing or pre-first-frame slots.
 
+Compositor, encoder and buffered-write timings become unavailable when their rolling windows empty. Session totals and container capabilities do not establish that a timing sample exists. GPU query results describe individual passes. A recorder-wide GPU p99 and GPU bottleneck inference require measurements correlated by frame.
+
+Duration skew compares mux video progress with each aligned audio track that has progressed and reports the greatest difference.
+Video progress advances with accepted picture timestamps and with static VFR holds the video worker has committed through the mux queue.
+The mux publishes the video and audio positions together during recording and on final drain.
+Audio positions are aligned to the session video timeline before the container's codec-delay offset is applied.
+
 ## Measurement-domain providers
 
 Engine snapshots own capture, selection/pacing, recorder GPU passes, encoder, audio, mux/storage and preview measurements. `IPresentProvider`, `IDpcLatencyProvider`, `IGpuTelemetryProvider` and `IVideoMemoryProvider` are separate domain boundaries. Optional facts carry monotonic receipt time, source and adapter/process identity where meaningful. Missing fields remain unavailable. Background probes poll GPU/memory on the diagnostics probe cadence. Polling targets are the unique physical adapters derived from the pipeline role assignment, each tagged with the roles it serves, so one adapter carrying capture, processing and encoder roles is polled once rather than three times. Consumers reject another session/adapter and samples older than 15 seconds (three polling intervals).
@@ -35,6 +42,8 @@ The check declares its tier at creation. A downstream allowlist of diagnostic ID
 
 The application controller owns verdict construction and session-aware accounting. Adapters expose the result. Blocking probes, filesystem checks and self-tests execute asynchronously. An output-path write test is not repeated per frame or at the recording's telemetry rate.
 
+The Diagnostics overview collects its trend samples while that page can render. Hiding the overview or minimizing the window discards the display history. The engine snapshot cadence, session aggregates, incident ledger and report collection are independent of this visibility.
+
 ## Fix actions
 
 Fix actions describe intent, safety class, reversibility and consequences. Auto means an executable, reviewable change, not silent application. The confirmation path is structural: requesting a fix emits its summary; acceptance reaches the dispatcher. A target/scope or track-structure change always needs confirmation naming those consequences.
@@ -43,11 +52,23 @@ Assisted actions resolve stable video frame-pacing/frame-rate/resolution/quality
 
 ## Present and latency observation
 
-Core Recording Health and In-depth engine/GPU/memory evidence work without elevation. The optional in-process PresentMon consumer is gated by the session opt-in and nothing else; the actual ETW open decides availability, so a standard token that holds the trace right can measure, and access denied, a session conflict and an unsupported build remain distinct structured states. The separate DPC/ISR kernel trace keeps its own elevated privilege boundary and is reported independently: a refused DPC trace never disables the core or present sources. A future service-backed presentation provider can replace direct ETW behind `IPresentProvider` without changing policy or UI. No service dependency is required. The in-depth switch is off at each normal launch and is not a persisted setting. Turning it on in a standard process offers an explicit elevated relaunch; it does not itself raise UAC or change the process token. Opening the named present session never stops a same-named session it does not own: a conflict is reported and the other session is left alone, so a crashed run's leftover has to be cleaned up deliberately rather than torn out from under a live collector.
+Core Recording Health and In-depth engine/GPU/memory evidence work without elevation. An In-depth request opens the direct PresentMon consumer with its existing token, reporting access denial, conflicts and unsupported builds independently. The user's administrator preference controls whether the switch also requests the optional companion. A standard process requests Windows consent and an elevated process uses its existing rights. The automation command for ordinary measurement does not request the companion. The companion owns its dedicated DPC/ISR session and a separate PresentMon session if the direct open was denied. Presentation interval and target attribution still run in the main process. The original direct PresentMon session is never stopped by name.
 
-Display cadence is measured from duplication timestamps. WGC delivery timestamps supply the window/region cadence path and have different provenance/jitter. PresentMon adds presentation-mode and related attribution; it does not replace the unprivileged monitor-cadence source. Attribute a window measurement to the actual process instance and reset totals at each recording boundary even if the PID is unchanged.
+The application MSI and portable ZIP both place `exosnap-helper.exe` next to `exosnap.exe`. The recorder opens the sibling files and checks the detached release signature covering their hashes before requesting consent. Directory and executable handles stay open across consent and collection. The launcher refuses reparse points, loader sidecars and directories where an ordinary process can alter the startup environment. The helper verifies the requesting recorder against the same signed pair before opening a trace.
 
-Process exit, trace termination or unavailable decoding clears the live reading. A generic fullscreen signal is not proof of a capture failure. Mid-session stall reporting claims absence of frame progress and names exclusive fullscreen only as a corroborated possibility.
+The companion verifies its image and elevation. It admits only a live same-session pipe owner whose opened recorder image and companion match the same signed release pair. The companion uses the static C++ runtime, Windows-only imports, the linker system-directory load flag and a system-directory-only runtime DLL policy. It does not load Qt, plugins, or application runtime files.
+
+The medium process creates a random, first-instance, local message pipe. Its DACL admits the current logon, built-in administrators and SYSTEM, with pipe-instance creation denied to the two client roles. The companion opens it at identification impersonation level. The main process checks the kernel-reported client PID against the returned launch process handle, and the companion checks the kernel-reported server PID against a held process handle, process birth time and session. Windows consent authorizes the fixed operations for that process. The exact-size version-one request carries only the PresentMon retry bit, which can be cleared after the first request to stop that source. The response carries bounded present records projected to the owner's interactive session and system-wide DPC/ISR summaries. Unknown versions, invalid payloads and broken peers end the connection. An overflowing present batch withdraws the present source and stops its collector without representing a transport drop as an ETW loss.
+
+The collector ties its ETW lifetime to the pipe and the application's process handle. Its temporary guard waits on the collector's inherited process handle. Internally generated session names and ETW GUIDs go into an unnamed inherited section before either collector opens its trace. After a crash, including a crash while a collector is starting, the guard queries each exact name and stops only a session with the corresponding GUID using its returned control handle. If the guard dies first, the collector closes both sessions on its next poll. Simultaneous loss of both processes can leave an orphaned session until explicit cleanup or reboot.
+
+The opt-in PresentMon consumer additionally exposes the number of presents it classified as lost/incomplete in this ETW session. This cumulative count is system-wide, not attributable to the captured process and not a complete ETW packet-loss measurement. An unmeasured count remains null. A nonzero count documents incomplete present observations; it does not prove a recording failure or alter readiness/incident severity. Normal recording does not open this extra trace.
+
+The companion resolves a present record's PID to an interactive session when publishing the batch. A process that has exited may no longer be attributable. This lookup does not establish the process birth at the event timestamp.
+
+Display cadence is measured from duplication timestamps. WGC delivery timestamps supply the window/region cadence path and have different provenance/jitter. PresentMon adds presentation-mode and related attribution alongside the unprivileged monitor-cadence source. Window capture attributes observations to the actual process instance. Display and region capture track the foreground process on the selected display when available. Diagnostics accepts observations for the current attribution scope for up to 15 seconds from the ETW present start. Queued observations can contribute to cumulative counts within that scope after they expire as a current measurement. The capture snapshot and fullscreen stall corroboration require a classified observation for a known process. Target and recording boundaries discard cached observations and reset totals even when the PID is unchanged.
+
+The DPC/ISR consumer requests raw QPC event timestamps to compare with the entry ticks in the payload. Process exit, trace termination or unavailable decoding clears the live reading. A generic fullscreen signal is not proof of a capture failure. Mid-session stall reporting claims absence of frame progress and names exclusive fullscreen only as a corroborated possibility.
 
 DPC/ISR attribution is best effort. An unresolved driver remains unidentified rather than being guessed. Compiling the provider or passing pure mapping tests is not evidence that elevated ETW delivery or driver attribution works on a particular machine.
 
@@ -59,7 +80,7 @@ A finished session freezes its ledger into the report. Individual frame-drop cou
 
 The engine JSON-lines log appends and rotates across launches. Its launch/session identity correlates with the human-readable application stream. A recording identifier is separate from the launch identifier and remains stable across its split segments; it must not depend on whether recovery-manifest protection was available.
 
-A per-recording JSON report is written atomically alongside the logs and retains the ten newest reports. It includes resolved configuration/format, encoder initialization, duration/drop/drift/discontinuity information, segment status, failure phase and the frozen ledger. Unmeasured values stay unavailable. A failure that aborts before packet accounting must be reported by its error rather than a misleading zero metric.
+A per-recording JSON report is written atomically alongside the logs and retains the ten newest reports. It includes resolved configuration/format, encoder initialization, duration/drop/drift/discontinuity information, segment status, failure phase and HRESULT, and the frozen ledger. Unmeasured values stay unavailable. Detailed errors can contain file paths and stay in local UI and logs. The session query and support bundle omit that field from older reports when they read them.
 
 ## Structured application logging
 
@@ -69,7 +90,7 @@ Source/window labels shown in the UI need not be safe to log. Window capture tar
 
 ## Support bundles
 
-Support bundles are user-created local ZIP files. They include rotated logs, recent session reports and allowlisted structured capability/configuration facts, not raw settings/presets/history or recordings. Crash dumps are a separate consent-controlled channel and are not included.
+Support bundles are user-created local ZIP files. They include selected log metadata, recent session reports and allowlisted capability and configuration facts. The collector parses engine JSONL one record at a time and projects approved fields and values. Application logs contribute timestamps, severity and recognized components from the prefix. Free-form messages remain in the local logs. Crash dumps use a separate consent-controlled channel.
 
 Bundle work runs off the GUI thread. A successful write is reported truthfully; reveal/open behavior belongs to the product action that follows. Scrubbing known fields and path shapes is not a proof that arbitrary user-authored text can contain no personal information. Users should review a bundle before sharing it. Nothing uploads it automatically.
 

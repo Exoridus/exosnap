@@ -4,7 +4,7 @@
 
 ### Record your screen. Keep your audio separate. Know what happened.
 
-[![Latest](https://img.shields.io/github/v/release/Exoridus/exosnap?style=for-the-badge&label=Latest&logo=github&color=44cc11)](https://github.com/Exoridus/exosnap/releases/latest) [![Downloads](https://img.shields.io/github/downloads/Exoridus/exosnap/total?style=for-the-badge&label=Downloads&logo=github)](https://github.com/Exoridus/exosnap/releases) [![CI](https://img.shields.io/github/actions/workflow/status/Exoridus/exosnap/ci.yml?branch=next&style=for-the-badge&logo=githubactions&logoColor=fff&label=CI)](https://github.com/Exoridus/exosnap/actions/workflows/ci.yml) [![License](https://img.shields.io/github/license/Exoridus/exosnap?style=for-the-badge&color=44cc11)](LICENSE)
+[![Latest](https://img.shields.io/github/v/release/Exoridus/exosnap?style=for-the-badge&label=Latest&logo=github&color=44cc11)](https://github.com/Exoridus/exosnap/releases/latest) [![Downloads](https://img.shields.io/badge/Downloads-Releases-blue?style=for-the-badge&logo=github)](https://github.com/Exoridus/exosnap/releases) [![CI](https://img.shields.io/github/actions/workflow/status/Exoridus/exosnap/ci.yml?branch=next&style=for-the-badge&logo=githubactions&logoColor=fff&label=CI)](https://github.com/Exoridus/exosnap/actions/workflows/ci.yml) [![License](https://img.shields.io/badge/License-GPL--3.0--or--later-44cc11?style=for-the-badge)](LICENSE)
 
 A Windows screen recorder for gameplay, software demos and everyday capture. NVIDIA hardware encoding, multi-track audio, HDR10, lossless trimming and recording diagnostics. Your recordings stay on your machine. No account required.
 
@@ -27,7 +27,7 @@ A Windows screen recorder for gameplay, software demos and everyday capture. NVI
 | Choose the output | H.264, HEVC or AV1 with compatible MKV, MP4 or WebM output; resolution and frame-rate controls. |
 | See problems early | Readiness checks before recording, live drop/drift/storage monitoring, and a report after stopping. |
 | Keep a long session manageable | Split recordings by time or size; recover interrupted sessions on the next launch. |
-| Prepare a short clip | Play back, scrub, trim at keyframes and export without re-encoding; keep markers in a JSON sidecar. |
+| Prepare a short clip | Arrange linked or independent video/audio clips, preview crossfades and waveforms, and export through copy, render or hybrid paths; keep markers in a JSON sidecar. |
 
 ## Your first recording
 
@@ -85,7 +85,7 @@ Optional microphone processing includes a high-pass filter, noise gate, automati
 
 MP4 delivery uses stream-copy remuxing from the recording, avoiding a second video encode. Low-disk checks account for the temporary space needed while both files exist. Splitting can be triggered by time or size, with per-segment background MP4 remux as each segment completes.
 
-The editor supports **keyframe-accurate lossless trim**, not arbitrary frame-accurate cuts or a multi-track editing timeline. Marker export is a JSON sidecar, not embedded chapters. There is no replay buffer in the current preview.
+The development editor supports a multi-track timeline, unlinking, waveforms, crossfades and exact rendered cuts for supported SDR sources. Export selects copy, render or hybrid processing from the authored result. Original-stream copy retains codec and keyframe constraints. Native hardware/UX and media-profile qualification for v0.11 remains required. Marker export is a JSON sidecar, not embedded chapters. Creating Recording Clips from a running recording and replay buffering are unavailable.
 
 ## Local by default
 
@@ -102,13 +102,15 @@ Requires Windows, Visual Studio 2022 with Desktop development with C++, CMake 3.
 ```powershell
 git clone https://github.com/Exoridus/exosnap.git
 cd exosnap
-git switch -c my-change origin/main
-cmake --preset windows-x64-debug
-cmake --build --preset windows-x64-debug-exosnap
+git switch -c my-change origin/next
+cmake --preset windows-x64-ninja-debug
+cmake --build --preset windows-x64-ninja-debug-exosnap
 cargo exo-dev test --filter recorder_core.
 ```
 
-Use `cargo exo-dev verify --fast` for scoped iteration and `cargo exo-dev verify --full` for the complete local gate before pushing. Hooks use the same entry point. Work on a branch and submit a pull request. `main` is updated through merges. Follow [AGENTS.md](AGENTS.md) for repository rules.
+Use `cargo exo-dev verify --fast` for scoped iteration and `cargo exo-dev verify --full` for the complete local gate before pushing. Hooks use the same entry point. `next` is the development integration branch; `main` tracks Stable. Follow [AGENTS.md](AGENTS.md) for repository rules.
+
+Dependent changes can use GitHub's native [stacked pull requests](https://docs.github.com/en/pull-requests/get-started/about-stacked-prs): each layer has a focused diff, its own checks and an explicit dependency on the layer below. Independent changes remain separate PRs against `next`. See [CONTRIBUTING.md](CONTRIBUTING.md#stacked-pull-requests) for CLI setup, existing-PR linking and merge requirements. A stack never bypasses review, CI or ExoSnap's merge approval.
 
 | Reference | Contents |
 | --- | --- |

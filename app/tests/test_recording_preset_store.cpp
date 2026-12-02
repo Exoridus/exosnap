@@ -1,9 +1,16 @@
 #include <gtest/gtest.h>
 
+#include <windows.h>
+
+#include <array>
+#include <cmath>
 #include <filesystem>
+#include <limits>
 #include <string>
+#include <utility>
 #include <vector>
 
+#include <QCryptographicHash>
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
@@ -12,16 +19,35 @@
 #include <QString>
 #include <QTemporaryDir>
 #include <QTextStream>
+#include <sstream>
 
 #include <capability/audio_ui_state.h>
 #include <exosnap/engine/audio_track_model.h>
 #include <exosnap/engine/recorder_session.h>
 
+#include "models/AudioRoutingMigration.h"
 #include "models/RecordingPreset.h"
+#include "models/VisualSceneEdits.h"
 #include "settings/RecordingPresetStore.h"
+
+#include <toml++/toml.hpp>
 
 namespace exosnap {
 namespace {
+
+WebcamSettings ProjectedWebcam(const RecordingPresetConfig& config) {
+    const auto& scene = config.visual_scene;
+    auto projected = ProjectSceneWebcam(scene, scene.sources.front().id, scene.items.front().id);
+    EXPECT_TRUE(projected.succeeded());
+    return projected.succeeded() ? std::move(*projected.value()) : WebcamSettings{};
+}
+
+GamepadOverlaySettings ProjectedGamepad(const RecordingPresetConfig& config) {
+    const auto& scene = config.visual_scene;
+    auto projected = ProjectSceneGamepad(scene, scene.sources[1].id, scene.items[1].id);
+    EXPECT_TRUE(projected.succeeded());
+    return projected.succeeded() ? std::move(*projected.value()) : GamepadOverlaySettings{};
+}
 
 // ===========================================================================
 // Helpers
@@ -61,6 +87,7 @@ RecordingPreset MakeRegionPreset() {
     p.id = GeneratePresetId();
     p.name = "Region Preset";
     p.config = MakeDefaultPreset().config;
+    p.config.audio_intent.reset();
     p.config.capture.kind = PresetCaptureKind::Region;
     p.config.capture.has_region = true;
     p.config.capture.region_x_norm = 0.1f;
@@ -78,6 +105,7 @@ RecordingPreset MakeWindowWithPidPreset() {
     p.id = GeneratePresetId();
     p.name = "Window Preset";
     p.config = MakeDefaultPreset().config;
+    p.config.audio_intent.reset();
     p.config.capture.kind = PresetCaptureKind::Window;
     p.config.capture.window_key = "chrome.exe";
     p.config.audio.target_kind = capability::CaptureTargetKind::Window;
@@ -91,27 +119,31 @@ RecordingPreset MakeWebcamPreset() {
     p.id = GeneratePresetId();
     p.name = "Webcam Preset";
     p.config = MakeDefaultPreset().config;
-    p.config.webcam.enabled = true;
-    p.config.webcam.device_id = "\\\\?\\usb#vid_046d";
-    p.config.webcam.width = 1920;
-    p.config.webcam.height = 1080;
-    p.config.webcam.fps = 60;
-    p.config.webcam.overlay.x_norm = 0.1f;
-    p.config.webcam.overlay.y_norm = 0.2f;
-    p.config.webcam.overlay.w_norm = 0.3f;
-    p.config.webcam.overlay.h_norm = 0.3f;
-    p.config.webcam.overlay_user_placed = true;
-    p.config.webcam.aspect_ratio_locked = false;
-    p.config.webcam.mirror = true;
-    p.config.webcam.chroma_key.enabled = true;
-    p.config.webcam.chroma_key.color_mode = WebcamChromaKeyColorMode::Custom;
-    p.config.webcam.chroma_key.custom_r = 10;
-    p.config.webcam.chroma_key.custom_g = 200;
-    p.config.webcam.chroma_key.custom_b = 30;
-    p.config.webcam.chroma_key.tolerance = 0.40f;
-    p.config.webcam.chroma_key.softness = 0.10f;
-    p.config.webcam.chroma_key.spill_reduction = 0.25f;
-    p.config.webcam.opacity = 0.35f;
+    p.config.audio_intent.reset();
+    p.config.visual_scene.sources[0].enabled = true;
+    p.config.visual_scene.sources[0].settings.insert_or_assign("device_id", "\\\\?\\usb#vid_046d");
+    p.config.visual_scene.sources[0].settings.insert_or_assign("width", 1920);
+    p.config.visual_scene.sources[0].settings.insert_or_assign("height", 1080);
+    p.config.visual_scene.sources[0].settings.insert_or_assign("fps", 60);
+    p.config.visual_scene.items[0].properties.placement.x = 0.1f;
+    p.config.visual_scene.items[0].properties.placement.y = 0.2f;
+    p.config.visual_scene.items[0].properties.placement.w = 0.3f;
+    p.config.visual_scene.items[0].properties.placement.h = 0.3f;
+    p.config.visual_scene.items[0].properties.user_placed = true;
+    p.config.visual_scene.items[0].properties.aspect_ratio_locked = false;
+    p.config.visual_scene.items[0].properties.placement.mirror = true;
+    p.config.visual_scene.items[0].chroma_key.enabled = true;
+    p.config.visual_scene.items[0].chroma_key.color_mode = WebcamChromaKeyColorMode::Custom;
+    p.config.visual_scene.items[0].chroma_key.custom_r = 10;
+    p.config.visual_scene.items[0].chroma_key.custom_g = 200;
+    p.config.visual_scene.items[0].chroma_key.custom_b = 30;
+    p.config.visual_scene.items[0].chroma_key.tolerance = 0.40f;
+    p.config.visual_scene.items[0].chroma_key.softness = 0.10f;
+    p.config.visual_scene.items[0].chroma_key.spill_reduction = 0.25f;
+    p.config.visual_scene.items[0].properties.opacity = 0.35f;
+    p.config.visual_scene.sources[0].settings.insert_or_assign(
+        "controls", toml::table{{"brightness", toml::table{{"auto", false}, {"value", -12}}},
+                                {"white_balance", toml::table{{"auto", true}, {"value", 4600}}}});
     return p;
 }
 
@@ -166,10 +198,113 @@ TEST(RecordingPresetStore, RoundTrip_3Presets_AllFieldsPreserved) {
 
         // Webcam PiP opacity — persisted explicitly since NormalizedConfigEquals
         // is not the target of this proof; check the round-tripped value directly.
-        EXPECT_FLOAT_EQ(loaded_r3->config.webcam.opacity, 0.35f);
+        EXPECT_FLOAT_EQ(loaded_r3->config.visual_scene.items[0].properties.opacity, 0.35f);
+        // Negative values and the automatic flag survive, and only the set
+        // controls come back.
+        EXPECT_EQ(ProjectedWebcam(loaded_r3->config).controls, ProjectedWebcam(r3.config).controls);
+        EXPECT_TRUE(ProjectedWebcam(loaded_r1->config).controls.empty());
     }
 
     CleanupFile(path);
+}
+
+TEST(RecordingPresetStore, GamepadOverlayRoundTripsInLiveConfig) {
+    QTemporaryDir temporary;
+    ASSERT_TRUE(temporary.isValid());
+    RecordingPresetStore store(temporary.filePath(QStringLiteral("presets.toml")));
+    auto config = MakeDefaultPreset().config;
+    config.visual_scene.sources[1].enabled = true;
+    config.visual_scene.sources[1].settings.insert_or_assign("device", std::string(64, 'a'));
+    config.visual_scene.items[1].properties.opacity = 0.42F;
+    config.visual_scene.items[1].properties.placement.x = 0.1F;
+    config.visual_scene.items[1].properties.placement.y = 0.2F;
+    config.visual_scene.items[1].properties.placement.w = 0.4F;
+    config.visual_scene.items[1].properties.placement.h = 0.5F;
+    for (int layout = -1; layout < static_cast<int>(kGamepadOverlayArtworkIds.size()); ++layout) {
+        config.visual_scene.sources[1].settings.insert_or_assign(
+            "layout", layout < 0 ? std::string_view("auto") : kGamepadOverlayArtworkIds[layout]);
+        ASSERT_TRUE(store.Save({}, MakeDefaultPreset().id, config));
+        const auto restored = store.Load();
+        ASSERT_TRUE(restored.live);
+        EXPECT_EQ(ProjectedGamepad(*restored.live), ProjectedGamepad(config));
+        EXPECT_FALSE(ConfigDirtyDifference(config, *restored.live).size());
+    }
+}
+
+TEST(RecordingPresetStore, GamepadOverlayLayoutIndicesRemainStable) {
+    const std::array<std::string_view, 20> ids{"dualsense",
+                                               "xbox_series",
+                                               "generic",
+                                               "dualshock4",
+                                               "xbox_one",
+                                               "switch_pro",
+                                               "joycon_grip",
+                                               "joycon_pair",
+                                               "joycon_left",
+                                               "joycon_right",
+                                               "joycon_left_horizontal",
+                                               "joycon_right_horizontal",
+                                               "steam_controller",
+                                               "steam_deck_full",
+                                               "steam_deck_compact",
+                                               "steam_controller_2026",
+                                               "xbox_360",
+                                               "gamecube",
+                                               "dualsense_edge",
+                                               "xbox_elite"};
+    EXPECT_EQ(kGamepadOverlayArtworkIds, ids);
+}
+
+TEST(RecordingPresetStore, GamepadOverlayLegacyEffectsAreDisabledInLiveAndUserProfiles) {
+    const QString path = UniqueTempPath();
+    ASSERT_TRUE(
+        WriteTomlString(path, QStringLiteral("schema_version = 26\n"
+                                             "audio_contract = \"exosnap.audio.v1.3-final.1\"\n"
+                                             "selected_id = \"preset.legacy\"\n"
+                                             "[live.gamepad]\nlayout = 15\nglass = true\nglow = true\n"
+                                             "[[presets]]\nid = \"preset.legacy\"\nname = \"Legacy controller style\"\n"
+                                             "[presets.gamepad]\nlayout = 15\nglass = true\nglow = true\n")));
+    RecordingPresetStore store(path);
+    const auto restored = store.Load();
+    ASSERT_TRUE(restored.live);
+    ASSERT_EQ(restored.user_presets.size(), 1u);
+    for (const auto* config : {&*restored.live, &restored.user_presets.front().config}) {
+        const auto settings = ProjectedGamepad(*config);
+        EXPECT_EQ(settings.layout, 15);
+        EXPECT_FALSE(settings.glass);
+        EXPECT_FALSE(settings.glow);
+    }
+    ASSERT_TRUE(store.Save(restored.user_presets, restored.selected_id, *restored.live));
+    const auto saved = toml::parse_file(path.toStdString());
+    EXPECT_FALSE(saved["live"]["gamepad"]["glass"]);
+    EXPECT_FALSE(saved["live"]["gamepad"]["glow"]);
+    const auto& named = *(*saved["presets"].as_array())[0].as_table();
+    EXPECT_FALSE(named["gamepad"]["glass"]);
+    EXPECT_FALSE(named["gamepad"]["glow"]);
+    CleanupFile(path);
+}
+
+TEST(RecordingPresetStore, GamepadOverlaySanitizesInvalidPlacementAndDevice) {
+    GamepadOverlaySettings settings;
+    settings.device = "invalid";
+    settings.layout = 900;
+    settings.x = 3;
+    settings.y = -1;
+    settings.width = 0;
+    settings.height = 2;
+    settings.opacity = std::numeric_limits<float>::quiet_NaN();
+    settings.glass = true;
+    settings.glow = true;
+    const auto safe = SanitizeGamepadOverlaySettings(settings);
+    EXPECT_TRUE(safe.device.empty());
+    EXPECT_EQ(safe.layout, 2);
+    EXPECT_GE(safe.x, 0);
+    EXPECT_LE(safe.x + safe.width, 1);
+    EXPECT_GE(safe.y, 0);
+    EXPECT_LE(safe.y + safe.height, 1);
+    EXPECT_TRUE(std::isfinite(safe.opacity));
+    EXPECT_FALSE(safe.glass);
+    EXPECT_FALSE(safe.glow);
 }
 
 // ===========================================================================
@@ -183,6 +318,7 @@ TEST(RecordingPresetStore, StableDisplayId_SubTable_RoundTrips) {
     p.id = GeneratePresetId();
     p.name = "Stable id";
     p.config = MakeDefaultPreset().config;
+    p.config.audio_intent.reset();
     p.config.capture.kind = PresetCaptureKind::Display;
     p.config.capture.display_id.device_path = "\\\\?\\DISPLAY#GSM5B09#5&abcd&UID4352#{guid}";
     p.config.capture.display_id.edid_vendor = "GSM";
@@ -225,6 +361,7 @@ TEST(RecordingPresetStore, VideoBitDepthPersists_HevcTenBit) {
     p.id = GeneratePresetId();
     p.name = "HEVC 10-bit";
     p.config = MakeDefaultPreset().config;
+    p.config.audio_intent.reset();
     // 10-bit is only valid for HEVC/AV1 — use MKV + HEVC so sanitize keeps it.
     p.config.output.container = capability::Container::Matroska;
     p.config.output.video_codec = capability::VideoCodec::Hevc;
@@ -255,7 +392,8 @@ TEST(RecordingPresetStore, VideoBitDepthPersists_DefaultEightBit) {
     RecordingPreset p;
     p.id = GeneratePresetId();
     p.name = "Default depth";
-    p.config = MakeDefaultPreset().config; // AV1, Bit8 by default
+    p.config = MakeDefaultPreset().config;
+    p.config.audio_intent.reset(); // AV1, Bit8 by default
 
     {
         RecordingPresetStore store(path);
@@ -284,7 +422,8 @@ TEST(RecordingPresetStore, ColorRangePersists_DefaultLimited) {
     RecordingPreset p;
     p.id = GeneratePresetId();
     p.name = "Default range";
-    p.config = MakeDefaultPreset().config; // Limited by default
+    p.config = MakeDefaultPreset().config;
+    p.config.audio_intent.reset(); // Limited by default
 
     {
         RecordingPresetStore store(path);
@@ -310,6 +449,7 @@ TEST(RecordingPresetStore, ColorRangePersists_Full) {
     p.id = GeneratePresetId();
     p.name = "Full range";
     p.config = MakeDefaultPreset().config;
+    p.config.audio_intent.reset();
     p.config.output.color_range = capability::ColorRange::Full;
 
     {
@@ -339,7 +479,8 @@ TEST(RecordingPresetStore, NvencPresetPersists_DefaultP4) {
     RecordingPreset p;
     p.id = GeneratePresetId();
     p.name = "Default preset";
-    p.config = MakeDefaultPreset().config; // P4 by default
+    p.config = MakeDefaultPreset().config;
+    p.config.audio_intent.reset(); // P4 by default
 
     {
         RecordingPresetStore store(path);
@@ -364,6 +505,7 @@ TEST(RecordingPresetStore, NvencPresetPersists_P7) {
     p.id = GeneratePresetId();
     p.name = "P7 preset";
     p.config = MakeDefaultPreset().config;
+    p.config.audio_intent.reset();
     p.config.output.nvenc_preset = exosnap::engine::NvencPreset::P7;
 
     {
@@ -382,6 +524,52 @@ TEST(RecordingPresetStore, NvencPresetPersists_P7) {
     CleanupFile(path);
 }
 
+TEST(RecordingPresetStore, AdvancedNvencWishesPersistForLiveAndNamedPresets) {
+    const QString path = UniqueTempPath();
+    RecordingPreset preset = MakeDefaultPreset();
+    preset.id = GeneratePresetId();
+    preset.name = "Advanced NVENC";
+    auto& tuning = preset.config.output.nvenc_tuning;
+    tuning.bframes = 3;
+    tuning.b_ref_mode = exosnap::engine::NvencBRefMode::Middle;
+    tuning.lookahead = true;
+    tuning.lookahead_depth = 28;
+    tuning.spatial_aq = true;
+    tuning.temporal_aq = true;
+    tuning.multipass = exosnap::engine::NvencMultipass::FullResolution;
+    RecordingPresetStore store(path);
+    store.Save({preset}, preset.id, preset.config);
+    const auto loaded = store.Load();
+    ASSERT_EQ(loaded.user_presets.size(), 1u);
+    EXPECT_EQ(loaded.user_presets[0].config.output.nvenc_tuning, tuning);
+    ASSERT_TRUE(loaded.live.has_value());
+    EXPECT_EQ(loaded.live->output.nvenc_tuning, tuning);
+    EXPECT_FALSE(loaded.repaired);
+    CleanupFile(path);
+}
+
+TEST(RecordingPresetStore, MalformedAdvancedNvencFieldsFallBackToConservativeValues) {
+    const QString path = UniqueTempPath();
+    auto preset = MakeDefaultPreset();
+    preset.id = GeneratePresetId();
+    RecordingPresetStore store(path);
+    store.Save({preset}, preset.id, preset.config);
+    QFile file(path);
+    ASSERT_TRUE(file.open(QIODevice::ReadOnly | QIODevice::Text));
+    QString toml = QString::fromUtf8(file.readAll());
+    file.close();
+    toml.replace(QStringLiteral("bframes = 0"), QStringLiteral("bframes = -1"));
+    toml.replace(QStringLiteral("b_ref_mode = \"off\""), QStringLiteral("b_ref_mode = \"invalid\""));
+    toml.replace(QStringLiteral("lookahead_depth = 16"), QStringLiteral("lookahead_depth = 999"));
+    toml.replace(QStringLiteral("multipass = \"single\""), QStringLiteral("multipass = \"invalid\""));
+    ASSERT_NO_THROW(static_cast<void>(toml::parse(toml.toStdString())));
+    ASSERT_TRUE(WriteTomlString(path, toml));
+    const auto loaded = store.Load();
+    ASSERT_TRUE(loaded.live.has_value());
+    EXPECT_EQ(loaded.live->output.nvenc_tuning, exosnap::engine::NvencTuning{});
+    CleanupFile(path);
+}
+
 // ===========================================================================
 // HDR handling mode persists (preset schema 20->21).
 // ===========================================================================
@@ -392,7 +580,8 @@ TEST(RecordingPresetStore, HdrModePersists_DefaultTonemapSdr) {
     RecordingPreset p;
     p.id = GeneratePresetId();
     p.name = "Default preset";
-    p.config = MakeDefaultPreset().config; // TonemapSdr by default
+    p.config = MakeDefaultPreset().config;
+    p.config.audio_intent.reset(); // TonemapSdr by default
 
     {
         RecordingPresetStore store(path);
@@ -417,6 +606,7 @@ TEST(RecordingPresetStore, HdrModePersists_Hdr10) {
     p.id = GeneratePresetId();
     p.name = "HDR10 preset";
     p.config = MakeDefaultPreset().config;
+    p.config.audio_intent.reset();
     p.config.output.hdr_mode = exosnap::engine::HdrMode::Hdr10;
 
     {
@@ -594,6 +784,7 @@ TEST(RecordingPresetStore, EncoderDeviceDefaultsToAuto) {
     p.id = GeneratePresetId();
     p.name = "Auto device preset";
     p.config = MakeDefaultPreset().config;
+    p.config.audio_intent.reset();
     EXPECT_EQ(p.config.video.encoder_device.mode, exosnap::engine::EncoderDevicePreference::Mode::Auto);
 
     {
@@ -618,6 +809,7 @@ TEST(RecordingPresetStore, EncoderDeviceExplicitFingerprintRoundTrips) {
     p.id = GeneratePresetId();
     p.name = "Explicit device preset";
     p.config = MakeDefaultPreset().config;
+    p.config.audio_intent.reset();
     p.config.video.encoder_device.mode = exosnap::engine::EncoderDevicePreference::Mode::Explicit;
     p.config.video.encoder_device.device = {0x10DEu, 0x2684u, 0x16A1u, "NVIDIA GeForce RTX 4090"};
 
@@ -700,7 +892,7 @@ TEST(RecordingPresetStore, WebcamOpacityMissingKey_DefaultsTo1) {
     const PersistedPresetState state = store.Load();
     EXPECT_FALSE(state.repaired);
     ASSERT_EQ(state.user_presets.size(), 1u);
-    EXPECT_FLOAT_EQ(state.user_presets[0].config.webcam.opacity, 1.0f);
+    EXPECT_FLOAT_EQ(state.user_presets[0].config.visual_scene.items[0].properties.opacity, 1.0f);
 
     CleanupFile(path);
 }
@@ -825,6 +1017,7 @@ TEST(RecordingPresetStore, FrameRatePersists_50fps) {
     p.id = GeneratePresetId();
     p.name = "50fps Preset";
     p.config = MakeDefaultPreset().config;
+    p.config.audio_intent.reset();
     p.config.video.frame_rate_num = 50;
     p.config.video.frame_rate_den = 1;
 
@@ -852,6 +1045,7 @@ TEST(RecordingPresetStore, FrameRate120_PersistsThroughStore) {
     p.id = GeneratePresetId();
     p.name = "120fps Preset";
     p.config = MakeDefaultPreset().config;
+    p.config.audio_intent.reset();
     p.config.video.frame_rate_num = 120;
     p.config.video.frame_rate_den = 1;
 
@@ -879,6 +1073,7 @@ TEST(RecordingPresetStore, OutputResolutionPersists_1440p) {
     p.id = GeneratePresetId();
     p.name = "1440p Preset";
     p.config = MakeDefaultPreset().config;
+    p.config.audio_intent.reset();
     p.config.output.resolution.mode = OutputResolutionMode::QHD1440;
     p.config.video.frame_rate_num = 30;
     p.config.video.frame_rate_den = 1;
@@ -909,6 +1104,7 @@ TEST(RecordingPresetStore, OutputResolutionPersists_Custom) {
     p.id = GeneratePresetId();
     p.name = "Custom Resolution Preset";
     p.config = MakeDefaultPreset().config;
+    p.config.audio_intent.reset();
     p.config.output.resolution.mode = OutputResolutionMode::Custom;
     p.config.output.resolution.custom_width = 2560;
     p.config.output.resolution.custom_height = 1440;
@@ -938,6 +1134,7 @@ TEST(RecordingPresetStore, SplitSettingsPersist_Custom) {
     p.id = GeneratePresetId();
     p.name = "Split Preset";
     p.config = MakeDefaultPreset().config;
+    p.config.audio_intent.reset();
     p.config.output.split.mode = SplitRecordingMode::Custom;
     p.config.output.split.custom_minutes = 45;
 
@@ -965,6 +1162,7 @@ TEST(RecordingPresetStore, SplitSettingsPersist_PresetDuration) {
     p.id = GeneratePresetId();
     p.name = "Split 30 Preset";
     p.config = MakeDefaultPreset().config;
+    p.config.audio_intent.reset();
     p.config.output.split.mode = SplitRecordingMode::Every30Min;
 
     {
@@ -990,6 +1188,7 @@ TEST(RecordingPresetStore, SplitSizeSettingsPersist_Custom) {
     p.id = GeneratePresetId();
     p.name = "Size Split Preset";
     p.config = MakeDefaultPreset().config;
+    p.config.audio_intent.reset();
     p.config.output.split.size_mode = SplitSizeMode::Custom;
     p.config.output.split.custom_size_mb = 512;
 
@@ -1017,6 +1216,7 @@ TEST(RecordingPresetStore, SplitSizeSettingsPersist_Off) {
     p.id = GeneratePresetId();
     p.name = "Size Split Off Preset";
     p.config = MakeDefaultPreset().config;
+    p.config.audio_intent.reset();
     p.config.output.split.size_mode = SplitSizeMode::Off;
 
     {
@@ -1318,6 +1518,7 @@ TEST(RecordingPresetStore, InvalidSelectedId_FallsBackToDefaultPreset) {
     p.id = GeneratePresetId();
     p.name = "Solo Preset";
     p.config = MakeDefaultPreset().config;
+    p.config.audio_intent.reset();
 
     {
         RecordingPresetStore store(path);
@@ -1554,7 +1755,7 @@ TEST(RecordingPresetStore, TomlOnDisk_IsValidTomlWithExpectedKeys) {
     EXPECT_TRUE(content.contains(QStringLiteral("schema_version")));
     EXPECT_TRUE(content.contains(QStringLiteral("[live]")));
     EXPECT_TRUE(content.contains(QStringLiteral("[live.audio]")));
-    EXPECT_TRUE(content.contains(QStringLiteral("[live.webcam]")));
+    EXPECT_TRUE(content.contains(QStringLiteral("[[live.visual.sources]]")));
     EXPECT_FALSE(content.contains(QStringLiteral("default_id")));
 
     CleanupFile(path);
@@ -1610,6 +1811,43 @@ TEST(RecordingPresetStore, OldSchemaVersion_Load_KeepsData_NotRepaired) {
 // Frame pacing — default Smooth + Newest round-trip (schema 19)
 // ===========================================================================
 
+TEST(RecordingPresetStore, OverlayOutputVisibilityDefaultsAndRoundtrips) {
+    const QString path = UniqueTempPath();
+    RecordingPreset preset = MakeDefaultPreset();
+    EXPECT_TRUE(preset.config.visual_scene.items[0].properties.output_visible);
+    EXPECT_TRUE(preset.config.visual_scene.items[1].properties.output_visible);
+    preset.id = GeneratePresetId();
+    preset.name = "Preview-only overlays";
+    preset.config.audio_intent.reset();
+    preset.config.visual_scene.sources[0].enabled = true;
+    preset.config.visual_scene.items[0].properties.output_visible = false;
+    preset.config.visual_scene.sources[1].enabled = true;
+    preset.config.visual_scene.items[1].properties.output_visible = false;
+    RecordingPresetStore store(path);
+    store.Save({preset}, preset.id, preset.config);
+    const auto loaded = store.Load();
+    ASSERT_EQ(loaded.user_presets.size(), 1u);
+    EXPECT_TRUE(loaded.user_presets[0].config.visual_scene.sources[0].enabled);
+    EXPECT_FALSE(loaded.user_presets[0].config.visual_scene.items[0].properties.output_visible);
+    EXPECT_TRUE(loaded.user_presets[0].config.visual_scene.sources[1].enabled);
+    EXPECT_FALSE(loaded.user_presets[0].config.visual_scene.items[1].properties.output_visible);
+    ASSERT_TRUE(loaded.live);
+    EXPECT_FALSE(loaded.live->visual_scene.items[0].properties.output_visible);
+    EXPECT_FALSE(loaded.live->visual_scene.items[1].properties.output_visible);
+    QFile saved(path);
+    ASSERT_TRUE(saved.open(QIODevice::ReadOnly | QIODevice::Text));
+    QString legacy = QString::fromUtf8(saved.readAll());
+    saved.close();
+    legacy.remove(QRegularExpression(QStringLiteral("(?m)^[ \\t]*output_visible[ \\t]*=[ \\t]*false[ \\t]*\\r?\\n")));
+    ASSERT_FALSE(legacy.contains(QStringLiteral("output_visible")));
+    ASSERT_TRUE(WriteTomlString(path, legacy));
+    const auto old_profile = store.Load();
+    ASSERT_EQ(old_profile.user_presets.size(), 1u);
+    EXPECT_TRUE(old_profile.user_presets[0].config.visual_scene.items[0].properties.output_visible);
+    EXPECT_TRUE(old_profile.user_presets[0].config.visual_scene.items[1].properties.output_visible);
+    CleanupFile(path);
+}
+
 TEST(RecordingPresetStore, FramePacingRoundtrips) {
     using exosnap::engine::FramePacingMode;
     const QString path = UniqueTempPath();
@@ -1618,6 +1856,7 @@ TEST(RecordingPresetStore, FramePacingRoundtrips) {
     p.id = GeneratePresetId();
     p.name = "Pacing Test";
     p.config = MakeDefaultPreset().config;
+    p.config.audio_intent.reset();
 
     // Default must be Smooth.
     EXPECT_EQ(p.config.video.frame_pacing, FramePacingMode::Smooth);
@@ -1652,14 +1891,15 @@ TEST(RecordingPresetStore, ChromaColorMode_RoundTrip_Custom) {
     p.id = GeneratePresetId();
     p.name = "Chroma Custom";
     p.config = MakeDefaultPreset().config;
-    p.config.webcam.chroma_key.enabled = true;
-    p.config.webcam.chroma_key.color_mode = WebcamChromaKeyColorMode::Custom;
-    p.config.webcam.chroma_key.custom_r = 128;
-    p.config.webcam.chroma_key.custom_g = 64;
-    p.config.webcam.chroma_key.custom_b = 200;
-    p.config.webcam.chroma_key.tolerance = 0.35f;
-    p.config.webcam.chroma_key.softness = 0.12f;
-    p.config.webcam.chroma_key.spill_reduction = 0.45f;
+    p.config.audio_intent.reset();
+    p.config.visual_scene.items[0].chroma_key.enabled = true;
+    p.config.visual_scene.items[0].chroma_key.color_mode = WebcamChromaKeyColorMode::Custom;
+    p.config.visual_scene.items[0].chroma_key.custom_r = 128;
+    p.config.visual_scene.items[0].chroma_key.custom_g = 64;
+    p.config.visual_scene.items[0].chroma_key.custom_b = 200;
+    p.config.visual_scene.items[0].chroma_key.tolerance = 0.35f;
+    p.config.visual_scene.items[0].chroma_key.softness = 0.12f;
+    p.config.visual_scene.items[0].chroma_key.spill_reduction = 0.45f;
 
     {
         RecordingPresetStore store(path);
@@ -1671,7 +1911,7 @@ TEST(RecordingPresetStore, ChromaColorMode_RoundTrip_Custom) {
         const PersistedPresetState state = store.Load();
         ASSERT_FALSE(state.repaired);
         ASSERT_EQ(state.user_presets.size(), 1u);
-        const auto& ck = state.user_presets[0].config.webcam.chroma_key;
+        const auto& ck = state.user_presets[0].config.visual_scene.items[0].chroma_key;
         EXPECT_TRUE(ck.enabled);
         EXPECT_EQ(ck.color_mode, WebcamChromaKeyColorMode::Custom);
         EXPECT_EQ(ck.custom_r, 128u);
@@ -1692,8 +1932,9 @@ TEST(RecordingPresetStore, ChromaColorMode_RoundTrip_Magenta) {
     p.id = GeneratePresetId();
     p.name = "Chroma Magenta";
     p.config = MakeDefaultPreset().config;
-    p.config.webcam.chroma_key.color_mode = WebcamChromaKeyColorMode::Magenta;
-    p.config.webcam.chroma_key.spill_reduction = 0.20f;
+    p.config.audio_intent.reset();
+    p.config.visual_scene.items[0].chroma_key.color_mode = WebcamChromaKeyColorMode::Magenta;
+    p.config.visual_scene.items[0].chroma_key.spill_reduction = 0.20f;
 
     {
         RecordingPresetStore store(path);
@@ -1705,7 +1946,7 @@ TEST(RecordingPresetStore, ChromaColorMode_RoundTrip_Magenta) {
         const PersistedPresetState state = store.Load();
         ASSERT_FALSE(state.repaired);
         ASSERT_EQ(state.user_presets.size(), 1u);
-        const auto& ck = state.user_presets[0].config.webcam.chroma_key;
+        const auto& ck = state.user_presets[0].config.visual_scene.items[0].chroma_key;
         EXPECT_EQ(ck.color_mode, WebcamChromaKeyColorMode::Magenta);
         EXPECT_NEAR(ck.spill_reduction, 0.20f, 1e-4f);
     }
@@ -1724,6 +1965,7 @@ TEST(RecordingPresetStore, LiveTable_RoundTrips) {
     RecordingPresetStore store(path);
 
     RecordingPresetConfig live = MakeDefaultPreset().config;
+    live.audio_intent.reset();
     live.video.cq = 33;
     live.output.container = capability::Container::Mp4;
     live.output.video_codec = capability::VideoCodec::H264;
@@ -1747,6 +1989,7 @@ TEST(RecordingPresetStore, AudioCodecAac_PersistsAsAac) {
     RecordingPresetStore store(path);
 
     RecordingPresetConfig live = MakeDefaultPreset().config;
+    live.audio_intent.reset();
     live.output.container = capability::Container::Mp4;
     live.output.video_codec = capability::VideoCodec::H264;
     live.output.audio_codec = capability::AudioCodec::Aac;
@@ -1773,6 +2016,7 @@ TEST(RecordingPresetStore, VideoCodec_PersistsWithoutVendorSuffix) {
     RecordingPresetStore store(path);
 
     RecordingPresetConfig live = MakeDefaultPreset().config;
+    live.audio_intent.reset();
     live.output.container = capability::Container::Matroska;
     live.output.video_codec = capability::VideoCodec::Hevc;
     store.Save({}, std::string(kDefaultPresetId), live);
@@ -1832,7 +2076,7 @@ TEST(RecordingPresetStore, TomlOnDisk_HasLiveTable_NoDefaultId) {
     ASSERT_TRUE(f.open(QIODevice::ReadOnly | QIODevice::Text));
     const QString text = QString::fromUtf8(f.readAll());
     EXPECT_TRUE(text.contains(QStringLiteral("[live]")));
-    EXPECT_TRUE(text.contains(QStringLiteral("schema_version = 25")));
+    EXPECT_TRUE(text.contains(QStringLiteral("schema_version = 27")));
     EXPECT_FALSE(text.contains(QStringLiteral("default_id")));
     CleanupFile(path);
 }
@@ -1847,6 +2091,7 @@ TEST(RecordingPresetStore, SchemaMismatch_KeepsData_NotRepaired) {
     RecordingPresetStore store(path);
     RecordingPreset user = MakeRegionPreset();
     RecordingPresetConfig live = MakeDefaultPreset().config;
+    live.audio_intent.reset();
     live.video.cq = 27;
     store.Save({user}, user.id, live);
 
@@ -1855,7 +2100,7 @@ TEST(RecordingPresetStore, SchemaMismatch_KeepsData_NotRepaired) {
     ASSERT_TRUE(f.open(QIODevice::ReadOnly | QIODevice::Text));
     QString text = QString::fromUtf8(f.readAll());
     f.close();
-    text.replace(QStringLiteral("schema_version = 25"), QStringLiteral("schema_version = 22"));
+    text.replace(QStringLiteral("schema_version = 27"), QStringLiteral("schema_version = 22"));
     ASSERT_TRUE(WriteTomlString(path, text));
 
     const PersistedPresetState state = store.Load();
@@ -1996,5 +2241,461 @@ TEST(RecordingPresetStore, UnparseableFile_ReturnsDefaults_Repaired) {
     CleanupFile(path);
 }
 
+TEST(RecordingPresetStore, AutoLookaheadPreservesTheExplicitWishAndDepth) {
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    const QString path = dir.filePath(QStringLiteral("presets.toml"));
+    exosnap::PersistedPresetState state;
+    state.live = exosnap::MakeDefaultPreset().config;
+    state.live->output.nvenc_lookahead_policy = exosnap::capability::NvencLookaheadPolicy::Auto;
+    state.live->output.nvenc_tuning.lookahead = true;
+    state.live->output.nvenc_tuning.lookahead_depth = 5;
+    exosnap::RecordingPresetStore store(path);
+    ASSERT_TRUE(store.Save({}, "", *state.live));
+    const auto loaded = store.Load();
+    ASSERT_TRUE(loaded.live.has_value());
+    EXPECT_EQ(loaded.live->output.nvenc_lookahead_policy, exosnap::capability::NvencLookaheadPolicy::Auto);
+    EXPECT_TRUE(loaded.live->output.nvenc_tuning.lookahead);
+    EXPECT_EQ(loaded.live->output.nvenc_tuning.lookahead_depth, 5u);
+}
+
+TEST(RecordingPresetStore, MissingOrInvalidLookaheadPolicyKeepsLegacyBooleanExplicit) {
+    const QString path = UniqueTempPath();
+    RecordingPresetStore store(path);
+    for (const bool on : {false, true}) {
+        for (const QString& replacement : {QString(), QStringLiteral("lookahead_policy = \"invalid\"")}) {
+            auto config = MakeDefaultPreset().config;
+            config.output.nvenc_tuning.lookahead = on;
+            config.output.nvenc_tuning.lookahead_depth = 5;
+            ASSERT_TRUE(store.Save({}, "", config));
+            QFile file(path);
+            ASSERT_TRUE(file.open(QIODevice::ReadOnly | QIODevice::Text));
+            QString text = QString::fromUtf8(file.readAll());
+            file.close();
+            const QRegularExpression policy_line(QStringLiteral("lookahead_policy = [^\\r\\n]+"));
+            ASSERT_TRUE(text.contains(policy_line));
+            text.replace(policy_line, replacement);
+            ASSERT_TRUE(WriteTomlString(path, text));
+            const auto loaded = store.Load();
+            ASSERT_TRUE(loaded.live.has_value());
+            EXPECT_EQ(loaded.live->output.nvenc_lookahead_policy, capability::NvencLookaheadPolicy::Explicit);
+            EXPECT_EQ(loaded.live->output.nvenc_tuning.lookahead, on);
+            EXPECT_EQ(loaded.live->output.nvenc_tuning.lookahead_depth, 5u);
+        }
+    }
+    CleanupFile(path);
+}
+
+TEST(RecordingPresetStore, LookaheadPolicyParticipatesInPresetDirtyStateAndFormatMerge) {
+    const auto automatic = MakeDefaultPreset().config;
+    auto explicit_off = automatic;
+    explicit_off.output.nvenc_lookahead_policy = capability::NvencLookaheadPolicy::Explicit;
+    EXPECT_FALSE(ConfigDirtyEquivalent(automatic, explicit_off));
+    EXPECT_EQ(ConfigDirtyDifference(automatic, explicit_off), "output.nvenc_lookahead_policy");
+    auto merged = automatic.output;
+    MergeFormatSelection(merged, explicit_off.output);
+    EXPECT_EQ(merged.nvenc_lookahead_policy, capability::NvencLookaheadPolicy::Explicit);
+}
+
+TEST(RecordingPresetStore, FutureSchemaCannotBeOverwritten) {
+    const QString path = UniqueTempPath();
+    const QString original = QStringLiteral("schema_version = 99\nopaque = 'preserve'\n");
+    ASSERT_TRUE(WriteTomlString(path, original));
+    QFile before(path);
+    ASSERT_TRUE(before.open(QIODevice::ReadOnly));
+    const auto original_bytes = before.readAll();
+    before.close();
+    RecordingPresetStore store(path);
+    const auto loaded = store.Load();
+    QString error;
+    EXPECT_FALSE(store.Save({}, std::string(kDefaultPresetId), MakeDefaultPreset().config, &error));
+    QFile file(path);
+    ASSERT_TRUE(file.open(QIODevice::ReadOnly));
+    EXPECT_EQ(file.readAll(), original_bytes);
+}
+
+TEST(RecordingPresetStore, UnknownNestedFieldsSurviveKnownFieldEdit) {
+    const QString path = UniqueTempPath();
+    ASSERT_TRUE(WriteTomlString(
+        path, QStringLiteral("schema_version = 25\n[future]\nkey = [1, 2]\n[live.audio.vendor]\nmode = 'custom'\n")));
+    RecordingPresetStore store(path);
+    auto loaded = store.Load();
+    ASSERT_TRUE(loaded.live.has_value());
+    loaded.live->video.cq = 29;
+    ASSERT_TRUE(store.Save({}, std::string(kDefaultPresetId), *loaded.live));
+    const auto doc = toml::parse_file(path.toStdString());
+    EXPECT_EQ(doc["live"]["audio"]["vendor"]["mode"].value<std::string>(), "custom");
+    ASSERT_TRUE(doc["future"]["key"].is_array());
+    EXPECT_EQ(doc["future"]["key"].as_array()->size(), 2u);
+}
+TEST(RecordingPresetStore, LegacyAnchorToggleSurvivesEverySaveReload) {
+    using namespace engine;
+    const QString path = UniqueTempPath();
+    ASSERT_TRUE(WriteTomlString(
+        path, QStringLiteral(
+                  "schema_version = "
+                  "25\n[[live.audio.sources]]\nkind='mic'\nenabled=true\n[[live.audio.sources]]\nkind='mic'\nenabled="
+                  "false\n[[live.audio.sources]]\nkind='mic'\nenabled=true\nmerge=true\nvendor_hint='keep'\n")));
+    RecordingPresetStore store(path);
+    auto loaded = store.Load();
+    ASSERT_TRUE(loaded.live.has_value());
+    ASSERT_TRUE(loaded.live->audio_intent.has_value());
+    auto legacy = std::get<LegacyRows25Intent>(*loaded.live->audio_intent);
+    const auto row_id = legacy.rows[1].row_id;
+    const auto first_anchor = legacy.rows[0].anchor_track_id;
+    const auto middle_anchor = legacy.rows[1].anchor_track_id;
+    AudioEnvironmentSnapshot env;
+    env.default_microphone_endpoint = "mic";
+    env.microphone_endpoints = {"mic"};
+    for (const bool enabled : {false, true, false, true}) {
+        LegacyRowPatch patch;
+        patch.enabled = enabled;
+        auto edited = ApplyLegacyRowEdit(legacy, row_id, patch);
+        ASSERT_TRUE(edited.succeeded());
+        loaded.live->audio_intent = *edited.value();
+        ProjectLegacyAudioIntent(*edited.value(), loaded.live->audio);
+        ASSERT_TRUE(store.Save({}, std::string(kDefaultPresetId), *loaded.live));
+        loaded = store.Load();
+        ASSERT_TRUE(loaded.live.has_value());
+        ASSERT_FALSE(loaded.live->audio_read_only) << loaded.live->audio_validation_error;
+        legacy = std::get<LegacyRows25Intent>(*loaded.live->audio_intent);
+        EXPECT_EQ(legacy.rows[1].row_id, row_id);
+        auto resolved = ResolveAudioIntent(legacy, env);
+        ASSERT_TRUE(resolved.succeeded());
+        ASSERT_EQ(resolved.value()->tracks.size(), enabled ? 2u : 1u);
+        EXPECT_EQ(resolved.value()->tracks[0].id, first_anchor);
+        if (enabled)
+            EXPECT_EQ(resolved.value()->tracks[1].id, middle_anchor);
+    }
+    const auto doc = toml::parse_file(path.toStdString());
+    EXPECT_FALSE(doc["live"]["audio"]["sources"]);
+    EXPECT_EQ((*(*doc["live"]["audio"]["intent"]["rows"].as_array())[2].as_table())["vendor_hint"].value<std::string>(),
+              "keep");
+    EXPECT_EQ(QDir(QFileInfo(path).absolutePath())
+                  .entryList({QFileInfo(path).fileName() + ".schema25.*.bak"}, QDir::Files)
+                  .size(),
+              1);
+}
+
+TEST(RecordingPresetStore, UnknownSchema26DiscriminatorIsProtected) {
+    const QString path = UniqueTempPath();
+    const QString original = QStringLiteral("schema_version = 26\naudio_contract = 'unrecognized'\n");
+    ASSERT_TRUE(WriteTomlString(path, original));
+    QFile before(path);
+    ASSERT_TRUE(before.open(QIODevice::ReadOnly));
+    const auto original_bytes = before.readAll();
+    before.close();
+    RecordingPresetStore store(path);
+    EXPECT_TRUE(store.Load().read_only);
+    EXPECT_FALSE(store.Save({}, std::string(kDefaultPresetId), MakeDefaultPreset().config));
+    QFile file(path);
+    ASSERT_TRUE(file.open(QIODevice::ReadOnly));
+    EXPECT_EQ(file.readAll(), original_bytes);
+}
+
+TEST(RecordingPresetStore, ConversionKeepsUndoAndRejectsDanglingRoute) {
+    using namespace engine;
+    capability::AudioUiState audio;
+    audio.source_rows = {{AudioSourceKind::Mic, true, false}};
+    const auto legacy = CreateLegacyAudioIntent(audio, NewId<PresetNamespaceId>());
+    auto failed = PrepareAudioIntentConversion(
+        legacy, {}, [](TrackGraph1Intent& graph) { graph.routes[0].track_id = NewId<AudioTrackId>(); });
+    EXPECT_FALSE(failed.succeeded());
+    auto success = PrepareAudioIntentConversion(legacy, {}, [](TrackGraph1Intent& graph) {
+        AudioTrackSpec track;
+        track.id = NewId<AudioTrackId>();
+        track.order = 1;
+        graph.tracks.push_back(track);
+    });
+    ASSERT_TRUE(success.succeeded());
+    EXPECT_EQ(std::get<LegacyRows25Intent>(success.value()->before), legacy);
+    EXPECT_EQ(std::get<TrackGraph1Intent>(success.value()->after).tracks.size(), 2u);
+}
+TEST(RecordingPresetStore, LoadedIndependentProcessNeedsFreshSelectionDespiteMatchingNativeInstance) {
+    using namespace engine;
+    FILETIME creation{}, exit_time{}, kernel{}, user{};
+    ASSERT_TRUE(GetProcessTimes(GetCurrentProcess(), &creation, &exit_time, &kernel, &user));
+    std::wstring executable(32768, L'\0');
+    DWORD size = static_cast<DWORD>(executable.size());
+    ASSERT_TRUE(QueryFullProcessImageNameW(GetCurrentProcess(), 0, executable.data(), &size));
+    const ProcessInstanceIdentity process{
+        GetCurrentProcessId(), (uint64_t{creation.dwHighDateTime} << 32) | creation.dwLowDateTime,
+        QString::fromWCharArray(executable.data(), static_cast<int>(size)).toStdString()};
+    TrackGraph1Intent graph;
+    AudioSourceSpec source;
+    source.id = NewId<AudioSourceId>();
+    source.binding.kind = AudioBindingKind::IndependentProcess;
+    source.binding.process = process;
+    graph.sources.push_back(source);
+    AudioTrackSpec track;
+    track.id = NewId<AudioTrackId>();
+    graph.tracks.push_back(track);
+    graph.routes.push_back({NewId<AudioRouteId>(), source.id, track.id});
+    auto live = MakeDefaultPreset().config;
+    live.audio_intent = graph;
+    const QString path = UniqueTempPath();
+    RecordingPresetStore store(path);
+    ASSERT_TRUE(store.Save({}, std::string(kDefaultPresetId), live));
+    auto loaded = store.Load();
+    ASSERT_TRUE(loaded.live && loaded.live->audio_intent);
+    auto& restored = std::get<TrackGraph1Intent>(*loaded.live->audio_intent);
+    ASSERT_EQ(restored.sources.size(), 1u);
+    EXPECT_EQ(restored.sources[0].id, source.id);
+    EXPECT_EQ(restored.sources[0].binding.process, source.binding.process);
+    EXPECT_FALSE(restored.sources[0].binding.process_selection_confirmed);
+    EXPECT_EQ(restored.tracks, graph.tracks);
+    EXPECT_EQ(restored.routes, graph.routes);
+    AudioEnvironmentSnapshot environment;
+    environment.process_loopback_supported = true;
+    environment.window_target = true;
+    environment.capture_target_process = process;
+    environment.confirmed_processes = {process};
+    EXPECT_FALSE(ResolveAudioIntent(*loaded.live->audio_intent, environment).succeeded());
+    restored.sources[0].binding = source.binding;
+    EXPECT_TRUE(restored.sources[0].binding.process_selection_confirmed);
+    EXPECT_TRUE(ResolveAudioIntent(*loaded.live->audio_intent, environment).succeeded());
+    ASSERT_TRUE(store.Save({}, std::string(kDefaultPresetId), *loaded.live));
+    const auto reloaded = store.Load();
+    ASSERT_TRUE(reloaded.live && reloaded.live->audio_intent);
+    EXPECT_FALSE(ResolveAudioIntent(*reloaded.live->audio_intent, environment).succeeded());
+    EXPECT_EQ(std::get<TrackGraph1Intent>(*reloaded.live->audio_intent).sources[0].binding.process,
+              source.binding.process);
+    CleanupFile(path);
+}
+
+TEST(RecordingPresetStore, BackupFailureLeavesOriginalBytesUnchanged) {
+    const QString path = UniqueTempPath();
+    ASSERT_TRUE(WriteTomlString(path, QStringLiteral("schema_version = 25\n[live.video]\ncq=27\n")));
+    QFile before(path);
+    ASSERT_TRUE(before.open(QIODevice::ReadOnly));
+    const auto bytes = before.readAll();
+    before.close();
+    const auto hash = QCryptographicHash::hash(bytes, QCryptographicHash::Sha256).toHex();
+    const QString backup = path + QStringLiteral(".schema25.%1.bak").arg(QString::fromLatin1(hash));
+    ASSERT_TRUE(QDir().mkpath(backup));
+    RecordingPresetStore store(path);
+    const auto loaded = store.Load();
+    ASSERT_TRUE(loaded.live.has_value());
+    QString error;
+    EXPECT_FALSE(store.Save({}, std::string(kDefaultPresetId), *loaded.live, &error));
+    EXPECT_FALSE(error.isEmpty());
+    QFile after(path);
+    ASSERT_TRUE(after.open(QIODevice::ReadOnly));
+    EXPECT_EQ(after.readAll(), bytes);
+}
+
+TEST(RecordingPresetStore, NativeUnknownSourceFieldsSurviveEditedRouteAndExport) {
+    const QString path = UniqueTempPath();
+    RecordingPresetStore store(path);
+    RecordingPreset preset = MakeDefaultPreset();
+    preset.id = "preset.native";
+    ASSERT_TRUE(store.Save({preset}, preset.id, preset.config));
+    auto doc = toml::parse_file(path.toStdString());
+    auto* sources = (*doc["presets"].as_array())[0].as_table()->operator[]("audio")["intent"]["sources"].as_array();
+    ASSERT_NE(sources, nullptr);
+    (*sources)[0].as_table()->insert("vendor", toml::table{{"opaque", "preserve"}});
+    std::ostringstream text;
+    text << doc;
+    ASSERT_TRUE(WriteTomlString(path, QString::fromStdString(text.str())));
+    auto loaded = store.Load();
+    ASSERT_EQ(loaded.user_presets.size(), 1u);
+    auto& edited = loaded.user_presets[0];
+    auto& graph = std::get<engine::TrackGraph1Intent>(*edited.config.audio_intent);
+    graph.routes[0].gain_db = -6.0f;
+    ASSERT_TRUE(store.Save(loaded.user_presets, edited.id, *loaded.live));
+    const QString export_path = UniqueTempPath();
+    ASSERT_TRUE(RecordingPresetStore::ExportPresetToFile(edited, export_path, nullptr));
+    const auto exported = toml::parse_file(export_path.toStdString());
+    const auto* exported_preset = (*exported["presets"].as_array())[0].as_table();
+    const auto* exported_sources = (*exported_preset)["audio"]["intent"]["sources"].as_array();
+    ASSERT_NE(exported_sources, nullptr);
+    EXPECT_EQ((*(*exported_sources)[0].as_table())["vendor"]["opaque"].value<std::string>(), "preserve");
+    const auto reloaded = store.Load();
+    EXPECT_EQ(std::get<engine::TrackGraph1Intent>(*reloaded.user_presets[0].config.audio_intent).routes[0].gain_db,
+              -6.0f);
+}
+TEST(RecordingPresetStore, InvalidNativePresetSurvivesRepeatedSaveWithoutDuplication) {
+    const QString path = UniqueTempPath();
+    RecordingPresetStore store(path);
+    RecordingPreset preset = MakeDefaultPreset();
+    preset.id = "preset.invalid";
+    ASSERT_TRUE(store.Save({preset}, preset.id, preset.config));
+    auto doc = toml::parse_file(path.toStdString());
+    auto* item = (*doc["presets"].as_array())[0].as_table();
+    auto* sources = (*item)["audio"]["intent"]["sources"].as_array();
+    ASSERT_NE(sources, nullptr);
+    sources->push_back(*(*sources)[0].as_table());
+    std::ostringstream text;
+    text << doc;
+    ASSERT_TRUE(WriteTomlString(path, QString::fromStdString(text.str())));
+    for (int save = 0; save < 3; ++save) {
+        auto loaded = store.Load();
+        ASSERT_EQ(loaded.user_presets.size(), 1u);
+        EXPECT_TRUE(loaded.user_presets[0].config.audio_read_only);
+        ASSERT_TRUE(loaded.live.has_value());
+        ASSERT_TRUE(store.Save(loaded.user_presets, loaded.selected_id, *loaded.live));
+    }
+    const auto persisted = toml::parse_file(path.toStdString());
+    ASSERT_EQ(persisted["presets"].as_array()->size(), 1u);
+    const auto* persisted_item = (*persisted["presets"].as_array())[0].as_table();
+    EXPECT_EQ((*persisted_item)["audio"]["intent"]["sources"].as_array()->size(), 3u);
+}
+
+TEST(RecordingPresetStore, MigrationWithoutAudioTableStillPersistsOneIntent) {
+    const QString path = UniqueTempPath();
+    ASSERT_TRUE(WriteTomlString(path, QStringLiteral("schema_version=25\n[live.video]\ncq=27\n")));
+    RecordingPresetStore store(path);
+    const auto loaded = store.Load();
+    ASSERT_TRUE(loaded.live.has_value());
+    ASSERT_TRUE(store.Save({}, std::string(kDefaultPresetId), *loaded.live));
+    const auto persisted = toml::parse_file(path.toStdString());
+    EXPECT_EQ(persisted["live"]["audio"]["intent"]["kind"].value<std::string>(), "LegacyRows25");
+    EXPECT_FALSE(persisted["live"]["audio"]["sources"]);
+    EXPECT_EQ(store.Load().live->audio_intent, loaded.live->audio_intent);
+}
+
+TEST(RecordingPresetStore, FreshGraphIdentityAndDuplicationPreserveActualLayout) {
+    const auto first = MakeNewAudioIntent();
+    const auto second = MakeNewAudioIntent();
+    EXPECT_NE(first.tracks[0].id, second.tracks[0].id);
+    EXPECT_NE(first.sources[0].id, second.sources[0].id);
+    const auto duplicate = first;
+    EXPECT_EQ(duplicate, first);
+    ASSERT_EQ(first.routes.size(), 1u);
+    EXPECT_EQ(first.routes[0].track_id, first.tracks[0].id);
+    EXPECT_EQ(first.default_monitor_track_ids, std::vector{first.tracks[0].id});
+    EXPECT_FALSE(first.sources[1].participation);
+}
+TEST(RecordingPresetStore, NamedLegacyUpgradeDoesNotRetainSecondTopology) {
+    const QString path = UniqueTempPath();
+    ASSERT_TRUE(
+        WriteTomlString(path, QStringLiteral("schema_version=25\n[[presets]]\nid='preset.legacy'\nname='Legacy'\n[["
+                                             "presets.audio.sources]]\nkind='mic'\nenabled=true\n[live]\n")));
+    RecordingPresetStore store(path);
+    const auto loaded = store.Load();
+    ASSERT_EQ(loaded.user_presets.size(), 1u);
+    ASSERT_TRUE(loaded.live.has_value());
+    ASSERT_TRUE(store.Save(loaded.user_presets, loaded.selected_id, *loaded.live));
+    const auto persisted = toml::parse_file(path.toStdString());
+    const auto* preset = (*persisted["presets"].as_array())[0].as_table();
+    EXPECT_FALSE((*preset)["audio"]["sources"]);
+    EXPECT_EQ((*preset)["audio"]["intent"]["kind"].value<std::string>(), "LegacyRows25");
+}
+TEST(RecordingPresetStore, UnsupportedLegacySourceArrayCannotBeDestructivelyMigrated) {
+    const QString path = UniqueTempPath();
+    ASSERT_TRUE(
+        WriteTomlString(path, QStringLiteral("schema_version=25\n[live.audio]\nsources='opaque source contract'\n")));
+    QFile before(path);
+    ASSERT_TRUE(before.open(QIODevice::ReadOnly));
+    const auto bytes = before.readAll();
+    before.close();
+    RecordingPresetStore store(path);
+    const auto loaded = store.Load();
+    ASSERT_TRUE(loaded.live.has_value());
+    EXPECT_TRUE(loaded.live->audio_read_only);
+    EXPECT_FALSE(store.Save({}, std::string(kDefaultPresetId), *loaded.live));
+    QFile after(path);
+    ASSERT_TRUE(after.open(QIODevice::ReadOnly));
+    EXPECT_EQ(after.readAll(), bytes);
+}
+
+TEST(RecordingPresetStore, ExplicitInvalidSchemaCannotBeOverwritten) {
+    for (const QString version : {QStringLiteral("'unknown'"), QStringLiteral("-1")}) {
+        const QString path = UniqueTempPath();
+        ASSERT_TRUE(WriteTomlString(path, "schema_version=" + version + "\n[future]\nvalue='keep'\n"));
+        QFile before(path);
+        ASSERT_TRUE(before.open(QIODevice::ReadOnly));
+        const auto bytes = before.readAll();
+        before.close();
+        RecordingPresetStore store(path);
+        EXPECT_TRUE(store.Load().read_only);
+        EXPECT_FALSE(store.Save({}, std::string(kDefaultPresetId), MakeDefaultPreset().config));
+        QFile after(path);
+        ASSERT_TRUE(after.open(QIODevice::ReadOnly));
+        EXPECT_EQ(after.readAll(), bytes);
+    }
+}
+TEST(RecordingPresetStore, ClearingWebcamControlsSurvivesSaveReload) {
+    const QString path = UniqueTempPath();
+    RecordingPresetStore store(path);
+    auto live = MakeDefaultPreset().config;
+    live.visual_scene.sources[0].settings.insert_or_assign(
+        "controls", toml::table{{"brightness", toml::table{{"auto", false}, {"value", -12}}},
+                                {"future_control", toml::table{{"vendor", "keep"}}}});
+    ASSERT_TRUE(store.Save({}, std::string(kDefaultPresetId), live));
+    auto loaded = store.Load();
+    ASSERT_TRUE(loaded.live.has_value());
+    ASSERT_EQ(ProjectedWebcam(*loaded.live).controls.size(), 1u);
+    loaded.live->visual_scene.sources[0].settings["controls"].as_table()->erase("brightness");
+    ASSERT_TRUE(store.Save({}, std::string(kDefaultPresetId), *loaded.live));
+    const auto reloaded = store.Load();
+    ASSERT_TRUE(reloaded.live.has_value());
+    EXPECT_TRUE(ProjectedWebcam(*reloaded.live).controls.empty());
+    EXPECT_EQ(
+        reloaded.live->visual_scene.sources[0].settings["controls"]["future_control"]["vendor"].value<std::string>(),
+        "keep");
+}
+
+TEST(RecordingPresetStore, InvalidNativeSceneDoesNotOverwriteSavedConfiguration) {
+    const QString path = UniqueTempPath();
+    RecordingPresetStore store(path);
+    auto live = MakeDefaultPreset().config;
+    ASSERT_TRUE(store.Save({}, std::string(kDefaultPresetId), live));
+    QFile file(path);
+    ASSERT_TRUE(file.open(QIODevice::ReadOnly));
+    const auto original = file.readAll();
+    file.close();
+    for (const auto opacity : {std::numeric_limits<float>::quiet_NaN(), -0.5f, 3.0f}) {
+        live.visual_scene.items.front().properties.opacity = opacity;
+        QString error;
+        EXPECT_FALSE(store.Save({}, std::string(kDefaultPresetId), live, &error));
+        EXPECT_FALSE(error.isEmpty());
+        ASSERT_TRUE(file.open(QIODevice::ReadOnly));
+        EXPECT_EQ(file.readAll(), original);
+        file.close();
+    }
+    CleanupFile(path);
+}
+
+TEST(RecordingPresetStore, LegacyLimiterProjectsBeforeUnrelatedSettingsEdits) {
+    auto audio = MakeDefaultPreset().config.audio;
+    auto intent = CreateLegacyAudioIntent(audio, engine::NewId<engine::PresetNamespaceId>());
+    intent.limiter = {false, -3.0f};
+    audio.limiter_enabled = true;
+    audio.limiter_ceiling_db = 0;
+    ProjectLegacyAudioIntent(intent, audio);
+    EXPECT_FALSE(audio.limiter_enabled);
+    EXPECT_FLOAT_EQ(audio.limiter_ceiling_db, -3.0f);
+    audio.mic_gain_linear = 0.5f;
+    const auto edited = SynchronizeLegacyAudioRows(intent, audio);
+    ASSERT_TRUE(edited.succeeded());
+    EXPECT_FALSE(edited.value()->limiter.enabled);
+    EXPECT_FLOAT_EQ(edited.value()->limiter.ceiling_db, -3.0f);
+}
+
+TEST(RecordingPresetStore, ClearingNativeOptionalSourceFieldsSurvivesSaveReload) {
+    const QString path = UniqueTempPath();
+    RecordingPresetStore store(path);
+    auto live = MakeDefaultPreset().config;
+    auto& source = std::get<engine::TrackGraph1Intent>(*live.audio_intent).sources[0];
+    source.binding.kind = engine::AudioBindingKind::IndependentProcess;
+    source.binding.process = engine::ProcessInstanceIdentity{123, 456, "player"};
+    source.legacy_row_id = engine::NewId<engine::LegacyRowId>();
+    ASSERT_TRUE(store.Save({}, std::string(kDefaultPresetId), live));
+    auto loaded = store.Load();
+    ASSERT_TRUE(loaded.live.has_value());
+    auto& edited = std::get<engine::TrackGraph1Intent>(*loaded.live->audio_intent).sources[0];
+    ASSERT_TRUE(edited.binding.process.has_value());
+    ASSERT_TRUE(edited.legacy_row_id.has_value());
+    edited.binding.kind = engine::AudioBindingKind::PlaybackEndpoint;
+    edited.binding.process.reset();
+    edited.legacy_row_id.reset();
+    ASSERT_TRUE(store.Save({}, std::string(kDefaultPresetId), *loaded.live));
+    const auto reloaded = store.Load();
+    ASSERT_TRUE(reloaded.live.has_value());
+    const auto& saved = std::get<engine::TrackGraph1Intent>(*reloaded.live->audio_intent).sources[0];
+    EXPECT_FALSE(saved.binding.process.has_value());
+    EXPECT_FALSE(saved.legacy_row_id.has_value());
+}
 } // namespace
 } // namespace exosnap

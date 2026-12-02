@@ -42,13 +42,12 @@ struct PreviewTapDesc {
     // for ScrgbHdr only -- an SDR Advanced-Color desktop is display-referred and
     // needs no correction -- and 1.0 everywhere else.
     float paper_white_scale = 1.0f;
+    // Zero retains texture-sized geometry for existing capture producers.
+    uint32_t logical_width = 0;
+    uint32_t logical_height = 0;
 };
 
 struct PreviewTapPlan {
-    // False only for the already-PQ R10G10B10A2 native sub-path: its surface is
-    // non-linear PQ with no linear intermediate, and the preview keeps its own
-    // WGC capture there (see the capture-hubs design doc).
-    bool tap_enabled = true;
     PreviewTapDesc desc{};
 };
 
@@ -70,15 +69,11 @@ struct PreviewTapPlan {
 // derived here so the session policy has exactly one owner: the caller holds the
 // display facts, and a second derivation could disagree with the one the encoder
 // already applied.
-[[nodiscard]] inline PreviewTapPlan ResolvePreviewTapPlan(bool hdr_native_active, bool pq_input_is_pq,
-                                                          float hdr_peak_scale, float paper_white_scale) noexcept {
+[[nodiscard]] inline PreviewTapPlan ResolvePreviewTapPlan(bool hdr_native_active, float hdr_peak_scale,
+                                                          float paper_white_scale) noexcept {
     PreviewTapPlan plan;
     if (!hdr_native_active) {
         return plan; // SDR / tone-mapped sessions tap an SDR surface: no transform
-    }
-    if (pq_input_is_pq) {
-        plan.tap_enabled = false; // already-PQ 10-bit desktop: nothing linear to tap
-        return plan;
     }
     plan.desc.transform = PreviewTapTransform::ScrgbHdr;
     plan.desc.peak_scale = hdr_peak_scale;

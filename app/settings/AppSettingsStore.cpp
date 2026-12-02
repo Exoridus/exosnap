@@ -6,6 +6,7 @@
 #include <QSettings>
 #include <QStandardPaths>
 
+#include "i18n/Language.h"
 #include "settings/ConfigPaths.h"
 #include "ui/theme/ExoSnapThemes.h"
 
@@ -94,12 +95,6 @@ PersistedAppSettings AppSettingsStore::Load() const {
             .toString();
     settings.endGroup();
 
-    settings.beginGroup(QStringLiteral("editor"));
-    // "Open editor when finished" toggle (default ON).
-    // Pre-1.0: no migration; missing key defaults to true.
-    persisted.open_editor_when_finished = settings.value(QStringLiteral("open_editor_when_finished"), true).toBool();
-    settings.endGroup();
-
     settings.beginGroup(QStringLiteral("presence"));
     // QUICK-PILL-R1: interactive quick-control pill toggle (default OFF).
     // Pre-1.0: no migration; missing key defaults to false.
@@ -137,6 +132,8 @@ PersistedAppSettings AppSettingsStore::Load() const {
     settings.endGroup();
 
     settings.beginGroup(QStringLiteral("appearance"));
+    persisted.ui_language =
+        i18n::NormalizeLanguage(settings.value(QStringLiteral("ui_language"), QStringLiteral("system")).toString());
     // `appearance_id` + `accent_id` replace the single `theme_id`. A store
     // written by an older build carries only `theme_id`, so it is migrated to
     // the closest pair rather than dropped — otherwise every existing install
@@ -170,11 +167,33 @@ PersistedAppSettings AppSettingsStore::Load() const {
     settings.endGroup();
 
     settings.beginGroup(QStringLiteral("developer"));
-    // SETTINGS-HONESTY-R1: developer log-level filter (default "Debug" = record
-    // everything, review F1). Pre-1.0: no migration; missing key defaults to "Debug".
-    persisted.developer_log_level = settings.value(QStringLiteral("log_level"), QStringLiteral("Debug")).toString();
+    persisted.developer_log_level = settings.value(QStringLiteral("log_level"), QStringLiteral("Info")).toString();
+    persisted.ask_admin_for_diagnostics =
+        settings.value(QStringLiteral("ask_admin_for_diagnostics")).toString() == QStringLiteral("true");
     settings.endGroup();
 
+    const int hidden_rule_count = settings.beginReadArray(QStringLiteral("hidden_windows"));
+    for (int index = 0; index < hidden_rule_count; ++index) {
+        settings.setArrayIndex(index);
+        HiddenCaptureRule rule;
+        rule.id = settings.value(QStringLiteral("id")).toString();
+        rule.text = settings.value(QStringLiteral("text")).toString();
+        const QString kind = settings.value(QStringLiteral("kind")).toString();
+        const QString match = settings.value(QStringLiteral("match"), QStringLiteral("contains")).toString();
+        if (rule.id.isEmpty() || (kind == QStringLiteral("title") && rule.text.isEmpty()) ||
+            (kind != QStringLiteral("title") && kind != QStringLiteral("application")) ||
+            (match != QStringLiteral("contains") && match != QStringLiteral("equals")))
+            continue;
+        rule.kind =
+            kind == QStringLiteral("application") ? HiddenCaptureRuleKind::Application : HiddenCaptureRuleKind::Title;
+        rule.title_match =
+            match == QStringLiteral("equals") ? HiddenCaptureTitleMatch::Equals : HiddenCaptureTitleMatch::Contains;
+        rule.application_scope = settings.value(QStringLiteral("application_scope")).toString();
+        rule.case_sensitive = settings.value(QStringLiteral("case_sensitive"), false).toBool();
+        rule.enabled = settings.value(QStringLiteral("enabled"), true).toBool();
+        persisted.hidden_window_rules.push_back(std::move(rule));
+    }
+    settings.endArray();
     // A corrupt or otherwise unreadable settings.ini does not throw — QSettings
     // silently falls back to defaults for every key above. Surface that via the
     // status check instead of pretending the load was faithful.
@@ -257,10 +276,6 @@ bool AppSettingsStore::Save(const PersistedAppSettings& settings_snapshot) const
                       settings_snapshot.diagnostics_overlay_custom_elements);
     settings.endGroup();
 
-    settings.beginGroup(QStringLiteral("editor"));
-    settings.setValue(QStringLiteral("open_editor_when_finished"), settings_snapshot.open_editor_when_finished);
-    settings.endGroup();
-
     settings.beginGroup(QStringLiteral("presence"));
     // QUICK-PILL-R1: interactive quick-control pill toggle.
     settings.setValue(QStringLiteral("show_quick_controls"), settings_snapshot.show_quick_controls);
@@ -293,6 +308,7 @@ bool AppSettingsStore::Save(const PersistedAppSettings& settings_snapshot) const
 
     settings.beginGroup(QStringLiteral("appearance"));
     settings.setValue(QStringLiteral("appearance_id"), settings_snapshot.appearance_id);
+    settings.setValue(QStringLiteral("ui_language"), i18n::NormalizeLanguage(settings_snapshot.ui_language));
     settings.setValue(QStringLiteral("accent_id"), settings_snapshot.accent_id);
     // Dropped rather than left behind: a stale `theme_id` would be picked up
     // again by the migration path above if the new keys were ever cleared, and
@@ -311,8 +327,28 @@ bool AppSettingsStore::Save(const PersistedAppSettings& settings_snapshot) const
     settings.beginGroup(QStringLiteral("developer"));
     // SETTINGS-HONESTY-R1: developer log-level filter.
     settings.setValue(QStringLiteral("log_level"), settings_snapshot.developer_log_level);
+    settings.setValue(QStringLiteral("ask_admin_for_diagnostics"), settings_snapshot.ask_admin_for_diagnostics);
     settings.endGroup();
 
+    settings.remove(QStringLiteral("hidden_windows"));
+    settings.beginWriteArray(QStringLiteral("hidden_windows"),
+                             static_cast<int>(settings_snapshot.hidden_window_rules.size()));
+    for (qsizetype index = 0; index < settings_snapshot.hidden_window_rules.size(); ++index) {
+        settings.setArrayIndex(static_cast<int>(index));
+        const auto& rule = settings_snapshot.hidden_window_rules[index];
+        settings.setValue(QStringLiteral("id"), rule.id);
+        settings.setValue(QStringLiteral("kind"), rule.kind == HiddenCaptureRuleKind::Title
+                                                      ? QStringLiteral("title")
+                                                      : QStringLiteral("application"));
+        settings.setValue(QStringLiteral("match"), rule.title_match == HiddenCaptureTitleMatch::Equals
+                                                       ? QStringLiteral("equals")
+                                                       : QStringLiteral("contains"));
+        settings.setValue(QStringLiteral("text"), rule.text);
+        settings.setValue(QStringLiteral("application_scope"), rule.application_scope);
+        settings.setValue(QStringLiteral("case_sensitive"), rule.case_sensitive);
+        settings.setValue(QStringLiteral("enabled"), rule.enabled);
+    }
+    settings.endArray();
     // sync() is where the buffered keys actually reach the file; the status it
     // leaves behind is the only report of a full disk, a locked file or a
     // read-only directory. Judging the write before this point (or not at all)

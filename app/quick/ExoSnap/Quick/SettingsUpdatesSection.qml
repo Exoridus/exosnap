@@ -26,30 +26,62 @@ ExoCard {
     }
 
     ExoSettingRow {
-        label: qsTr("Check for updates automatically")
-        hint: qsTr("Checks GitHub Releases when ExoSnap starts")
+        label: qsTr("Check for updates at startup")
         stacked: root.stacked
         controlWidth: ExoTheme.controlSlotSwitch
         Layout.fillWidth: true
 
         ExoSwitch {
             checked: root.settings.autoUpdateCheck
-            Accessible.name: qsTr("Check for updates automatically")
+            Accessible.name: qsTr("Check for updates at startup")
             Layout.alignment: Qt.AlignRight | Qt.AlignVCenter
             onToggledByUser: value => root.settings.autoUpdateCheck = value
         }
+    }
+
+    Text {
+        visible: root.settings.updateManaged
+        text: root.settings.updateManagerText
+        color: ExoTheme.text
+        Layout.fillWidth: true
+        wrapMode: Text.Wrap
+    }
+
+    Text {
+        visible: root.settings.updateManaged
+        text: root.settings.updateManagerHint
+        color: ExoTheme.textSecondary
+        Layout.fillWidth: true
+        wrapMode: Text.Wrap
+    }
+
+    Text {
+        visible: root.settings.updateManagerCommand.length > 0
+        text: root.settings.updateManagerCommand
+        color: ExoTheme.text
+        Layout.fillWidth: true
+        wrapMode: Text.WrapAnywhere
     }
 
     RowLayout {
         spacing: ExoTheme.spacingSm
         Layout.fillWidth: true
 
+        Item {
+            Layout.fillWidth: true
+        }
+
         ExoButton {
             text: root.settings.updateActionText
             enabled: root.settings.updateActionEnabled
-            onClicked: root.settings.updateAvailable
-                       ? root.settings.runUpdatePrimaryAction()
-                       : root.settings.checkForUpdates()
+            onClicked: root.settings.updateAvailable ? root.settings.runUpdatePrimaryAction() : root.settings.checkForUpdates()
+        }
+
+        ExoButton {
+            text: qsTr("Copy command")
+            quiet: true
+            visible: root.settings.updateManagerCommand.length > 0
+            onClicked: root.settings.copyUpdateCommand()
         }
 
         // Names the version, as the spec requires: "What's new" alone says nothing
@@ -61,10 +93,6 @@ ExoCard {
             quiet: true
             visible: root.settings.whatsNewAvailable
             onClicked: root.settings.showWhatsNew()
-        }
-
-        Item {
-            Layout.fillWidth: true
         }
     }
 }

@@ -1,7 +1,10 @@
 #include "RecordViewModelAdapter.h"
+#include <QByteArray>
+#include <QCoreApplication>
 
 #include "models/CaptureTargetPresentation.h"
 #include "viewmodels/RecordViewModel.h"
+#include <exosnap/engine/audio_media_manifest.h>
 
 #include <QFileInfo>
 #include <QMetaObject>
@@ -11,6 +14,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <filesystem>
 #include <utility>
 
 namespace exosnap::quick {
@@ -31,6 +35,16 @@ QString clockText(const QString& value) {
     if (parts.size() == 3)
         return value;
     return QStringLiteral("00:00:00");
+}
+
+// Whether the transport presents itself as ready for the next recording. A
+// successful Completed result stays a distinct engine state (its recording
+// identity feeds History, the Saved notification and the shell's Saved dwell),
+// but the Record transport has nothing left to ask of the user about it. A
+// failed run is not idle: its failure stays on screen until it is dismissed.
+bool IsIdleTransport(const RecordViewModel& source) {
+    return source.state == UiRecordingState::Ready ||
+           (source.state == UiRecordingState::Completed && source.last_succeeded);
 }
 
 bool hasRow(const capability::AudioUiState& state, exosnap::engine::AudioSourceKind kind) {
@@ -155,8 +169,11 @@ QString RecordViewModelAdapter::stateTone() const {
     case UiRecordingState::Blocked:
     case UiRecordingState::Failed:
         return QStringLiteral("error");
+    // A successful recording is announced by the Saved notification and the
+    // shell's brief Saved dwell. The readout itself goes straight back to idle,
+    // because the transport beside it already offers the next recording.
     case UiRecordingState::Completed:
-        return source_->last_succeeded ? QStringLiteral("success") : QStringLiteral("error");
+        return source_->last_succeeded ? QStringLiteral("neutral") : QStringLiteral("error");
     default:
         return QStringLiteral("neutral");
     }
@@ -204,6 +221,10 @@ bool RecordViewModelAdapter::liveStatsAvailable() const noexcept {
 
 bool RecordViewModelAdapter::canStart() const noexcept {
     return source_ != nullptr && source_->CanStart() && !region_selection_needed_;
+}
+
+bool RecordViewModelAdapter::completedRecordingAvailable() const {
+    return source_ && source_->last_succeeded && CanOpenInEditor(source_->current_completed_recording);
 }
 
 bool RecordViewModelAdapter::canStop() const noexcept {
@@ -305,11 +326,6 @@ bool RecordViewModelAdapter::failed() const noexcept {
     return source_ != nullptr && source_->state == UiRecordingState::Failed;
 }
 
-bool RecordViewModelAdapter::resultPending() const noexcept {
-    return source_ != nullptr &&
-           (source_->state == UiRecordingState::Completed || source_->state == UiRecordingState::Failed);
-}
-
 const QVariantList& RecordViewModelAdapter::targetOptions() const noexcept {
     return target_options_;
 }
@@ -364,6 +380,10 @@ QVariantList RecordViewModelAdapter::filteredTargetOptions(const QString& kind, 
         const QVariantMap row = value.toMap();
         if (!normalized_kind.isEmpty() && row.value(QStringLiteral("kind")).toString() != normalized_kind)
             continue;
+        if (row.value(QStringLiteral("kind")).toString() == QStringLiteral("window") &&
+            !row.value(QStringLiteral("identity")).toString().isEmpty() &&
+            !targetVisible(row.value(QStringLiteral("identity")).toString()))
+            continue;
         if (!normalized_query.isEmpty()) {
             const auto matches = [&normalized_query, &row](const char* key) {
                 return row.value(QLatin1String(key)).toString().contains(normalized_query, Qt::CaseInsensitive);
@@ -376,12 +396,137 @@ QVariantList RecordViewModelAdapter::filteredTargetOptions(const QString& kind, 
     return result;
 }
 
+QVariantList RecordViewModelAdapter::filteredWindowTargetOptions() const {
+    return filteredTargetOptions(QStringLiteral("window"), window_search_query_);
+}
+int RecordViewModelAdapter::pickerSearchMatchCount() const {
+    return windowSearchMatchCount(window_search_query_);
+}
+void RecordViewModelAdapter::setWindowSearchQuery(QString query) {
+    if (window_search_query_ == query)
+        return;
+    window_search_query_ = std::move(query);
+    emit targetOptionsChanged();
+}
+int RecordViewModelAdapter::hiddenWindowCount() const {
+    return hidden_targets_.view({}, show_hidden_windows_).hidden_count;
+}
+bool RecordViewModelAdapter::showHiddenWindows() const noexcept {
+    return show_hidden_windows_;
+}
+QVariantList RecordViewModelAdapter::hiddenWindowRules() const {
+    QVariantList result;
+    for (const auto& rule : hidden_targets_.rules())
+        result.push_back(QVariantMap{
+            {QStringLiteral("id"), rule.id},
+            {QStringLiteral("kind"),
+             rule.kind == HiddenCaptureRuleKind::Title ? QStringLiteral("title") : QStringLiteral("application")},
+            {QStringLiteral("text"), rule.text},
+            {QStringLiteral("match"), rule.title_match == HiddenCaptureTitleMatch::Equals ? QStringLiteral("equals")
+                                                                                          : QStringLiteral("contains")},
+            {QStringLiteral("caseSensitive"), rule.case_sensitive},
+            {QStringLiteral("applicationScope"), rule.application_scope},
+            {QStringLiteral("enabled"), rule.enabled},
+            {QStringLiteral("affectedCount"), hidden_targets_.affectedCount(rule.id)}});
+    return result;
+}
+void RecordViewModelAdapter::publishHiddenTargets(bool persist) {
+    emit targetOptionsChanged();
+    const auto visible = visible_target_identities_;
+    setVisibleTargetIdentities(visible);
+    if (persist)
+        emit hiddenWindowRulesChanged();
+}
+void RecordViewModelAdapter::setShowHiddenWindows(bool shown) {
+    if (show_hidden_windows_ == shown)
+        return;
+    show_hidden_windows_ = shown;
+    publishHiddenTargets(false);
+}
+void RecordViewModelAdapter::hideWindowInstance(const QString& identity) {
+    if (hidden_targets_.hideSession(identity))
+        publishHiddenTargets(false);
+}
+void RecordViewModelAdapter::addTitleRule(const QString& identity, const QString& text, const QString& match,
+                                          bool case_sensitive, bool all_applications) {
+    const auto window = hidden_targets_.resolve(identity);
+    if (!window || (match != QStringLiteral("equals") && match != QStringLiteral("contains")) ||
+        (!all_applications && window->application_identity.isEmpty()))
+        return;
+    if (!hidden_targets_
+             .addTitleRule(text,
+                           match == QStringLiteral("equals") ? HiddenCaptureTitleMatch::Equals
+                                                             : HiddenCaptureTitleMatch::Contains,
+                           case_sensitive, all_applications ? QString{} : window->application_identity)
+             .isEmpty())
+        publishHiddenTargets(true);
+}
+void RecordViewModelAdapter::addApplicationRule(const QString& identity, bool confirmed) {
+    const auto window = hidden_targets_.resolve(identity);
+    if (window && !hidden_targets_.addApplicationRule(window->application_identity, confirmed).isEmpty())
+        publishHiddenTargets(true);
+}
+void RecordViewModelAdapter::removeHiddenRule(const QString& id) {
+    if (hidden_targets_.removeRule(id))
+        publishHiddenTargets(true);
+}
+void RecordViewModelAdapter::setHiddenRuleEnabled(const QString& id, bool enabled) {
+    if (hidden_targets_.setRuleEnabled(id, enabled))
+        publishHiddenTargets(true);
+}
+int RecordViewModelAdapter::windowSearchMatchCount(const QString& query) const {
+    return hidden_targets_.view(query, show_hidden_windows_).search_match_count;
+}
+void RecordViewModelAdapter::setHiddenWindowRules(QVector<HiddenCaptureRule> rules) {
+    hidden_targets_.setRules(std::move(rules));
+    publishHiddenTargets(false);
+}
+void RecordViewModelAdapter::setWindowIdentities(QHash<quintptr, QString> identities,
+                                                 QHash<quintptr, QString> applications) {
+    if (window_identities_ == identities && window_applications_ == applications)
+        return;
+    window_identities_ = std::move(identities);
+    window_applications_ = std::move(applications);
+    target_options_revision_.reset();
+}
+void RecordViewModelAdapter::setTargetConfirmation(std::function<bool(const QString&, int)> confirm) {
+    target_confirmation_ = std::move(confirm);
+}
+QString RecordViewModelAdapter::targetIdentity(const engine::CaptureTarget& target) const {
+    return target.kind == engine::CaptureTarget::Kind::Window ? window_identities_.value(target.native_id)
+                                                              : TargetIdentity(target);
+}
+bool RecordViewModelAdapter::targetVisible(const QString& identity) const {
+    if (identity.isEmpty())
+        return false;
+    if (!identity.startsWith(QStringLiteral("window:")))
+        return true;
+    const auto window = hidden_targets_.resolve(identity);
+    return window && (show_hidden_windows_ || !hidden_targets_.isHidden(*window));
+}
+bool RecordViewModelAdapter::confirmTarget(const QString& identity, int capture_mode) {
+    if (!canSelectSource() || identity.isEmpty() || capture_mode < 0 || capture_mode > 2 || !target_confirmation_)
+        return false;
+    return target_confirmation_(identity, capture_mode);
+}
 int RecordViewModelAdapter::selectedTargetIndex() const noexcept {
     return source_ != nullptr ? source_->selected_target_index : -1;
 }
 
 int RecordViewModelAdapter::captureMode() const noexcept {
     return source_ != nullptr ? static_cast<int>(source_->capture_mode) : 0;
+}
+
+RecordViewModelAdapter::SourceKind RecordViewModelAdapter::sourceKind() const noexcept {
+    if (!source_)
+        return DisplaySource;
+    if (source_->capture_mode == CaptureMode::Region)
+        return RegionSource;
+    const auto index = source_->selected_target_index;
+    return index >= 0 && index < static_cast<int>(source_->targets.size()) &&
+                   source_->targets[static_cast<std::size_t>(index)].kind == engine::CaptureTarget::Kind::Window
+               ? WindowSource
+               : DisplaySource;
 }
 
 const QString& RecordViewModelAdapter::sourceName() const noexcept {
@@ -485,6 +630,57 @@ const QVariantList& RecordViewModelAdapter::recentRecordingOptions() const noexc
     return recent_recording_options_;
 }
 
+QString RecordViewModelAdapter::recordingIdentity(const QString& path) {
+    if (path.isEmpty())
+        return {};
+    const auto access = engine::AcquireMediaReadCapability(std::filesystem::path(path.toStdWString()));
+    if (!access.succeeded())
+        return {};
+    const auto& identity = (*access.value())->Identity();
+    const auto file_id = QByteArray(reinterpret_cast<const char*>(identity.file_identity.file_id.data()), 16).toHex();
+    return QStringLiteral("%1:%2:%3:%4")
+        .arg(identity.file_identity.volume_serial)
+        .arg(QString::fromLatin1(file_id))
+        .arg(identity.file_size)
+        .arg(identity.last_write_time);
+}
+
+bool RecordViewModelAdapter::requestRecordingReveal(const QString& identity) {
+    if (!pending_recording_identity_.isEmpty()) {
+        pending_recording_identity_.clear();
+        emit recordingRevealRequested();
+    }
+    if (identity.isEmpty())
+        return false;
+    rebuildRecentRecordings();
+    const bool found = std::any_of(
+        recent_recording_options_.begin(), recent_recording_options_.end(), [&identity](const QVariant& value) {
+            const auto row = value.toMap();
+            return row.value("identity").toString() == identity && row.value("available").toBool();
+        });
+    if (!found)
+        return false;
+    pending_recording_identity_ = identity;
+    emit recordingRevealRequested();
+    return true;
+}
+
+bool RecordViewModelAdapter::confirmRecordingReveal(const QString& identity) {
+    if (identity.isEmpty() || pending_recording_identity_ != identity)
+        return false;
+    // The panel may have loaded after the file was removed or replaced.
+    rebuildRecentRecordings();
+    const bool selected = std::any_of(
+        recent_recording_options_.begin(), recent_recording_options_.end(), [&identity](const QVariant& value) {
+            const auto row = value.toMap();
+            return row.value("identity").toString() == identity && row.value("available").toBool();
+        });
+    pending_recording_identity_.clear();
+    emit recordingRevealRequested();
+    emit recordingRevealFinished(identity, selected);
+    return selected;
+}
+
 // Exhaustive with no `default:`: a state added later must answer here on
 // purpose, and /W4 /WX turns an unhandled enumerator into a build failure. The
 // permissive answer is the one that lets the region be edited while a capture
@@ -561,16 +757,12 @@ const QString& RecordViewModelAdapter::webcamErrorText() const noexcept {
     return webcam_error_text_;
 }
 
-const QString& RecordViewModelAdapter::webcamFrameSource() const noexcept {
-    return webcam_frame_source_;
-}
-
 QRectF RecordViewModelAdapter::webcamOverlayRect() const noexcept {
     return webcam_overlay_rect_;
 }
 
 bool RecordViewModelAdapter::webcamOverlayEditable() const noexcept {
-    return source_ != nullptr && IsWebcamOverlayEditable(source_->state);
+    return webcam_editing_allowed_ && source_ != nullptr && IsWebcamOverlayEditable(source_->state);
 }
 
 bool RecordViewModelAdapter::webcamMirror() const noexcept {
@@ -606,8 +798,7 @@ double RecordViewModelAdapter::countdownProgress() const noexcept {
 }
 
 bool RecordViewModelAdapter::captureFrameEnabled() const noexcept {
-    return recording() || paused() ||
-           (source_ != nullptr && source_->state == UiRecordingState::Ready && preview_frame_ready_);
+    return recording() || paused() || (source_ != nullptr && IsIdleTransport(*source_) && preview_frame_ready_);
 }
 
 bool RecordViewModelAdapter::splitEnabled() const noexcept {
@@ -622,11 +813,6 @@ QString RecordViewModelAdapter::resultText() const {
                                                         : wide(source_->result_destination_text);
     return source_->result_user_message.empty() ? wide(source_->result_error_detail)
                                                 : wide(source_->result_user_message);
-}
-
-bool RecordViewModelAdapter::canOpenEditor() const noexcept {
-    return source_ != nullptr && source_->last_succeeded && AllowsEditorEntry(source_->state) &&
-           CanOpenInEditor(source_->current_completed_recording);
 }
 
 void RecordViewModelAdapter::setSource(const RecordViewModel* source) {
@@ -657,22 +843,19 @@ void RecordViewModelAdapter::setDeviceState(bool microphone_available, bool webc
     emit changed();
 }
 
-void RecordViewModelAdapter::setWebcamPresentation(QRectF overlay_rect, bool mirror, double opacity) {
+void RecordViewModelAdapter::setWebcamPresentation(QRectF overlay_rect, bool mirror, double opacity,
+                                                   bool output_visible, bool editing_allowed) {
     overlay_rect = overlay_rect.normalized().intersected(QRectF(0.0, 0.0, 1.0, 1.0));
     opacity = std::clamp(opacity, 0.0, 1.0);
-    if (webcam_overlay_rect_ == overlay_rect && webcam_mirror_ == mirror && qFuzzyCompare(webcam_opacity_, opacity))
+    if (webcam_overlay_rect_ == overlay_rect && webcam_mirror_ == mirror && qFuzzyCompare(webcam_opacity_, opacity) &&
+        webcam_output_visible_ == output_visible && webcam_editing_allowed_ == editing_allowed)
         return;
     webcam_overlay_rect_ = overlay_rect;
     webcam_mirror_ = mirror;
     webcam_opacity_ = opacity;
+    webcam_output_visible_ = output_visible;
+    webcam_editing_allowed_ = editing_allowed;
     emit changed();
-}
-
-void RecordViewModelAdapter::setWebcamFrameSource(QString source) {
-    if (webcam_frame_source_ == source)
-        return;
-    webcam_frame_source_ = std::move(source);
-    emit webcamFrameChanged();
 }
 
 void RecordViewModelAdapter::setCountdownState(int configured_seconds, int remaining_seconds, double progress) {
@@ -710,6 +893,18 @@ void RecordViewModelAdapter::setPreviewFrameReady(bool ready) {
     emit changed();
 }
 
+void RecordViewModelAdapter::setPendingEditMasterAvailable(bool available) {
+    if (pending_edit_master_available_ == available)
+        return;
+    pending_edit_master_available_ = available;
+    publishChanged();
+}
+
+void RecordViewModelAdapter::requestEditMaster() {
+    if (pending_edit_master_available_)
+        emit editMasterRequested();
+}
+
 void RecordViewModelAdapter::setSplitEnabled(bool enabled) {
     if (split_enabled_ == enabled)
         return;
@@ -733,8 +928,13 @@ void RecordViewModelAdapter::setMeters(double system, double app, double microph
 
 void RecordViewModelAdapter::synchronize() {
     const QString previous_state_text = state_text_;
-    const QString state_text = source_ != nullptr ? wide(source_->state_text) : QString{};
-    const QString elapsed_text = source_ != nullptr ? wide(source_->elapsed_text) : QString{};
+    const bool idle_transport = source_ != nullptr && IsIdleTransport(*source_);
+    const QString state_text = source_ == nullptr ? QString{}
+                               : idle_transport   ? QCoreApplication::translate("RecordingState", "Ready")
+                                                  : wide(source_->state_text);
+    // The finished recording's duration belongs to its History entry. Left on the
+    // idle clock it reads as a session that is still running.
+    const QString elapsed_text = source_ != nullptr && !idle_transport ? wide(source_->elapsed_text) : QString{};
     const QString output_size_text = source_ != nullptr ? wide(source_->output_size_text) : QString{};
     const bool live_stats_available = source_ != nullptr && source_->live_stats_available;
     const bool elapsed_changed = elapsed_text_ != elapsed_text;
@@ -750,7 +950,7 @@ void RecordViewModelAdapter::synchronize() {
     rebuildRecentRecordings();
 
     if (!selected_target_available_ && state_text_ == QStringLiteral("Ready"))
-        state_text_ = QStringLiteral("No source");
+        state_text_ = QCoreApplication::translate("RecordViewModelAdapter", "No source");
 
     if (previous_state_text != state_text_)
         emit stateTextChanged();
@@ -812,9 +1012,9 @@ void RecordViewModelAdapter::updateCapturedFps() {
 }
 
 void RecordViewModelAdapter::rebuildPresentation() {
-    source_name_ = QStringLiteral("No source selected");
-    source_kind_text_ = QStringLiteral("SOURCE");
-    source_detail_text_ = QStringLiteral("Choose a screen, window, or region.");
+    source_name_ = QCoreApplication::translate("RecordViewModelAdapter", "No source selected");
+    source_kind_text_ = QCoreApplication::translate("RecordViewModelAdapter", "SOURCE");
+    source_detail_text_ = QCoreApplication::translate("RecordViewModelAdapter", "Choose a screen, window, or region.");
     if (source_ == nullptr) {
         target_options_revision_.reset();
         target_options_selected_index_.reset();
@@ -834,11 +1034,11 @@ void RecordViewModelAdapter::rebuildPresentation() {
     // synchronization cadence.
     const int selected_index = source_->selected_target_index;
     if (selected_index >= 0 && selected_index < static_cast<int>(source_->targets.size()))
-        selected_target_identity_ = TargetIdentity(source_->targets[static_cast<std::size_t>(selected_index)]);
+        selected_target_identity_ = targetIdentity(source_->targets[static_cast<std::size_t>(selected_index)]);
     selected_target_available_ =
         !selected_target_identity_.isEmpty() && selected_index >= 0 &&
         selected_index < static_cast<int>(source_->targets.size()) &&
-        TargetIdentity(source_->targets[static_cast<std::size_t>(selected_index)]) == selected_target_identity_;
+        targetIdentity(source_->targets[static_cast<std::size_t>(selected_index)]) == selected_target_identity_;
 
     if (!target_options_revision_.has_value() || *target_options_revision_ != source_->targets_revision ||
         !target_options_selected_index_.has_value() || *target_options_selected_index_ != selected_index) {
@@ -850,7 +1050,7 @@ void RecordViewModelAdapter::rebuildPresentation() {
         for (qsizetype index = 0; index < static_cast<qsizetype>(source_->targets.size()); ++index) {
             const auto& target = source_->targets[static_cast<std::size_t>(index)];
             const bool window = target.kind == exosnap::engine::CaptureTarget::Kind::Window;
-            const QString identity = TargetIdentity(target);
+            const QString identity = targetIdentity(target);
             const CaptureTargetPresentation presentation = ResolveCaptureTargetPresentation(
                 target, window ? CaptureTargetPresentationKind::Window : CaptureTargetPresentationKind::Display);
             // The distinguishing display suffix survives elision because the
@@ -860,6 +1060,12 @@ void RecordViewModelAdapter::rebuildPresentation() {
                        : QString::fromStdString(
                              ResolveCaptureTargetPresentation(target, CaptureTargetPresentationKind::Region).label);
             const QVariantMap option{
+                {QStringLiteral("applicationIdentity"), window_applications_.value(target.native_id)},
+                {QStringLiteral("available"), !identity.isEmpty()},
+                {QStringLiteral("unavailableReason"),
+                 identity.isEmpty()
+                     ? tr("Window lifetime could not be verified. Refresh the list or choose another source.")
+                     : QString{}},
                 {QStringLiteral("targetIndex"), index},
                 {QStringLiteral("identity"), identity},
                 // What the operating system calls this target -- a monitor's
@@ -882,6 +1088,15 @@ void RecordViewModelAdapter::rebuildPresentation() {
             target_options.push_back(option);
             (window ? window_target_options : display_target_options).push_back(option);
         }
+        QVector<HiddenCaptureWindow> windows;
+        for (const auto& value : window_target_options) {
+            const auto row = value.toMap();
+            windows.push_back(
+                {row.value(QStringLiteral("identity")).toString(), row.value(QStringLiteral("label")).toString(),
+                 row.value(QStringLiteral("title")).toString(), row.value(QStringLiteral("appName")).toString(),
+                 row.value(QStringLiteral("applicationIdentity")).toString()});
+        }
+        hidden_targets_.setWindows(std::move(windows));
         // The deep compare stays: a rescan that finds the identical set of
         // windows must not republish, because targetOptionsChanged is what makes
         // the source picker rebuild its list.
@@ -894,16 +1109,19 @@ void RecordViewModelAdapter::rebuildPresentation() {
     }
 
     if (source_->capture_mode == CaptureMode::Region) {
-        source_kind_text_ = QStringLiteral("REGION");
-        source_name_ = region_selection_needed_ ? QStringLiteral("Select a region") : QStringLiteral("Screen region");
+        source_kind_text_ = QCoreApplication::translate("RecordViewModelAdapter", "REGION");
+        source_name_ = region_selection_needed_
+                           ? QCoreApplication::translate("RecordViewModelAdapter", "Select a region")
+                           : QCoreApplication::translate("RecordViewModelAdapter", "Screen region");
         if (source_->has_region && source_->region.IsValid()) {
-            source_detail_text_ = QStringLiteral("%1 × %2 at %3, %4")
+            source_detail_text_ = QCoreApplication::translate("RecordViewModelAdapter", "%1 × %2 at %3, %4")
                                       .arg(source_->region.width)
                                       .arg(source_->region.height)
                                       .arg(source_->region.x)
                                       .arg(source_->region.y);
         } else {
-            source_detail_text_ = QStringLiteral("Drag over the preview to choose the recorded area.");
+            source_detail_text_ = QCoreApplication::translate("RecordViewModelAdapter",
+                                                              "Drag over the preview to choose the recorded area.");
         }
         return;
     }
@@ -913,8 +1131,9 @@ void RecordViewModelAdapter::rebuildPresentation() {
         return;
     const auto& target = source_->targets[static_cast<std::size_t>(index)];
     source_name_ = QString::fromStdString(RecordViewModel::TargetLabelFromCaptureTarget(target));
-    source_kind_text_ = target.kind == exosnap::engine::CaptureTarget::Kind::Window ? QStringLiteral("WINDOW")
-                                                                                    : QStringLiteral("SCREEN");
+    source_kind_text_ = target.kind == exosnap::engine::CaptureTarget::Kind::Window
+                            ? QCoreApplication::translate("RecordViewModelAdapter", "WINDOW")
+                            : QStringLiteral("SCREEN");
     source_detail_text_ = QString::fromUtf8(target.description);
 }
 
@@ -929,8 +1148,17 @@ void RecordViewModelAdapter::rebuildRecentRecordings() {
                 continue;
             rows.push_back(QVariantMap{
                 {QStringLiteral("path"), recording.file_path},
+                {QStringLiteral("identity"), recordingIdentity(recording.file_path)},
                 {QStringLiteral("label"), recording.fileName()},
-                {QStringLiteral("available"), recording.fileExists()},
+                {QStringLiteral("available"), CanOpenInEditor(recording)},
+                {QStringLiteral("durationMs"), static_cast<qint64>(recording.totalDurationSeconds() * 1000)},
+                {QStringLiteral("metadata"),
+                 QStringLiteral("%1 x %2 / %3 fps")
+                     .arg(recording.output_width)
+                     .arg(recording.output_height)
+                     .arg(recording.frame_rate_den
+                              ? static_cast<double>(recording.frame_rate_num) / recording.frame_rate_den
+                              : 0)},
                 {QStringLiteral("completedAt"), recording.completed_at.isValid()
                                                     ? recording.completed_at.toString(QStringLiteral("HH:mm"))
                                                     : QString{}},
@@ -973,9 +1201,13 @@ void RecordViewModelAdapter::setTargetStillUnavailable(const QString& identity) 
 }
 
 void RecordViewModelAdapter::setVisibleTargetIdentities(const QStringList& identities) {
-    if (visible_target_identities_ == identities)
+    QStringList filtered;
+    for (const auto& identity : identities)
+        if (targetVisible(identity) && !filtered.contains(identity))
+            filtered.push_back(identity);
+    if (visible_target_identities_ == filtered)
         return;
-    visible_target_identities_ = identities;
+    visible_target_identities_ = std::move(filtered);
     emit visibleTargetIdentitiesChanged(visible_target_identities_);
 }
 
@@ -1013,19 +1245,18 @@ void RecordViewModelAdapter::requestToggleSource(const QString& key) {
     emit toggleSourceRequested(key);
 }
 void RecordViewModelAdapter::requestWebcamOverlayRect(QRectF normalized_rect) {
-    emit webcamOverlayRectRequested(normalized_rect);
+    if (webcamOverlayEditable())
+        emit webcamOverlayRectRequested(normalized_rect);
+}
+void RecordViewModelAdapter::requestWebcamOutputVisible(bool visible) {
+    if (webcamOverlayEditable())
+        emit webcamOutputVisibleRequested(visible);
 }
 void RecordViewModelAdapter::requestCountdownSeconds(int seconds) {
     emit countdownSecondsRequested(seconds);
 }
-void RecordViewModelAdapter::requestOpenEditor() {
-    emit openEditorRequested();
-}
 void RecordViewModelAdapter::requestDismissResult() {
     emit dismissResultRequested();
-}
-void RecordViewModelAdapter::requestRevealRecording() {
-    emit revealRecordingRequested();
 }
 void RecordViewModelAdapter::requestOpenRecent(const QString& file_path) {
     if (file_path.isEmpty())

@@ -28,20 +28,21 @@
 #include "UpdaterArgs.h"
 #include "UpdaterController.h" // UpStep / FailureCase
 
+namespace exosnap::update {
+class RuntimeSwapLock;
+}
+
 namespace exosnap::updater {
 
 // ---------------------------------------------------------------------------
 // Pure planning helpers
 // ---------------------------------------------------------------------------
 
-// Where the usable application root sits under `extract_dir` after a portable
-// ZIP extraction. The release ZIP wraps everything in a single top-level
-// folder ("ExoSnap-<ver>-windows-x64-portable/"); a flat layout is accepted
-// too:
-//   - extract_dir itself contains exosnap.exe                -> extract_dir
-//   - exactly one entry, a directory that contains exosnap.exe -> that directory
-//   - anything else (missing, empty, several entries, no exe) -> nullopt
-[[nodiscard]] std::optional<std::wstring> ResolveStagedRoot(const std::wstring& extract_dir);
+// Finds the payload in a flat extraction or its single top-level directory.
+// Pass the locked runtime-only plan to select its required runtime subdirectory.
+// A whole install takes the package root, including during migration from a flat layout.
+[[nodiscard]] std::optional<std::wstring> ResolveStagedRoot(const std::wstring& extract_dir,
+                                                            const exosnap::update::SwapPlan& runtime_plan = {});
 
 // RetryEntryStep now lives with the failure matrix it belongs to
 // (update/update_flow_state.h) and is visible here through UpdaterController.h,
@@ -71,11 +72,15 @@ namespace exosnap::updater {
 // was pinned (a manual run resolves the channel itself).
 [[nodiscard]] bool TargetVersionAccepts(const QString& target_version, const QString& manifest_version);
 
-// msiexec parameter string for a silent install. Normal upgrades use
-// /i "<msi>" /qn /norestart. Verification reinstall mode additionally sets
-// REINSTALL=ALL REINSTALLMODE=vomus so Windows Installer actually reapplies the
-// already-installed identical package instead of accepting a maintenance no-op.
-[[nodiscard]] std::wstring BuildMsiexecParams(const std::wstring& msi_path, bool verification_reinstall);
+// Empty when the resolved installation allows built-in updates. Otherwise,
+// returns package-manager guidance suitable for display without executing it.
+[[nodiscard]] QString SelfUpdateRefusalReason(exosnap::update::DistributionContext distribution);
+
+// Includes silent/no-restart switches and a verbose log beside the package.
+// Verification reinstall reapplies the identical package. Repair additionally
+// forces all files to be replaced from the verified source.
+[[nodiscard]] std::wstring BuildMsiexecParams(const std::wstring& msi_path, bool verification_reinstall,
+                                              bool repair = false);
 
 // Terminal meaning of an msiexec process exit code for the silent
 // (/qn /norestart) install this app performs.
@@ -136,6 +141,7 @@ class UpdaterWorker : public QObject {
     Q_OBJECT
   public:
     explicit UpdaterWorker(UpdaterArgs args, QObject* parent = nullptr);
+    ~UpdaterWorker() override;
 
     // Cooperative cancel for the operations that observe it (the download loop
     // and the bounded msiexec wait). Safe from any thread.
@@ -146,17 +152,18 @@ class UpdaterWorker : public QObject {
     // it, cancelling a download surfaced as FailureCase::DownloadFailed and
     // cancelling the msiexec wait as "The installer did not finish in time" --
     // both of which describe a fault that did not happen.
-    //
-    // Cleared by every run()/check() entry, so a cancellation cannot leak into
-    // the next attempt.
     void requestCancel() {
         cancel_.store(true);
+    }
+    // Reset before dispatch so the worker cannot erase an accepted cancellation.
+    void prepareOperation() {
+        cancel_.store(false);
     }
 
   public slots:
     // Run the pipeline from `entry` to the end (initial run: Download; retries
     // re-enter per RetryEntryStep). Invoked queued from the GUI thread; emits
-    // either allDone() or exactly one failed(...) before returning.
+    // allDone(), failed(...) or selfUpdateBlocked(...) before returning.
     void run(UpStep entry);
 
     // --- Manual mode: the same pipeline, split at the two points a person has
@@ -173,6 +180,7 @@ class UpdaterWorker : public QObject {
     void download();
     // Close the parent (if any), install, verify and relaunch.
     void apply();
+    void repair();
 
   signals:
     void stepStarted(UpStep step);
@@ -183,6 +191,7 @@ class UpdaterWorker : public QObject {
     void releaseResolved(QString to_version);
     void allDone();
     void failed(FailureCase c, QString detail);
+    void installerLogAvailable(QString path);
     // The run stopped because requestCancel() was observed. Terminal, and NOT a
     // failure: nothing was installed and nothing broke. Emitted instead of
     // failed(...) at the points where the engine actually honours cancellation.
@@ -198,6 +207,9 @@ class UpdaterWorker : public QObject {
     // documented dev override). Reported separately from failed() because it is
     // not a failure of an update, it is the absence of permission to look.
     void checkBlocked(QString reason);
+    // Built-in download/apply was refused for the target installation. The
+    // reason is trusted package-manager guidance, not a network diagnostic.
+    void selfUpdateBlocked(QString reason);
 
   private:
     // Resolve the newest qualifying release for the channel into release_.
@@ -210,6 +222,7 @@ class UpdaterWorker : public QObject {
     // the four sites where the engine honours the flag; everywhere else a
     // failure is a failure even if a cancel happens to be pending.
     [[nodiscard]] bool abortedByCancel();
+    [[nodiscard]] bool selfUpdateAllowed();
 
     [[nodiscard]] bool resolveRelease(bool* no_release);
     // Manifest + signature + gates + package + hash + portable staging.
@@ -220,6 +233,7 @@ class UpdaterWorker : public QObject {
     [[nodiscard]] bool runInstallMsi();
     [[nodiscard]] bool runVerify();
     [[nodiscard]] bool runLaunch();
+    [[nodiscard]] bool LockPortableRuntime(FailureCase failure);
 
     // Wipe plan_.staging_dir, extract the kept package into it and descend the
     // single top-level ZIP folder so exosnap.exe sits directly in staging. When
@@ -260,6 +274,10 @@ class UpdaterWorker : public QObject {
     // what was already downloaded/staged.
     std::wstring download_dir_;
     bool have_package_ = false; // Download completed at least once
+    bool repair_msi_ = false;
+    // Manual confirmation and retries can pause between staging and the swap.
+    std::unique_ptr<exosnap::update::RuntimeSwapLock> runtime_swap_lock_;
+    bool runtime_stage_ready_ = false;
 
     // Deny-write / deny-delete lock on package_path_, held from verification
     // until the package is consumed (closes the verify->consume TOCTOU window).

@@ -19,7 +19,7 @@
 //! Write-Host, a `choco` command, a Chocolatey module import, a private
 //! Chocolatey environment variable or internal variable, the deprecated
 //! `Get-BinRoot`, `Get-WmiObject`, a raw `msiexec` call, or a plain-http URL;
-//! an uninstall script exists at all; and nothing under tools/ besides a
+//! an optional uninstall adapter when present; and nothing under tools/ besides a
 //! `.ps1` file, with no source-control or OS index file.
 //!
 //! The checksum64 placeholder guard is unconditional: `-VersionOnly` skips
@@ -186,7 +186,6 @@ pub fn validate_chocolatey(
     for (path, label) in [
         (&nuspec_path, "exosnap.nuspec"),
         (&install_path, "tools/chocolateyinstall.ps1"),
-        (&uninstall_path, "tools/chocolateyuninstall.ps1"),
     ] {
         if !path.is_file() {
             missing.push(format!("Missing {label}: {}", path.display()));
@@ -198,9 +197,16 @@ pub fn validate_chocolatey(
 
     let nuspec_text = std::fs::read_to_string(&nuspec_path)?;
     let install_text = std::fs::read_to_string(&install_path)?;
-    let uninstall_text = std::fs::read_to_string(&uninstall_path)?;
+    let uninstall_text = match std::fs::read_to_string(&uninstall_path) {
+        Ok(text) => Some(text),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => return Err(error.into()),
+    };
 
     let mut report = ValidationReport::default();
+    if !has_distribution_owner_switch(&install_text) {
+        report.errors.push("chocolateyinstall.ps1: silentArgs must be '/qn /norestart EXOSNAP_DISTRIBUTION_OWNER=chocolatey'".into());
+    }
 
     let nuspec_version = xml_element(&nuspec_text, "version").unwrap_or_default();
     if nuspec_version != version {
@@ -382,7 +388,7 @@ pub fn validate_chocolatey(
     );
     find_stale_version_references(
         &mut report,
-        &uninstall_text,
+        uninstall_text.as_deref().unwrap_or_default(),
         "tools/chocolateyuninstall.ps1",
         version,
         &[],
@@ -577,9 +583,10 @@ pub fn validate_chocolatey(
     }
 
     for (label, text) in [
-        ("tools/chocolateyinstall.ps1", &install_text),
-        ("tools/chocolateyuninstall.ps1", &uninstall_text),
+        ("tools/chocolateyinstall.ps1", Some(install_text.as_str())),
+        ("tools/chocolateyuninstall.ps1", uninstall_text.as_deref()),
     ] {
+        let Some(text) = text else { continue };
         static STOP_PREFERENCE: LazyLock<Regex> =
             LazyLock::new(|| Regex::new(r"(?m)^\s*\$ErrorActionPreference\s*=\s*'Stop'").unwrap());
         if !STOP_PREFERENCE.is_match(text) {
@@ -619,6 +626,17 @@ pub fn validate_chocolatey(
     }
 
     Ok(report)
+}
+
+pub(crate) fn has_distribution_owner_switch(text: &str) -> bool {
+    let values: Vec<_> = text
+        .lines()
+        .filter_map(|line| {
+            let (key, value) = line.trim().split_once('=')?;
+            (key.trim() == "silentArgs").then_some(value.trim())
+        })
+        .collect();
+    values == ["'/qn /norestart EXOSNAP_DISTRIBUTION_OWNER=chocolatey'"]
 }
 
 #[cfg(test)]
@@ -668,6 +686,7 @@ This description exists only to satisfy the thirty character minimum for the mod
         "  url64bit       = 'https://github.com/Exoridus/exosnap/releases/download/v0.10.0/ExoSnap-0.10.0-windows-x64.msi'\n",
         "  checksum64     = '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef'\n",
         "  checksumType64 = 'sha256'\n",
+        "  silentArgs     = '/qn /norestart EXOSNAP_DISTRIBUTION_OWNER=chocolatey'\n",
         "}\n",
         "Install-ChocolateyPackage @packageArgs\n",
     );
@@ -685,6 +704,38 @@ This description exists only to satisfy the thirty character minimum for the mod
         std::fs::write(choco.join("tools/chocolateyinstall.ps1"), INSTALL).unwrap();
         std::fs::write(choco.join("tools/chocolateyuninstall.ps1"), UNINSTALL).unwrap();
         dir
+    }
+
+    #[test]
+    fn distribution_owner_and_silent_options_are_required() {
+        for replacement in [
+            "",
+            "  silentArgs = '/qn /norestart'\n",
+            "  silentArgs = '/qn /norestart EXOSNAP_DISTRIBUTION_OWNER=direct'\n",
+            "# silentArgs = '/qn /norestart EXOSNAP_DISTRIBUTION_OWNER=chocolatey'\n",
+            "  silentArgs = 'EXOSNAP_DISTRIBUTION_OWNER=chocolatey'\n",
+        ] {
+            let dir = fixture();
+            std::fs::write(
+                dir.path()
+                    .join("packaging/chocolatey/tools/chocolateyinstall.ps1"),
+                INSTALL.replace(
+                    "  silentArgs     = '/qn /norestart EXOSNAP_DISTRIBUTION_OWNER=chocolatey'\n",
+                    replacement,
+                ),
+            )
+            .unwrap();
+            let report =
+                validate_chocolatey(dir.path(), VERSION, ChocolateyMode::default()).unwrap();
+            assert!(
+                report
+                    .errors
+                    .iter()
+                    .any(|e| e.contains("EXOSNAP_DISTRIBUTION_OWNER")),
+                "{replacement:?}: {:?}",
+                report.errors
+            );
+        }
     }
 
     #[test]
@@ -719,16 +770,15 @@ This description exists only to satisfy the thirty character minimum for the mod
     }
 
     #[test]
-    fn a_missing_uninstall_script_is_a_hard_error() {
+    fn msi_auto_uninstaller_needs_no_repository_hook() {
         let dir = fixture();
         std::fs::remove_file(
             dir.path()
                 .join("packaging/chocolatey/tools/chocolateyuninstall.ps1"),
         )
         .unwrap();
-        let error =
-            validate_chocolatey(dir.path(), VERSION, ChocolateyMode::default()).unwrap_err();
-        assert!(error.to_string().contains("chocolateyuninstall.ps1"));
+        let report = validate_chocolatey(dir.path(), VERSION, ChocolateyMode::default()).unwrap();
+        assert!(report.ok(), "{:?}", report.errors);
     }
 
     #[test]

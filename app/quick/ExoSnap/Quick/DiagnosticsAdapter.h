@@ -7,6 +7,7 @@
 #include "diagnostics/DiagnosticsController.h"
 #include "diagnostics/DpcLatencyProvider.h"
 #include "diagnostics/PresentProvider.h"
+#include "diagnostics/PrivilegedDiagnosticsClient.h"
 #include "services/SupportBundleService.h"
 
 #include <capability/capability_set.h>
@@ -22,11 +23,17 @@
 #include <QVariantMap>
 #include <QtQmlIntegration/qqmlintegration.h>
 
+#include <cstdint>
 #include <deque>
+#include <functional>
 #include <memory>
 #include <string>
 #include <unordered_map>
 #include <vector>
+
+namespace exosnap::diagnostics {
+struct DiagnosticsProbeRequest;
+}
 
 namespace exosnap::quick {
 
@@ -108,12 +115,18 @@ class DiagnosticsAdapter : public QObject {
     // trace never turns another source's availability into a failure.
     Q_PROPERTY(QVariantList measurementSources READ measurementSources NOTIFY changed FINAL)
     Q_PROPERTY(QString presentProviderState READ presentProviderState NOTIFY changed FINAL)
+    Q_PROPERTY(
+        bool trendPlotsVisible READ trendPlotsVisible WRITE setTrendPlotsVisible NOTIFY trendPlotsVisibleChanged FINAL)
 
     Q_PROPERTY(bool bundleBusy READ bundleBusy NOTIFY bundleBusyChanged FINAL)
+    Q_PROPERTY(QVariantMap audioResources READ audioResources NOTIFY audioResourcesChanged FINAL)
     Q_PROPERTY(QString defaultBundleFileName READ defaultBundleFileName NOTIFY lastCheckChanged FINAL)
 
   public:
     explicit DiagnosticsAdapter(QObject* parent = nullptr);
+    using OutputProbe =
+        std::function<diagnostics::DiagnosticsController::ProbeResult(const diagnostics::DiagnosticsProbeRequest&)>;
+    explicit DiagnosticsAdapter(OutputProbe probe, QObject* parent = nullptr);
     ~DiagnosticsAdapter() override;
 
     [[nodiscard]] QString verdictState() const;
@@ -151,7 +164,14 @@ class DiagnosticsAdapter : public QObject {
     [[nodiscard]] bool inDepthAvailable() const noexcept;
     [[nodiscard]] QVariantList measurementSources() const;
     [[nodiscard]] QString presentProviderState() const;
+    [[nodiscard]] bool trendPlotsVisible() const noexcept;
+    void setTrendPlotsVisible(bool visible);
     [[nodiscard]] bool bundleBusy() const noexcept;
+    [[nodiscard]] const QVariantMap& audioResources() const noexcept {
+        return audio_resources_;
+    }
+    void setAudioResources(QVariantMap resources);
+    void setClipResources(QVariantList jobs);
     [[nodiscard]] QString defaultBundleFileName() const;
 
     // Starts the first probe if none has run and none is in flight.
@@ -187,6 +207,7 @@ class DiagnosticsAdapter : public QObject {
     // rate the display now supports.
     void refreshDisplayFacts();
     void setElevated(bool elevated);
+    void setPrivilegedDiagnosticsState(diagnostics::PrivilegedDiagnosticsState state, bool kernel_trace_open = false);
     // Pushed by the composition root from the real provider, so the page reports
     // what the OS answered rather than inferring it from the process token.
     void setPresentProviderState(diagnostics::PresentProviderState state);
@@ -203,6 +224,9 @@ class DiagnosticsAdapter : public QObject {
     // answer arriving.
     void setInDepthEnabled(bool enabled);
     void applyLiveDiagnostics(const exosnap::engine::RecordingDiagnosticsSnapshot& snapshot);
+    [[nodiscard]] const exosnap::engine::RecordingDiagnosticsSnapshot& liveSnapshot() const noexcept {
+        return controller_.liveSnapshot();
+    }
     // The frozen ledger of the recording that just ended, for the session report.
     [[nodiscard]] std::vector<diagnostics::LedgerEntry> frozenLedger() const;
     [[nodiscard]] const std::vector<diagnostics::LedgerEntry>& compensatedConditions() const noexcept {
@@ -244,9 +268,11 @@ class DiagnosticsAdapter : public QObject {
     void sessionLedgerFrozen();
     void lastSessionChanged();
     void inDepthChanged();
+    void trendPlotsVisibleChanged();
     // The user moved the in-depth switch. The composition root owns the setting
     // and the elevation gate behind it.
     void inDepthToggled(bool enabled);
+    void privilegedDiagnosticsToggled(bool enabled);
     void tilesChanged();
     void liveTilesChanged();
     void issuesChanged();
@@ -254,6 +280,7 @@ class DiagnosticsAdapter : public QObject {
     void selfTestChanged();
     void pipelineChanged();
     void bundleBusyChanged();
+    void audioResourcesChanged();
 
     // The mandatory confirm before an Auto fix is applied.
     void fixConfirmRequested(const QString& fixId, const QString& label, const QString& changesSummary);
@@ -269,7 +296,8 @@ class DiagnosticsAdapter : public QObject {
 
   private:
     void startProbe(bool run_self_test);
-    void applyProbe(diagnostics::DiagnosticsController::ProbeResult probe, bool from_manual_check);
+    void applyProbe(diagnostics::DiagnosticsController::ProbeResult probe, bool from_manual_check,
+                    uint64_t output_revision);
     void refreshSnapshot();
     void refreshPipeline();
     // Rebuilds the five live tiles from the last snapshot and publishes only when
@@ -295,6 +323,8 @@ class DiagnosticsAdapter : public QObject {
     // Borrowed from the composition root, which must outlive this adapter (see
     // QuickApplication's member declaration order).
     diagnostics::IDpcLatencyProvider* dpc_provider_ = nullptr;
+    diagnostics::PrivilegedDiagnosticsState privileged_state_ = diagnostics::PrivilegedDiagnosticsState::Idle;
+    bool privileged_kernel_trace_open_ = false;
     DiagnosticIssueModel issue_model_;
     PipelineStageModel pipeline_stage_model_;
     SessionLedgerModel ledger_model_;
@@ -313,11 +343,14 @@ class DiagnosticsAdapter : public QObject {
     QVariantList config_rows_;
     QVariantList self_test_rows_;
     QVariantMap last_session_;
+    QVariantMap audio_resources_;
+    QVariantList clip_resources_;
 
     // Sparkline history, one bounded deque per live-tile key. Adapter-side by
     // design: the engine publishes instants, and a trend is a property of the
     // surface that watched them go by.
     std::unordered_map<std::string, std::deque<double>> series_;
+    bool trend_plots_visible_ = false;
     uint64_t series_generation_ = 0;
     // Bumped on every append. The tiles can be byte-identical while the trend
     // under them has moved, so the publish gate compares this too.
@@ -344,10 +377,10 @@ class DiagnosticsAdapter : public QObject {
     // GUI thread. Deliberately coarse: the fact it measures changes on a human scale.
     QTimer live_probe_timer_;
 
-    std::optional<diagnostics::PresentSample> present_sample_;
     std::optional<diagnostics::DpcLatencyReading> dpc_reading_;
 
     bool checking_ = false;
+    uint64_t output_revision_ = 0;
     bool probe_in_flight_ = false;
     bool probed_ = false;
     bool in_depth_enabled_ = false;
@@ -363,6 +396,7 @@ class DiagnosticsAdapter : public QObject {
     // outlived the process. The QPointer on the result callback cannot help:
     // it guards the callback, never the worker body. Same idiom as
     // EditSessionAdapter::keyframe_pool_.
+    OutputProbe output_probe_;
     QThreadPool probe_pool_;
 };
 

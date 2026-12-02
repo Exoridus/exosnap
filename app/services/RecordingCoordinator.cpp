@@ -1,16 +1,22 @@
 #include "RecordingCoordinator.h"
+#include "models/RecordingCapabilities.h"
 
 #include "models/CaptureTargetPresentation.h"
 #include "services/AtomicFileOps.h"
+#include "services/MediaMetadataPublication.h"
 #include "services/TargetDisplayFacts.h"
 
 #include "../../libs/engine/src/loopback_meter_service.h"
 #include "../../libs/engine/src/mic_meter_service.h"
+#include "../../libs/engine/src/qpc_100ns.h"
 
+#include <exosnap/engine/audio_input_device.h>
+#include <exosnap/engine/audio_media_manifest.h>
 #include <exosnap/engine/hdr_native.h>
 #include <exosnap/engine/mp4_remuxer.h>
 
 #include <capability/capability_builder.h>
+#include <capability/nvenc_tuning_policy.h>
 #include <capability/runtime_snapshot.h>
 
 #include <windows.h>
@@ -30,6 +36,7 @@
 #include <QMetaObject>
 #include <QRegularExpression>
 #include <QSaveFile>
+#include <QScopeGuard>
 #include <QUuid>
 
 #include <algorithm>
@@ -112,9 +119,10 @@ class PartialArtifactTransaction {
 // `segment.succeeded` / `final_seg.succeeded` guards already used throughout
 // this file for the same purpose: skip the affected piece of work without
 // aborting the whole recording/remux session).
-static std::optional<std::filesystem::path> DeriveSegmentPathLogged(const std::filesystem::path& base, uint32_t index,
-                                                                    const char* context) {
-    const exosnap::engine::SegmentPathResult result = exosnap::engine::DeriveSegmentPath(base, index);
+static std::optional<std::filesystem::path>
+DeriveSegmentPathLogged(const std::filesystem::path& base, uint32_t index, const char* context,
+                        const exosnap::engine::SegmentPathExistsProbe& exists_probe = {}) {
+    const exosnap::engine::SegmentPathResult result = exosnap::engine::DeriveSegmentPath(base, index, exists_probe);
     if (!result.success) {
         diagnostics::AppLog::error(QStringLiteral("split"),
                                    QStringLiteral("DeriveSegmentPath failed (%1) base=\"%2\" index=%3: %4")
@@ -126,34 +134,79 @@ static std::optional<std::filesystem::path> DeriveSegmentPathLogged(const std::f
     return result.path;
 }
 
-static exosnap::engine::WebcamOverlayLive ToLiveWebcamOverlay(const WebcamSettings& settings) {
-    const WebcamSettings sanitized = SanitizeWebcamSettings(settings);
-    exosnap::engine::WebcamOverlayLive overlay;
-    overlay.enabled = sanitized.enabled;
-    overlay.overlay_x_norm = sanitized.overlay.x_norm;
-    overlay.overlay_y_norm = sanitized.overlay.y_norm;
-    overlay.overlay_w_norm = sanitized.overlay.w_norm;
-    overlay.overlay_h_norm = sanitized.overlay.h_norm;
-    overlay.mirror = sanitized.mirror;
-    overlay.opacity = sanitized.opacity;
-    overlay.chroma_key_enabled = sanitized.chroma_key.enabled;
-    {
-        const auto ac = sanitized.chroma_key.active_color();
-        overlay.chroma_r = ac.r;
-        overlay.chroma_g = ac.g;
-        overlay.chroma_b = ac.b;
-    }
-    overlay.chroma_tolerance = sanitized.chroma_key.tolerance;
-    overlay.chroma_softness = sanitized.chroma_key.softness;
-    overlay.chroma_spill_reduction = sanitized.chroma_key.spill_reduction;
-    return overlay;
-}
-
 static FilenameTargetContext BuildFilenameContextFromTarget(const exosnap::engine::CaptureTarget& target) {
     const CaptureTargetPresentationKind kind = target.kind == exosnap::engine::CaptureTarget::Kind::Window
                                                    ? CaptureTargetPresentationKind::Window
                                                    : CaptureTargetPresentationKind::Display;
     return ResolveCaptureTargetPresentation(target, kind).filename;
+}
+
+exosnap::engine::AudioEnvironmentSnapshot ObserveRecordingAudioEnvironment(const exosnap::engine::CaptureTarget& target,
+                                                                           uint32_t os_build,
+                                                                           const exosnap::engine::AudioIntent* intent) {
+    using namespace exosnap::engine;
+    AudioEnvironmentSnapshot environment;
+    environment.window_target = target.kind == CaptureTarget::Kind::Window;
+    environment.process_loopback_supported = os_build >= 20348;
+    const auto observe_endpoints = [](const std::vector<AudioInputDeviceInfo>& devices,
+                                      std::vector<std::string>& endpoints, std::array<std::string, 3>& defaults) {
+        for (const auto& device : devices) {
+            endpoints.push_back(device.device_id);
+            for (size_t role = 0; role < defaults.size(); ++role)
+                if (device.is_default_by_role[role])
+                    defaults[role] = device.device_id;
+        }
+    };
+    observe_endpoints(EnumerateAudioOutputDevices(), environment.playback_endpoints,
+                      environment.default_playback_by_role);
+    observe_endpoints(EnumerateAudioInputDevices(), environment.microphone_endpoints,
+                      environment.default_microphone_by_role);
+    environment.default_playback_endpoint = environment.default_playback_by_role[0];
+    environment.default_microphone_endpoint = environment.default_microphone_by_role[0];
+    const auto observe_process = [](uint32_t pid) -> std::optional<ProcessInstanceIdentity> {
+        const HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+        if (process == nullptr)
+            return std::nullopt;
+        FILETIME creation{}, exit_time{}, kernel{}, user{};
+        DWORD exit_code = 0;
+        std::wstring executable(32768, L'\0');
+        DWORD executable_size = static_cast<DWORD>(executable.size());
+        std::optional<ProcessInstanceIdentity> identity;
+        if (GetProcessTimes(process, &creation, &exit_time, &kernel, &user) &&
+            QueryFullProcessImageNameW(process, 0, executable.data(), &executable_size) &&
+            GetExitCodeProcess(process, &exit_code) && exit_code == STILL_ACTIVE) {
+            identity = ProcessInstanceIdentity{
+                pid, (uint64_t{creation.dwHighDateTime} << 32) | creation.dwLowDateTime,
+                QString::fromWCharArray(executable.data(), static_cast<int>(executable_size)).toStdString()};
+        }
+        CloseHandle(process);
+        return identity;
+    };
+    if (environment.window_target && target.native_id != 0) {
+        DWORD pid = 0;
+        GetWindowThreadProcessId(reinterpret_cast<HWND>(target.native_id), &pid);
+        if (pid != 0) {
+            environment.capture_target_process = observe_process(pid);
+            if (environment.capture_target_process)
+                environment.confirmed_processes.push_back(*environment.capture_target_process);
+        }
+    }
+    if (const auto* graph = intent ? std::get_if<TrackGraph1Intent>(intent) : nullptr;
+        graph && graph->sources.size() <= kMaxAudioSources) {
+        for (const auto& source : graph->sources) {
+            const auto& binding = source.binding;
+            if (binding.kind != AudioBindingKind::IndependentProcess || !binding.process_selection_confirmed ||
+                !binding.process || binding.process->process_id == 0)
+                continue;
+            const auto pid = binding.process->process_id;
+            if (std::any_of(environment.confirmed_processes.begin(), environment.confirmed_processes.end(),
+                            [pid](const auto& identity) { return identity.process_id == pid; }))
+                continue;
+            if (const auto observed = observe_process(pid))
+                environment.confirmed_processes.push_back(*observed);
+        }
+    }
+    return environment;
 }
 
 static bool PlanRequiresTargetPid(const exosnap::engine::AudioTrackPlan& plan) {
@@ -177,7 +230,9 @@ void ApplyOutputSettingsToRecorderConfig(exosnap::engine::RecorderConfig& config
     // The NVENC preset is carried as backend-specific tuning. It stays in the
     // config while a non-NVENC device is selected so switching back restores it,
     // but only the NVENC factory alternative ever reads it.
-    config.backend_tuning = exosnap::engine::NvencTuning{settings.nvenc_preset};
+    auto tuning = settings.nvenc_tuning;
+    tuning.preset = settings.nvenc_preset;
+    config.backend_tuning = tuning;
     config.output_width = 0;
     config.output_height = 0;
     config.output_fit = settings.resolution.fit;
@@ -268,9 +323,23 @@ RecordingCoordinator::RecordingCoordinator()
       app_meter_service_(std::make_unique<exosnap::engine::LoopbackMeterService>()) {
     // One screenshot write at a time — see the snapshot_pool_ declaration.
     snapshot_pool_.setMaxThreadCount(1);
+    webcam_control_pool_.setMaxThreadCount(1);
+    if constexpr (product::kRecordingClipsAvailable)
+        clip_jobs_ = std::make_unique<RecordingClipJobs>(
+            *recording_artifacts_, [this](const RecordingClipJobSnapshot&) { PostClipJobsChanged(); },
+            [this] { return PauseClipBackground(); }, [this] { return primary_clip_reserve_bytes_.load(); },
+            background_storage_);
+    session_.SetBackgroundIoAdmission([storage = background_storage_](uint64_t bytes, const std::atomic<bool>* cancel) {
+        return storage->Acquire(bytes, cancel);
+    });
 }
 
 RecordingCoordinator::~RecordingCoordinator() {
+    idle_snapshot_owner_->Retire();
+    CloseClipNotifications();
+    if (clip_jobs_)
+        clip_jobs_->BeginShutdown();
+    background_storage_->Close();
     // Before anything else: a disk-space auto-stop already queued on the UI thread
     // must find this expired rather than run against a half-destroyed coordinator.
     disk_stop_life_token_.reset();
@@ -325,6 +394,7 @@ RecordingCoordinator::~RecordingCoordinator() {
     //    real cancel signals.
     if (recording_thread_.joinable())
         recording_thread_.join();
+    RetireSegmentCallback();
 
     // 2) Single-file MP4 remux, which the recording thread may have started as its
     //    last act. Joined after (1) so it can no longer be re-assigned under us.
@@ -344,24 +414,27 @@ RecordingCoordinator::~RecordingCoordinator() {
 
     // 4) Low-disk monitor. Here the stop_token IS the cancel signal, and the poll
     //    sleep is sliced so it is observed within ~100 ms.
-    disk_monitor_thread_.request_stop();
+    StopDiskMonitor();
     if (disk_monitor_thread_.joinable())
         disk_monitor_thread_.join();
 
-    // 5) Screenshot writer. Deliberately last: (1) is what could still hand the
-    //    pool new work (the engine fires a pending frame-snapshot callback with
-    //    success=false when the session stops), so waiting here — rather than
-    //    relying only on the member's destructor — guarantees the wait happens
-    //    after the last possible enqueue, not before it.
+    // Screenshot callbacks can no longer enqueue. Wait before destroying their QObject receiver.
+    if (clip_jobs_)
+        clip_jobs_->Shutdown();
     snapshot_pool_.waitForDone();
+    webcam_control_pool_.clear();
+    webcam_control_pool_.waitForDone();
+    webcam_service_.SetStatusCallback(nullptr, {});
+    webcam_service_.SetPublicationStatusCallback(nullptr, {});
+    webcam_service_.Stop();
 }
 
 void RecordingCoordinator::SetRecoveryManifestStore(RecoveryManifestStore* store) {
-    recovery_manifest_store_ = store;
+    recovery_manifest_store_ = store ? std::make_shared<RecoveryManifestStore>(*store) : nullptr;
 }
 
 RecoveryManifestStore* RecordingCoordinator::GetRecoveryManifestStore() const noexcept {
-    return recovery_manifest_store_;
+    return recovery_manifest_store_.get();
 }
 
 void RecordingCoordinator::SetRecoveryProtectionLostCallback(RecoveryProtectionLostCallback cb) {
@@ -469,7 +542,10 @@ void RecordingCoordinator::StartDiskMonitor(const std::filesystem::path& output_
                                             const std::filesystem::path& transient_mkv,
                                             exosnap::engine::RecordRequestId request) {
     session_is_mp4_ = is_mp4;
-    session_transient_mkv_ = transient_mkv;
+    {
+        std::lock_guard lock(segment_remux_mutex_);
+        active_remux_source_ = transient_mkv;
+    }
     disk_stop_triggered_.store(false);
 
     // Lazily construct the Win32 provider if no stub was injected.
@@ -482,8 +558,7 @@ void RecordingCoordinator::StartDiskMonitor(const std::filesystem::path& output_
 
     diagnostics::IDiskSpaceProvider* provider = disk_space_provider_;
 
-    disk_monitor_thread_ = std::jthread([this, output_folder, is_mp4, transient_mkv, provider,
-                                         request](std::stop_token stop_token) {
+    disk_monitor_thread_ = std::jthread([this, output_folder, is_mp4, provider, request](std::stop_token stop_token) {
         // Poll every 5 seconds.
         constexpr auto kPollInterval = std::chrono::seconds(5);
 
@@ -530,25 +605,13 @@ void RecordingCoordinator::StartDiskMonitor(const std::filesystem::path& output_
             if (stop_token.stop_requested())
                 break;
 
-            // For MP4 sessions compute the remux reserve as the sum of:
-            //   (a) the current live transient MKV (segment being recorded now), and
-            //   (b) all segment MKV files that have an outstanding background remux
-            //       job (MP4-SPLIT-REMUX-R1: these coexist until each job finishes).
-            // This is conservative but correct: at worst we require enough space for
-            // all in-progress MKVs to have simultaneous output MP4 copies.
-            uint64_t remux_reserve = 0;
-            if (is_mp4) {
-                // (a) current live segment
-                if (!transient_mkv.empty()) {
-                    std::error_code ec;
-                    const auto mkv_size = std::filesystem::file_size(transient_mkv, ec);
-                    if (!ec)
-                        remux_reserve += static_cast<uint64_t>(mkv_size);
-                }
-                // (b) segments awaiting background remux
-                remux_reserve += this->PendingRemuxReserveBytes();
+            const uint64_t remux_reserve = is_mp4 ? RemuxReserveBytes() : 0;
+            {
+                std::lock_guard lock(segment_remux_mutex_);
+                if (stop_token.stop_requested() || record_request_.load() != request)
+                    break;
+                primary_clip_reserve_bytes_.store(remux_reserve);
             }
-
             const uint64_t threshold = diagnostics::ComputeHardStopThreshold(remux_reserve);
             if (free_bytes <= threshold) {
                 OnDiskSpaceLow(request, free_bytes, threshold);
@@ -559,11 +622,11 @@ void RecordingCoordinator::StartDiskMonitor(const std::filesystem::path& output_
 }
 
 void RecordingCoordinator::StopDiskMonitor() {
+    // An in-flight filesystem query can return after stop. Serialize the reset with publication.
+    std::lock_guard lock(segment_remux_mutex_);
     disk_monitor_thread_.request_stop();
-    // Do NOT join here — the thread may be sleeping; we just request_stop and
-    // let the jthread destructor join when it completes.  The jthread destructor
-    // is called when disk_monitor_thread_ is replaced or the coordinator is
-    // destroyed.
+    active_remux_source_.clear();
+    primary_clip_reserve_bytes_.store(0);
 }
 
 void RecordingCoordinator::OnDiskSpaceLow(exosnap::engine::RecordRequestId request, uint64_t free_bytes,
@@ -732,84 +795,231 @@ void RecordingCoordinator::SetAudioSourceMuted(exosnap::engine::AudioSourceKind 
     session_.SetAudioSourceMuted(kind, muted, record_request_.load());
 }
 
+bool RecordingCoordinator::SetAudioSourceMuted(exosnap::engine::AudioSourceId id, bool muted) {
+    return is_recording_.load() && session_.SetAudioSourceMuted(id, muted, record_request_.load());
+}
+
+exosnap::engine::MeterSnapshot RecordingCoordinator::LatestAudioRoutingMeters() const {
+    std::lock_guard lock(audio_routing_mutex_);
+    return audio_routing_meters_;
+}
+
+std::optional<exosnap::engine::ResolvedAudioPlan> RecordingCoordinator::ActiveAudioPlan() const {
+    std::lock_guard lock(audio_routing_mutex_);
+    return active_audio_plan_;
+}
+
 void RecordingCoordinator::UseStaticVerificationWebcam(int width, int height) {
     static_webcam_source_ = std::make_unique<exosnap::StaticWebcamFrameSource>(width, height);
     // Applied at once, not at the next state change: whatever asked for the
     // device before this call must not keep it open alongside the source that
     // replaced it.
-    SyncWebcamService(/*force_restart=*/false);
+    SyncVisualDemand();
 }
 
 QString RecordingCoordinator::VerificationWebcamSourceName() const {
     return static_webcam_source_ ? QStringLiteral("static-verification") : QString();
 }
 
-std::optional<exosnap::engine::AppliedWebcamOverlay>
-RecordingCoordinator::SetWebcamSettings(const WebcamSettings& settings) {
-    const WebcamSettings sanitized = SanitizeWebcamSettings(settings);
-    const bool device_changed = sanitized.device_id != webcam_settings_.device_id;
-    const bool res_changed = sanitized.width != webcam_settings_.width || sanitized.height != webcam_settings_.height;
-    const bool fps_changed = sanitized.fps != webcam_settings_.fps;
-    webcam_settings_ = sanitized;
-
-    const bool recording = is_recording_.load();
-    std::optional<exosnap::engine::AppliedWebcamOverlay> applied;
-    if (recording) {
-        applied = session_.UpdateWebcamOverlay(ToLiveWebcamOverlay(webcam_settings_), record_request_.load());
-    }
-
-    // A device/resolution/fps change requires re-opening the capture, so do not
-    // restart the webcam device mid-recording — nor mid-prepare, where the worker
-    // owns the device and SyncWebcamService early-returns anyway. Live overlay
-    // fields are pushed above and enable/disable is handled by SyncWebcamService.
-    const bool session_owns_device = recording || prepare_in_flight_.load();
-    SyncWebcamService((device_changed || res_changed || fps_changed) && !session_owns_device);
-    return applied;
+void RecordingCoordinator::QueueWebcamOperation(QObject* receiver, std::function<void()> operation,
+                                                std::function<void()> on_control_settled) {
+    const auto serial = ++webcam_requested_serial_;
+    webcam_control_pool_.clear();
+    webcam_control_pool_.start(
+        [this, receiver, serial, operation = std::move(operation), settled = std::move(on_control_settled)] {
+            const auto completion = qScopeGuard([this, receiver, serial, &settled] {
+                webcam_completed_serial_.store(serial, std::memory_order_release);
+                if (settled)
+                    QMetaObject::invokeMethod(receiver, settled, Qt::QueuedConnection);
+            });
+            operation();
+        });
 }
 
+void RecordingCoordinator::QueueWebcamRequest(QObject* receiver, engine::SourceToken token, WebcamSettings settings,
+                                              engine::VisualPublicationWriter writer,
+                                              std::function<void(SourceStatus)> post_status, bool restart,
+                                              std::function<void()> on_control_settled) {
+    // The destructor joins this pool before destroying the native service.
+    QueueWebcamOperation(
+        receiver,
+        [this, receiver, token, settings = std::move(settings), writer = std::move(writer),
+         post_status = std::move(post_status), restart]() mutable {
+            webcam_service_.SetControls(settings.controls);
+            webcam_service_.SetPublicationStatusCallback(
+                receiver, [post_status](engine::SourceToken event_token, bool ok, const QString& reason) {
+                    SourceStatus status{event_token, ok ? SourcePhase::Ready : SourcePhase::Waiting, {}};
+                    if (!ok)
+                        status.reason = engine::EngineError{.code = engine::EngineErrorCode::UnavailableSource,
+                                                            .context = reason.toStdString()};
+                    post_status(std::move(status));
+                });
+            const bool same_mode = webcam_started_mode_ && webcam_started_mode_->device_id == settings.device_id &&
+                                   webcam_started_mode_->width == settings.width &&
+                                   webcam_started_mode_->height == settings.height &&
+                                   webcam_started_mode_->fps == settings.fps;
+            if (!restart && same_mode && webcam_service_.IsRunning() &&
+                webcam_service_.UpdatePublication(writer, token))
+                return;
+            webcam_service_.Stop();
+            webcam_started_mode_.reset();
+            if (webcam_service_.Start(settings.device_id, settings.width, settings.height, settings.fps,
+                                      std::move(writer), token)) {
+                webcam_started_mode_ = settings;
+            } else {
+                QMetaObject::invokeMethod(
+                    receiver,
+                    [token, post_status] {
+                        post_status({token, SourcePhase::Failed,
+                                     engine::EngineError{.code = engine::EngineErrorCode::UnavailableSource,
+                                                         .context = "Webcam capture could not start"}});
+                    },
+                    Qt::QueuedConnection);
+            }
+        },
+        std::move(on_control_settled));
+}
+
+WebcamControlHooks RecordingCoordinator::CreateWebcamControlHooks(
+    QObject* receiver, std::function<engine::Outcome<WebcamSettings>(const toml::table&)> project_settings,
+    std::function<void()> on_control_settled) {
+    WebcamControlHooks hooks;
+    hooks.project_settings = std::move(project_settings);
+    hooks.request_start = [this, receiver, on_control_settled](
+                              const engine::SourceToken& token, WebcamSettings settings,
+                              engine::VisualPublicationWriter writer, std::function<void(SourceStatus)> post_status) {
+        webcam_source_status_ = post_status;
+        QueueWebcamRequest(receiver, token, std::move(settings), std::move(writer), std::move(post_status), true,
+                           on_control_settled);
+    };
+    hooks.request_update = [this, receiver, on_control_settled](const engine::SourceToken& token,
+                                                                WebcamSettings settings,
+                                                                engine::VisualPublicationWriter writer) {
+        QueueWebcamRequest(receiver, token, std::move(settings), std::move(writer), webcam_source_status_, false,
+                           on_control_settled);
+    };
+    hooks.request_stop = [this, receiver, on_control_settled] {
+        QueueWebcamOperation(
+            receiver,
+            [this] {
+                webcam_service_.Stop();
+                webcam_started_mode_.reset();
+            },
+            on_control_settled);
+    };
+    hooks.is_quiescent = [this] {
+        return webcam_completed_serial_.load(std::memory_order_acquire) == webcam_requested_serial_;
+    };
+    hooks.has_verification_source = [this] { return static_webcam_source_ != nullptr; };
+    hooks.session_owns_device = [this] { return VisualSessionOwnsDevice(); };
+    hooks.request_verification = [this, receiver, on_control_settled](engine::SourceToken token,
+                                                                      engine::VisualPublicationWriter writer,
+                                                                      std::function<void(SourceStatus)> post_status) {
+        const auto frame = static_webcam_source_->Snapshot();
+        QueueWebcamOperation(
+            receiver,
+            [this, receiver, token, writer = std::move(writer), post_status = std::move(post_status), frame]() mutable {
+                // Superseding a queued stop must still release the physical camera.
+                webcam_service_.Stop();
+                webcam_started_mode_.reset();
+                const auto report = [&](SourceStatus status) {
+                    QMetaObject::invokeMethod(
+                        receiver,
+                        [post_status, status = std::move(status)]() mutable { post_status(std::move(status)); },
+                        Qt::QueuedConnection);
+                };
+                const engine::CpuImageLayout layout{frame->width, frame->height, frame->format, frame->matrix,
+                                                    frame->range};
+                const auto prepared = writer.PrepareImage(token, layout);
+                if (!prepared.succeeded()) {
+                    report({token, SourcePhase::Failed, *prepared.error()});
+                    return;
+                }
+                constexpr int kPublishAttempts = 8;
+                for (int attempt = 0; attempt < kPublishAttempts; ++attempt) {
+                    LARGE_INTEGER counter{}, frequency{};
+                    QueryPerformanceCounter(&counter);
+                    QueryPerformanceFrequency(&frequency);
+                    const engine::CaptureTime100ns received{engine::QpcTicksTo100ns(
+                        static_cast<uint64_t>(counter.QuadPart), static_cast<uint64_t>(frequency.QuadPart))};
+                    auto lease = writer.TryBeginCpuFrame({token, frame->generation, received, {}});
+                    if (lease && lease->Layout() == layout) {
+                        std::copy(frame->pixels.begin(), frame->pixels.end(), lease->Pixels().begin());
+                        const auto result = writer.Publish(std::move(*lease));
+                        if (result == engine::PublishResult::Accepted) {
+                            report({token, SourcePhase::Ready, {}});
+                            return;
+                        }
+                        if (result != engine::PublishResult::NoFreeSlot)
+                            break;
+                    }
+                    lease.reset();
+                    if (attempt + 1 < kPublishAttempts)
+                        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                }
+                report({token, SourcePhase::Waiting, {}});
+            },
+            on_control_settled);
+    };
+    return hooks;
+}
+
+std::optional<exosnap::engine::AppliedWebcamOverlay>
+RecordingCoordinator::SetWebcamSettings(const WebcamSettings& settings) {
+    webcam_settings_ = SanitizeWebcamSettings(settings);
+    SyncVisualDemand();
+    return is_recording_.load() && visual_overlay_acknowledgement_ ? visual_overlay_acknowledgement_() : std::nullopt;
+}
 void RecordingCoordinator::SetWebcamPreviewActive(bool active) {
     webcam_preview_active_ = active;
-    SyncWebcamService(false);
+    SyncVisualDemand();
 }
 
 void RecordingCoordinator::SetWebcamSettingsPreviewActive(bool active) {
     webcam_settings_preview_active_ = active;
-    SyncWebcamService(false);
+    SyncVisualDemand();
 }
 
-void RecordingCoordinator::SyncWebcamService(bool force_restart) {
-    // Device ownership across the prepare boundary: while a prepare is in flight the
-    // worker is opening/holding the shared webcam device (RecordingCoordinator's
-    // preparation worker). The UI thread must not touch webcam_service_ in that
-    // window — a queued Preparing state-callback would otherwise Stop() the device
-    // the worker just opened (is_recording_ is still false at that instant). The
-    // worker itself calls webcam_service_ directly, never through this method.
-    if (prepare_in_flight_.load())
-        return;
-    // Recording (or an in-flight prepare) always owns the device; while idle the
-    // capture runs only when the Record preview asked for it (live Ready PiP) and
-    // webcam is enabled. The verification source, when present, replaces the
-    // device outright -- see ShouldRunWebcamDevice.
-    const bool want_running = ShouldRunWebcamDevice(
-        static_webcam_source_ != nullptr, webcam_settings_.enabled, !webcam_settings_.device_id.empty(),
-        is_recording_.load(), prepare_in_flight_.load(), webcam_preview_active_, webcam_settings_preview_active_);
-    if (!want_running) {
-        webcam_service_.Stop();
-        return;
-    }
-    if (force_restart || !webcam_service_.IsRunning()) {
-        webcam_service_.Stop();
-        webcam_service_.Start(webcam_settings_.device_id, webcam_settings_.width, webcam_settings_.height,
-                              webcam_settings_.fps);
-    }
+void RecordingCoordinator::SetVisualRuntime(std::shared_ptr<engine::VisualSceneRuntime> runtime,
+                                            std::function<void(uint8_t)> on_demand_changed) {
+    visual_runtime_ = std::move(runtime);
+    on_visual_demand_changed_ = std::move(on_demand_changed);
+    SyncVisualDemand();
 }
 
+bool RecordingCoordinator::VisualSessionOwnsDevice() const noexcept {
+    const auto state = state_.load();
+    return prepare_in_flight_.load() || is_recording_.load() || state == UiRecordingState::Preparing ||
+           state == UiRecordingState::Recording || state == UiRecordingState::Paused ||
+           state == UiRecordingState::Stopping || state == UiRecordingState::Saving;
+}
+
+void RecordingCoordinator::WaitForVisualControl() {
+    webcam_control_pool_.waitForDone();
+}
+
+void RecordingCoordinator::SyncVisualDemand() {
+    if (!on_visual_demand_changed_)
+        return;
+    uint8_t demand = 0;
+    if (webcam_preview_active_)
+        demand |= static_cast<uint8_t>(VisualConsumer::RecordPreview);
+    if (webcam_settings_preview_active_)
+        demand |= static_cast<uint8_t>(VisualConsumer::SettingsPreview);
+    if (VisualSessionOwnsDevice())
+        demand |= static_cast<uint8_t>(VisualConsumer::Recording);
+    on_visual_demand_changed_(demand);
+}
 void RecordingCoordinator::SetWebcamFrameCallback(WebcamService::FrameCallback cb) {
     webcam_service_.SetFrameCallback(std::move(cb));
 }
 
 void RecordingCoordinator::SetWebcamFrameCallback(QObject* receiver, WebcamService::FrameCallback cb) {
     webcam_service_.SetFrameCallback(receiver, std::move(cb));
+}
+
+std::shared_ptr<const exosnap::engine::WebcamFrameSnapshot> RecordingCoordinator::WebcamSnapshot() {
+    return webcam_service_.Snapshot();
 }
 
 void RecordingCoordinator::SetWebcamStatusCallback(QObject* receiver, WebcamService::StatusCallback cb) {
@@ -819,7 +1029,9 @@ void RecordingCoordinator::SetWebcamStatusCallback(QObject* receiver, WebcamServ
 bool RecordingCoordinator::StartRecording(const exosnap::engine::CaptureTarget& target,
                                           const capability::AudioUiState& audio_ui_state,
                                           std::optional<exosnap::engine::CaptureRegion> crop_region,
-                                          exosnap::engine::CaptureBackend capture_backend) {
+                                          exosnap::engine::CaptureBackend capture_backend,
+                                          std::optional<exosnap::engine::AudioIntent> audio_intent,
+                                          exosnap::engine::ConfigRevision audio_revision) {
     StopMicMeter();
 
     // ── Thin gate (UI thread) ────────────────────────────────────────────────
@@ -860,15 +1072,18 @@ bool RecordingCoordinator::StartRecording(const exosnap::engine::CaptureTarget& 
     PrepareContext ctx;
     ctx.target = target;
     ctx.audio_ui_state = audio_ui_state;
+    ctx.audio_intent = std::move(audio_intent);
+    ctx.audio_revision = audio_revision;
     ctx.crop_region = crop_region;
     ctx.capture_backend = capture_backend;
     ctx.output_settings = output_settings_;
     ctx.split_settings = split_settings_;
     ctx.video_settings = video_settings_;
     ctx.resolved_encoder_device = resolved_encoder_device_;
-    ctx.webcam_settings = webcam_settings_;
+    ctx.visual_scene = visual_runtime_;
     ctx.resolved_user_config = resolved_user_config_;
     ctx.caps = caps_;
+    ctx.encoder_caps = encoder_caps_;
     ctx.output_target_context =
         has_output_target_context_ ? output_target_context_ : BuildFilenameContextFromTarget(target);
     ctx.has_output_target_context = true;
@@ -892,23 +1107,8 @@ void RecordingCoordinator::PrepareAndRecordThreadProc(const PrepareContext& ctx)
     const exosnap::engine::CaptureTarget& target = ctx.target;
     const std::filesystem::path effective_folder = EffectiveOutputFolderFor(ctx.output_settings);
 
-    // Whether this prepare opened the shared webcam device (vs. an idle PiP preview
-    // that was already running). Only a device we opened is torn down on cancel.
-    bool webcam_started_by_us = false;
-
-    // Cooperative-cancel unwind, run at each checkpoint below: consume the request,
-    // stop only the webcam we opened, drop any recovery-manifest entry we wrote,
-    // release the in-flight flag, and post Ready (still + log; no toast — "calm, not
-    // alarmist"). The capture lease is acquired as the very last step before
-    // Record(), so a cancelled prepare never holds it, and the page-side revert
-    // (ShouldRevertPreviewFromPushedMode → ReturnEngineLease) is a no-op when nothing
-    // was leased. The queued Ready state-callback restores the idle preview capture
-    // on the UI thread once prepare_in_flight_ is clear.
     auto cancel_unwind = [&]() {
         prepare_cancel_requested_.store(false);
-        if (webcam_started_by_us) {
-            webcam_service_.Stop();
-        }
         const QString cancelled_manifest_id = TakeCurrentManifestId();
         if (recovery_manifest_store_ != nullptr && !cancelled_manifest_id.isEmpty()) {
             // A failed removal is not a loss of protection — it leaves a stale entry
@@ -1123,6 +1323,36 @@ void RecordingCoordinator::PrepareAndRecordThreadProc(const PrepareContext& ctx)
     config.encoder_device = ctx.video_settings.encoder_device;
     config.resolved_encoder_device = ctx.resolved_encoder_device;
     ApplyOutputSettingsToRecorderConfig(config, ctx.output_settings);
+    if (const auto* requested = exosnap::engine::GetNvencTuning(config.backend_tuning)) {
+        const auto resolved =
+            ResolveOutputNvencTuning(ctx.output_settings, ctx.encoder_caps ? *ctx.encoder_caps : ctx.caps,
+                                     ctx.resolved_user_config.video_codec, config.rate_control_mode);
+        diagnostics::AppLog::info(
+            QStringLiteral("record.nvenc"),
+            QStringLiteral("field=lookahead requested=%1 resolved=%2 depth=%3 reason=\"%4\"")
+                .arg(ctx.output_settings.nvenc_lookahead_policy == capability::NvencLookaheadPolicy::Auto
+                         ? QStringLiteral("auto")
+                     : requested->lookahead ? QStringLiteral("on")
+                                            : QStringLiteral("off"))
+                .arg(resolved.tuning.lookahead ? QStringLiteral("on") : QStringLiteral("off"))
+                .arg(resolved.tuning.lookahead_depth)
+                .arg(QString::fromStdString(resolved.lookahead_reason)));
+        auto compared_request = *requested;
+        if (!compared_request.lookahead)
+            compared_request.lookahead_depth = resolved.tuning.lookahead_depth;
+        if (ctx.output_settings.nvenc_lookahead_policy == capability::NvencLookaheadPolicy::Auto) {
+            compared_request.lookahead = resolved.tuning.lookahead;
+            compared_request.lookahead_depth = resolved.tuning.lookahead_depth;
+        }
+        if (compared_request != resolved.tuning) {
+            diagnostics::AppLog::warning(QStringLiteral("record.reconcile"),
+                                         QStringLiteral("field=nvenc_tuning requested tuning was reconciled: %1")
+                                             .arg(resolved.reason.empty()
+                                                      ? QStringLiteral("codec/device feature or resource limits")
+                                                      : QString::fromStdString(resolved.reason)));
+        }
+        config.backend_tuning = resolved.tuning;
+    }
     config.target = target;
     config.capture_backend = ctx.capture_backend;
     config.crop_region = ctx.crop_region;
@@ -1169,10 +1399,11 @@ void RecordingCoordinator::PrepareAndRecordThreadProc(const PrepareContext& ctx)
     {
         AdmissionFacts admission;
         admission.hdr_mode = config.hdr_mode;
+        const auto& encoder_caps = ctx.encoder_caps ? *ctx.encoder_caps : ctx.caps;
         // Same capability annotation the diagnostics card reads, so the gate and
         // the card can never disagree about which codec carries HDR10.
         admission.codec_can_carry_hdr10 =
-            capability::IsSelectable(ctx.caps.QueryHdr10Native(ctx.resolved_user_config.video_codec).level);
+            capability::IsSelectable(encoder_caps.QueryHdr10Native(ctx.resolved_user_config.video_codec).level);
         admission.target_display_hdr_active = target_display_facts != nullptr && target_display_facts->hdr_active;
         admission.window_exclusive_evidence = ctx.window_exclusive_evidence;
 
@@ -1204,31 +1435,7 @@ void RecordingCoordinator::PrepareAndRecordThreadProc(const PrepareContext& ctx)
     config.output_path_pre_reserved = true;
     config.split = ctx.split_settings;
 
-    // The unchanging source, when this process was started for a verification run,
-    // needs no device id: it is not a device. Every other field below stays the
-    // product's own, so the overlay and compositing paths under measurement are
-    // the shipping ones.
-    const bool static_webcam = static_webcam_source_ != nullptr;
-    config.webcam.enabled = static_webcam || (ctx.webcam_settings.enabled && !ctx.webcam_settings.device_id.empty());
-    config.webcam.frame_provider = static_webcam
-                                       ? static_cast<exosnap::engine::WebcamFrameProvider*>(static_webcam_source_.get())
-                                       : static_cast<exosnap::engine::WebcamFrameProvider*>(&webcam_service_);
-    config.webcam.overlay_x_norm = ctx.webcam_settings.overlay.x_norm;
-    config.webcam.overlay_y_norm = ctx.webcam_settings.overlay.y_norm;
-    config.webcam.overlay_w_norm = ctx.webcam_settings.overlay.w_norm;
-    config.webcam.overlay_h_norm = ctx.webcam_settings.overlay.h_norm;
-    config.webcam.mirror = ctx.webcam_settings.mirror;
-    config.webcam.opacity = ctx.webcam_settings.opacity;
-    config.webcam.chroma_key_enabled = ctx.webcam_settings.chroma_key.enabled;
-    {
-        const auto ac = ctx.webcam_settings.chroma_key.active_color();
-        config.webcam.chroma_r = ac.r;
-        config.webcam.chroma_g = ac.g;
-        config.webcam.chroma_b = ac.b;
-    }
-    config.webcam.chroma_tolerance = ctx.webcam_settings.chroma_key.tolerance;
-    config.webcam.chroma_softness = ctx.webcam_settings.chroma_key.softness;
-    config.webcam.chroma_spill_reduction = ctx.webcam_settings.chroma_key.spill_reduction;
+    config.visual_scene = ctx.visual_scene;
 
     // Cancellation checkpoint 2 — after the DXGI display-facts refresh / config build.
     if (prepare_cancel_requested_.load()) {
@@ -1280,7 +1487,28 @@ void RecordingCoordinator::PrepareAndRecordThreadProc(const PrepareContext& ctx)
     config.audio_pcm_float = plan.audio_pcm_float;
     config.flac_compression_level = plan.flac_compression_level;
 
-    if (plan.record_audio && PlanRequiresTargetPid(plan.plan) && !plan.audio_target_process_id.has_value()) {
+    if (ctx.audio_intent) {
+        auto environment =
+            ObserveRecordingAudioEnvironment(target, ctx.caps.runtime.os.build_number, &*ctx.audio_intent);
+        auto resolved = exosnap::engine::ResolveAudioIntent(*ctx.audio_intent, environment, ctx.audio_revision);
+        if (!resolved.succeeded()) {
+            PostStateChange(UiRecordingState::Failed);
+            UiRecordingResult result;
+            result.output_path = output_path.wstring();
+            result.error_phase = FormatErrorPhase(exosnap::engine::ErrorPhase::Prepare);
+            result.error_detail = ToWide(resolved.error()->context);
+            FillResultFormat(result, ctx);
+            PostResult(std::move(result));
+            prepare_in_flight_.store(false);
+            return;
+        }
+        config.resolved_audio_plan = std::move(*resolved.value());
+        config.record_audio = !config.resolved_audio_plan->tracks.empty();
+        config.audio_track_plan = {};
+    }
+
+    if (!ctx.audio_intent && plan.record_audio && PlanRequiresTargetPid(plan.plan) &&
+        !plan.audio_target_process_id.has_value()) {
         diagnostics::AppLog::error(QStringLiteral("record.failure"),
                                    QStringLiteral("phase=Prepare category=TargetPid output_path=\"%1\" "
                                                   "detail=\"Window target PID unavailable\"")
@@ -1329,7 +1557,18 @@ void RecordingCoordinator::PrepareAndRecordThreadProc(const PrepareContext& ctx)
     }
 
     session_.SetStatsCallback([this](const exosnap::engine::SessionStats& stats) { PostStats(stats); });
-    session_.SetMeterCallback([this](const exosnap::engine::MeterSnapshot& m) { PostRecordingMeter(m.per_track_rms); });
+    {
+        std::lock_guard lock(audio_routing_mutex_);
+        active_audio_plan_ = config.resolved_audio_plan;
+        audio_routing_meters_ = {};
+    }
+    session_.SetMeterCallback([this](const exosnap::engine::MeterSnapshot& m) {
+        {
+            std::lock_guard lock(audio_routing_mutex_);
+            audio_routing_meters_ = m;
+        }
+        PostRecordingMeter(m.per_track_rms);
+    });
     session_.SetDiagnosticsCallback(
         [this](const exosnap::engine::RecordingDiagnosticsSnapshot& snapshot) { PostDiagnostics(snapshot); });
     // Forward the shared WYSIWYG preview handle to whoever registered. Bridges the
@@ -1344,44 +1583,22 @@ void RecordingCoordinator::PrepareAndRecordThreadProc(const PrepareContext& ctx)
         session_.SetPreviewSharedHandleCallback(nullptr);
     }
     session_.SetPreviewFramePublishedCallback(on_preview_frame_published_);
+    // A failed recording can leave background remux jobs behind. Let them finish cancellation
+    // before a new session resets the results and manifest bookkeeping they reference.
+    DrainSegmentRemuxJobs(/*cancel=*/true);
+    remux_cancel_requested_.store(false);
     // Show an "initializing" diagnostics state until the engine emits live snapshots.
     EmitInitializingDiagnostics();
     {
         std::lock_guard<std::mutex> lock(segments_mutex_);
         segments_.clear();
+        edit_master_paths_.clear();
+        published_segment_paths_.clear();
     }
     split_pending_.store(false);
-    session_.SetSegmentCallback([this](const exosnap::engine::CompletedSegment& seg) { OnSegmentCompleted(seg); });
+    session_.SetSegmentCallback(MakeSegmentCallback());
 
-    // Webcam device open (documented up to several hundred ms). While
-    // prepare_in_flight_ is set the worker is the sole accessor of webcam_service_:
-    // SyncWebcamService early-returns on the UI thread and its want_running includes
-    // prepare_in_flight_, so a queued Preparing state-callback cannot Stop() the
-    // device we are opening here.
-    // The same rule the UI thread applies, so the worker cannot open a device the
-    // UI side has just decided to keep closed. It is the verification source that
-    // makes the two disagree: `config.webcam.enabled` is true for it as well --
-    // the overlay is composited either way -- but the pixels come from the
-    // synthetic source, and a camera opened here would deliver samples nothing
-    // reads.
-    if (ShouldRunWebcamDevice(static_webcam_source_ != nullptr, ctx.webcam_settings.enabled,
-                              !ctx.webcam_settings.device_id.empty(), /*recording=*/false, /*preparing=*/true,
-                              /*record_preview_active=*/false, /*settings_preview_active=*/false)) {
-        // Keep the already-running shared capture (the live PiP preview) instead of
-        // stopping and restarting it, which blanks the webcam for a moment right as
-        // recording begins. Settings changes before this point already restarted the
-        // capture via SyncWebcamService, so a running reader is current; only start one
-        // if none is running.
-        if (!webcam_service_.IsRunning()) {
-            webcam_service_.Start(ctx.webcam_settings.device_id, ctx.webcam_settings.width, ctx.webcam_settings.height,
-                                  ctx.webcam_settings.fps);
-            webcam_started_by_us = true;
-        }
-    } else {
-        webcam_service_.Stop();
-    }
-
-    // Cancellation checkpoint 3 — after the webcam open.
+    // Check cancellation before acquiring the recording lease.
     if (prepare_cancel_requested_.load()) {
         cancel_unwind();
         return;
@@ -1395,10 +1612,8 @@ void RecordingCoordinator::PrepareAndRecordThreadProc(const PrepareContext& ctx)
         markers_limit_reported_ = false;
     }
 
-    // MP4-SPLIT-REMUX-R1: clear per-segment remux state from any prior session.
     {
         std::lock_guard<std::mutex> lock(segment_remux_mutex_);
-        segment_remux_jobs_.clear();
         pending_segment_manifest_id_.clear();
     }
     reaped_segment_remux_failed_.store(false);
@@ -1649,7 +1864,8 @@ bool RecordingCoordinator::RequestSplit(exosnap::engine::SplitTriggerSource sour
                                      QStringLiteral("rejected: not recording (state=%1 source=%2)")
                                          .arg(static_cast<int>(st))
                                          .arg(QLatin1String(SplitTriggerName(source))));
-        PostSplitFeedback(false, QStringLiteral("Split is only available while recording."));
+        PostSplitFeedback(false,
+                          QCoreApplication::translate("RecordingActions", "Split is only available while recording."));
         return false;
     }
 
@@ -1664,7 +1880,8 @@ bool RecordingCoordinator::RequestSplit(exosnap::engine::SplitTriggerSource sour
             QStringLiteral("rejected: container does not support split (container=%1 source=%2)")
                 .arg(static_cast<int>(output_settings_.container))
                 .arg(QLatin1String(SplitTriggerName(source))));
-        PostSplitFeedback(false, QStringLiteral("Split recording is only available with MKV or WebM output."));
+        PostSplitFeedback(false, QCoreApplication::translate(
+                                     "RecordingActions", "Split recording is only available with MKV or WebM output."));
         return false;
     }
 
@@ -1690,7 +1907,7 @@ bool RecordingCoordinator::RequestSplit(exosnap::engine::SplitTriggerSource sour
         diagnostics::AppLog::info(QStringLiteral("split"),
                                   QStringLiteral("rejected: the engine is not recording yet (source=%1)")
                                       .arg(QLatin1String(SplitTriggerName(source))));
-        PostSplitFeedback(false, QStringLiteral("The recording has not started yet."));
+        PostSplitFeedback(false, QCoreApplication::translate("RecordingActions", "The recording has not started yet."));
         return false;
     }
     return true;
@@ -1725,28 +1942,79 @@ void RecordingCoordinator::PostSplitFeedback(bool accepted, QString message) {
         Qt::QueuedConnection);
 }
 
-void RecordingCoordinator::OnSegmentCompleted(const exosnap::engine::CompletedSegment& segment) {
-    // Fired from the mux worker thread as each segment is finalized (including the
-    // final one at session end). Accumulate for the multi-segment result and clear
-    // the pending flag — the next segment has started.
-    size_t total = 0;
-    {
-        std::lock_guard<std::mutex> lock(segments_mutex_);
-        segments_.push_back(segment);
-        total = segments_.size();
-    }
-    // True only when this finalize was triggered by a split request (a new segment
-    // follows). The final session-end finalize has no pending request, so it must
-    // not produce a spurious "Started segment N" toast.
-    // Only a boundary the engine produced counts. A request that never reached
-    // one (asked for while paused, or just before stop) would otherwise make the
-    // session-end finalize look like an intermediate segment: a manifest entry
-    // for a segment that never exists, and a second remux of the final file
-    // racing the one RecordingThreadProc schedules.
-    const bool was_split_boundary = !segment.session_end && split_pending_.exchange(false);
-    if (segment.session_end)
-        split_pending_.store(false);
+void RecordingCoordinator::WorkerCallbackOwner::Retire() {
+    std::lock_guard lock(mutex);
+    coordinator = nullptr;
+}
 
+bool RecordingCoordinator::WorkerCallbackOwner::IsActive() {
+    std::lock_guard lock(mutex);
+    return coordinator != nullptr;
+}
+
+exosnap::engine::SegmentCallback RecordingCoordinator::MakeSegmentCallback(std::function<void()> before_manifest_io) {
+    auto owner = std::make_shared<WorkerCallbackOwner>(*this);
+    if (auto previous = recording_callback_owner_.exchange(owner))
+        previous->Retire();
+    return [owner = std::move(owner),
+            before_manifest_io = std::move(before_manifest_io)](const exosnap::engine::CompletedSegment& segment) {
+        OnSegmentCompleted(owner, segment, before_manifest_io);
+    };
+}
+
+void RecordingCoordinator::RetireSegmentCallback() {
+    if (auto owner = recording_callback_owner_.exchange({}))
+        owner->Retire();
+    session_.SetSegmentCallback({});
+}
+
+void RecordingCoordinator::OnSegmentCompleted(const std::shared_ptr<WorkerCallbackOwner>& owner,
+                                              const exosnap::engine::CompletedSegment& segment,
+                                              const std::function<void()>& before_manifest_io) {
+    std::shared_ptr<RecordingArtifactRegistry> artifacts;
+    std::vector<RecordingMarker> markers;
+    std::shared_ptr<RecoveryManifestStore> manifest;
+    std::filesystem::path output_path;
+    QString manifest_id;
+    bool report_manual_split = false;
+    bool remux_split = false;
+    size_t segment_count = 0;
+    {
+        std::lock_guard lock(owner->mutex);
+        auto* coordinator = owner->coordinator;
+        if (!coordinator)
+            return;
+        artifacts = coordinator->recording_artifacts_;
+        {
+            std::lock_guard segments_lock(coordinator->segments_mutex_);
+            coordinator->segments_.push_back(segment);
+            segment_count = coordinator->segments_.size();
+        }
+        if (segment.succeeded)
+            markers = coordinator->Markers();
+
+        const bool pending_split = coordinator->split_pending_.exchange(false);
+        report_manual_split = !segment.next_path.empty() && pending_split;
+        // The manual request flag is unset for automatic splits. Use the muxer's boundary for delivery.
+        remux_split = !segment.session_end && segment.succeeded && coordinator->session_is_mp4_;
+        if (remux_split) {
+            output_path = coordinator->CurrentOutputPath();
+            manifest = coordinator->recovery_manifest_store_;
+            manifest_id = coordinator->CurrentManifestId();
+        }
+    }
+
+    // The mux worker may outlive its Record() call while storage is stalled.
+    // All I/O below uses this segment's owned data, including the old manifest transaction.
+    if (segment.media_descriptor) {
+        const auto& descriptor = *segment.media_descriptor;
+        const RecordingArtifactKey key{descriptor.recording_id, descriptor.segment_id, descriptor.writer_generation,
+                                       descriptor.descriptor_revision};
+        (void)artifacts->MarkWriterClosed(key);
+        if (!artifacts->RegisterSource(descriptor, false))
+            diagnostics::AppLog::warning(QStringLiteral("recording.artifacts"),
+                                         QStringLiteral("Finalized source identity could not be registered."));
+    }
     diagnostics::AppLog::info(QStringLiteral("split"),
                               QStringLiteral("segment finalized index=%1 duration_ms=%2 bytes=%3 ok=%4 path=%5")
                                   .arg(segment.index)
@@ -1754,145 +2022,119 @@ void RecordingCoordinator::OnSegmentCompleted(const exosnap::engine::CompletedSe
                                   .arg(segment.file_size_bytes)
                                   .arg(segment.succeeded)
                                   .arg(QString::fromStdWString(segment.path.filename().wstring())));
+    WriteSegmentMarkerSidecar(segment, markers);
 
-    // Per-segment marker sidecar (SPLIT-RECORDING-R1): partition session markers
-    // into this segment, rebased to segment-local time. Only for successfully
-    // finalized segments (a quarantined file gets no orphan sidecar).
-    if (segment.succeeded)
-        WriteSegmentMarkerSidecar(segment);
-
-    // MP4-SPLIT-REMUX-R1: for intermediate segments in an MP4 session, kick off
-    // a background remux while recording continues into the next segment.
-    //
-    // This is a split boundary (not the final segment), the engine succeeded for
-    // this segment, and the session container is MP4. The coordinator already
-    // knows this via session_is_mp4_ set at StartDiskMonitor / StartRecording time.
-    //
-    // Manifest lifecycle:
-    //   - current_manifest_id_ was created (at StartRecording or the previous
-    //     OnSegmentCompleted) and represents THIS segment's recovery entry.
-    //   - We finalize it (UpdateFinalized=true) synchronously here since the MKV
-    //     is cleanly closed by the engine before this callback fires.
-    //   - We create a NEW manifest entry for the NEXT segment (segment N+1 just
-    //     started writing) and store it in pending_segment_manifest_id_.
-    //   - The recording thread will read pending_segment_manifest_id_ and use it
-    //     as current_manifest_id_ when it processes the final segment.
-    if (was_split_boundary && segment.succeeded && session_is_mp4_) {
-        // Derive the expected MP4 output path for this segment from the transient MKV path.
-        // segment.path is a valuable .partial artifact; derive the final .mp4 sibling.
-        // The base output path is the session's output path (the .mp4 path the user
-        // asked for). Taken through the accessor, not off the member: this runs on
-        // the mux worker thread, which the engine does not always join before
-        // Record() returns (QCR-106).
-        const std::filesystem::path session_output_path = CurrentOutputPath();
-        const std::optional<std::filesystem::path> mp4_segment =
-            DeriveSegmentPathLogged(session_output_path, segment.index, "intermediate segment remux target");
-
-        // Capture the manifest ID for this segment before mutating current_manifest_id_.
-        QString this_segment_manifest_id;
-        QString next_segment_manifest_id;
-
-        {
-            // The manifest ID for THIS segment is the one current at this point.
-            // For segment 0 this is current_manifest_id_ set at StartRecording.
-            // For segment N (N>0) this was stored in pending_segment_manifest_id_
-            // when segment N-1 completed, and adopted below. Read under the lock,
-            // then released: the manifest store writes below are disk I/O, and the
-            // disk monitor blocks on this same mutex in PendingRemuxReserveBytes.
-            {
-                std::lock_guard<std::mutex> lock(segment_remux_mutex_);
-                this_segment_manifest_id = current_manifest_id_;
+    std::optional<std::filesystem::path> mp4_segment;
+    QString next_manifest_id;
+    std::vector<QString> recovery_errors;
+    if (remux_split) {
+        mp4_segment = DeriveSegmentPathLogged(output_path, segment.index, "intermediate segment remux target",
+                                              MediaPublicationPathOccupied);
+        if (before_manifest_io)
+            before_manifest_io();
+        if (manifest) {
+            // The old mux can write to the admitted partial after this callback resumes,
+            // even if the coordinator has already retired the session.
+            if (!manifest_id.isEmpty() && !manifest->UpdateFinalized(manifest_id, true)) {
+                recovery_errors.push_back(
+                    QStringLiteral("could not mark segment %1 as finalized in the recovery manifest")
+                        .arg(segment.index));
             }
-
-            // Finalize the manifest entry: the MKV is clean (engine closed it).
-            // A failed update leaves the entry at finalized=false, which recovery
-            // reads as "needs repair" — conservative, never a false success — but
-            // it is still a write that did not happen, so it is reported.
-            if (recovery_manifest_store_ != nullptr && !this_segment_manifest_id.isEmpty()) {
-                if (!recovery_manifest_store_->UpdateFinalized(this_segment_manifest_id, true)) {
-                    PostRecoveryProtectionLost(
-                        QStringLiteral("could not mark segment %1 as finalized in the recovery manifest")
-                            .arg(segment.index));
+            if (!segment.next_path.empty()) {
+                const auto next_final = DeriveSegmentPathLogged(output_path, segment.index + 1,
+                                                                "next segment final MP4", MediaPublicationPathOccupied);
+                RecoveryManifestEntry entry;
+                entry.id = QUuid::createUuid().toString(QUuid::WithoutBraces);
+                entry.artefact_path = QString::fromStdWString(segment.next_path.wstring());
+                entry.intended_container = QStringLiteral("mp4");
+                if (next_final)
+                    entry.final_output_path = QString::fromStdWString(next_final->wstring());
+                entry.final_output_is_preferred = true;
+                entry.started_at = QDateTime::currentDateTimeUtc().toString(Qt::ISODate);
+                if (manifest->Add(entry)) {
+                    next_manifest_id = entry.id;
+                } else {
+                    recovery_errors.push_back(
+                        QStringLiteral("could not write the recovery manifest entry for segment %1")
+                            .arg(segment.index + 1));
                 }
-            }
-
-            // Create a recovery manifest entry for the NEXT segment (now recording).
-            if (recovery_manifest_store_ != nullptr) {
-                const std::optional<std::filesystem::path> next_mkv = DeriveSegmentPathLogged(
-                    session_transient_mkv_, segment.index + 1, "next segment transient MKV (manifest)");
-                const std::optional<std::filesystem::path> next_final = DeriveSegmentPathLogged(
-                    session_output_path, segment.index + 1, "next segment final MP4 (manifest)");
-                // Only record a recovery entry when BOTH paths for the next segment were
-                // derived successfully -- a half-populated manifest entry (e.g. a valid
-                // artefact_path but an empty/stale final_output_path) would be worse than
-                // no entry at all for crash recovery.
-                if (next_mkv.has_value() && next_final.has_value()) {
-                    RecoveryManifestEntry next_entry;
-                    next_entry.id = QUuid::createUuid().toString(QUuid::WithoutBraces);
-                    next_entry.artefact_path = QString::fromStdWString(next_mkv->wstring());
-                    next_entry.intended_container = QStringLiteral("mp4");
-                    next_entry.final_output_path = QString::fromStdWString(next_final->wstring());
-                    next_entry.started_at = QDateTime::currentDateTimeUtc().toString(Qt::ISODate);
-                    next_entry.finalized = false;
-                    // QCR-103: same invariant as at StartRecording — the next
-                    // segment's id is adopted only if its entry reached disk.
-                    // Otherwise current_manifest_id_ stays empty and the segment
-                    // simply records without a recovery entry, honestly.
-                    if (recovery_manifest_store_->Add(next_entry)) {
-                        next_segment_manifest_id = next_entry.id;
-                    } else {
-                        PostRecoveryProtectionLost(
-                            QStringLiteral("could not write the recovery manifest entry for segment %1")
-                                .arg(segment.index + 1));
-                    }
-                }
-            }
-
-            // segment_remux_jobs_ and pending_segment_manifest_id_ are shared with
-            // the recording thread; from here on nothing under the lock touches disk.
-            std::lock_guard<std::mutex> lock(segment_remux_mutex_);
-
-            // Update current_manifest_id_ so the recording thread sees the next segment's ID.
-            current_manifest_id_ = next_segment_manifest_id;
-            pending_segment_manifest_id_ = next_segment_manifest_id;
-
-            // Schedule the background remux for THIS segment. Skipped (logged above) if
-            // the MP4 target path could not be derived -- the segment stays as an
-            // un-remuxed transient MKV rather than being written to a wrong/guessed path.
-            if (mp4_segment.has_value()) {
-                auto job = std::make_unique<SegmentRemuxJob>();
-                job->transient_mkv = segment.path;
-                job->output_mp4 = *mp4_segment;
-                job->manifest_id = this_segment_manifest_id;
-                QueueSegmentRemux(*job, [this, transient = job->transient_mkv, out = job->output_mp4,
-                                         id = job->manifest_id] { return RunSegmentRemuxWork(transient, out, id); });
-                segment_remux_jobs_.push_back(std::move(job));
             }
         }
+    }
+    for (const auto& error : recovery_errors) {
+        diagnostics::AppLog::error(QStringLiteral("recovery.manifest"),
+                                   QStringLiteral("recovery protection unavailable: %1").arg(error));
+    }
 
-        // Collect the handles of segments whose remux already finished. Done after
-        // the scheduling block so the lock is not held across the joins, and here
-        // rather than at session end so a long split recording does not carry every
-        // job handle it ever created (QCR-107).
-        ReapFinishedSegmentRemuxJobs();
+    size_t reaped_jobs = 0;
+    {
+        std::lock_guard lock(owner->mutex);
+        auto* coordinator = owner->coordinator;
+        if (!coordinator)
+            return;
+        if (remux_split) {
+            {
+                std::lock_guard remux_lock(coordinator->segment_remux_mutex_);
+                coordinator->active_remux_source_ = segment.next_path;
+                coordinator->current_manifest_id_ = next_manifest_id;
+                coordinator->pending_segment_manifest_id_ = next_manifest_id;
+                if (mp4_segment) {
+                    auto job = std::make_unique<SegmentRemuxJob>();
+                    job->transient_mkv = segment.path;
+                    job->output_mp4 = *mp4_segment;
+                    job->manifest_id = manifest_id;
+                    coordinator->QueueSegmentRemux(*job, [coordinator, transient = job->transient_mkv,
+                                                          out = job->output_mp4, id = job->manifest_id,
+                                                          replace = segment.index == 0] {
+                        return coordinator->RunSegmentRemuxWork(transient, out, id, replace);
+                    });
+                    coordinator->segment_remux_jobs_.push_back(std::move(job));
+                }
+            }
+            reaped_jobs = coordinator->ReapFinishedSegmentRemuxJobs();
+        }
 
-        if (mp4_segment.has_value()) {
-            diagnostics::AppLog::info(
-                QStringLiteral("remux"),
-                QStringLiteral("split segment remux scheduled index=%1 transient=\"%2\" output=\"%3\"")
-                    .arg(segment.index)
-                    .arg(QString::fromStdWString(segment.path.filename().wstring()),
-                         QString::fromStdWString(mp4_segment->filename().wstring())));
+        // Post to an owned QObject; teardown discards notifications that have not reached the UI.
+        if (QCoreApplication::instance() != nullptr && !QCoreApplication::closingDown()) {
+            if (coordinator->on_recovery_protection_lost_ && !recovery_errors.empty()) {
+                QMetaObject::invokeMethod(
+                    &coordinator->segment_remux_pool_,
+                    [owner, cb = coordinator->on_recovery_protection_lost_, errors = std::move(recovery_errors)] {
+                        for (const auto& error : errors) {
+                            if (!owner->IsActive())
+                                return;
+                            cb(error);
+                        }
+                    },
+                    Qt::QueuedConnection);
+            }
+            if (report_manual_split && segment.succeeded && coordinator->is_recording_.load() &&
+                coordinator->on_split_feedback_) {
+                QMetaObject::invokeMethod(
+                    &coordinator->segment_remux_pool_,
+                    [owner, cb = coordinator->on_split_feedback_, segment_count] {
+                        if (!owner->IsActive())
+                            return;
+                        cb(true, QCoreApplication::translate("RecordingActions", "Started segment %1")
+                                     .arg(static_cast<qulonglong>(segment_count + 1)));
+                    },
+                    Qt::QueuedConnection);
+            }
         }
     }
 
-    // Feedback names the segment that just *started* (the one after the boundary).
-    // Only on an actual split boundary (not the final session-end finalize) and
-    // only for a successfully finalized prior segment. total counts finalized
-    // segments; the new live segment's human-friendly part number is total+1.
-    if (was_split_boundary && is_recording_.load() && segment.succeeded) {
-        const qulonglong next_part = static_cast<qulonglong>(total) + 1;
-        PostSplitFeedback(true, QStringLiteral("Started segment %1").arg(next_part));
+    if (reaped_jobs > 0) {
+        diagnostics::AppLog::info(
+            QStringLiteral("remux"),
+            QStringLiteral("reaped %1 finished segment remux job(s)").arg(static_cast<qulonglong>(reaped_jobs)));
+    }
+    if (mp4_segment) {
+        diagnostics::AppLog::info(
+            QStringLiteral("remux"),
+            QStringLiteral("split segment remux scheduled index=%1 transient=\"%2\" output=\"%3\"")
+                .arg(segment.index)
+                .arg(QString::fromStdWString(segment.path.filename().wstring()),
+                     QString::fromStdWString(mp4_segment->filename().wstring())));
     }
 }
 
@@ -2000,6 +2242,7 @@ bool RecordingCoordinator::IsAppMeterRunning() const noexcept {
 void RecordingCoordinator::RecordingThreadProc(const exosnap::engine::RecorderConfig& config,
                                                const std::filesystem::path& output_path) {
     auto result = session_.Record(config, record_request_.load());
+    RetireSegmentCallback();
     is_recording_ = false;
     is_paused_.store(false);
 
@@ -2037,8 +2280,10 @@ void RecordingCoordinator::RecordingThreadProc(const exosnap::engine::RecorderCo
         ui_result.marker_sidecar_path = MarkerSidecarPath().wstring();
     }
 
+    bool reached_split = false;
     {
         std::lock_guard<std::mutex> lock(segments_mutex_);
+        reached_split = !segments_.empty() && segments_.front().succeeded && !segments_.front().session_end;
         ui_result.segments.reserve(segments_.size());
         for (const auto& seg : segments_) {
             CompletedRecordingSegment out;
@@ -2048,6 +2293,11 @@ void RecordingCoordinator::RecordingThreadProc(const exosnap::engine::RecorderCo
             out.duration_seconds = static_cast<double>(seg.duration_ms) / 1000.0;
             out.file_size_bytes = static_cast<qint64>(seg.file_size_bytes);
             out.succeeded = seg.succeeded;
+            out.session_start_ns = seg.session_start_ns;
+            out.duration_ns = seg.duration_ns;
+            const auto master = edit_master_paths_.find(seg.path);
+            out.edit_master_path =
+                QString::fromStdWString((master == edit_master_paths_.end() ? seg.path : master->second).wstring());
             ui_result.segments.push_back(std::move(out));
         }
     }
@@ -2114,14 +2364,7 @@ void RecordingCoordinator::RecordingThreadProc(const exosnap::engine::RecorderCo
     // also remux the FINAL segment and then wait for ALL jobs to complete.
     const bool needs_remux = result.succeeded && (config.container == exosnap::engine::Container::Mp4);
     if (needs_remux) {
-        // Determine whether any intermediate segments were already scheduled.
-        bool has_split_segments = false;
-        {
-            std::lock_guard<std::mutex> lock(segment_remux_mutex_);
-            has_split_segments = !segment_remux_jobs_.empty();
-        }
-
-        if (!has_split_segments) {
+        if (!multi_segment) {
             // ── Single-file MP4 path (no splits) — unchanged from the original flow ──
             const std::filesystem::path transient_mkv = exosnap::engine::DeriveTransientMkvPath(output_path);
             // Mark the manifest entry as finalized before remux. A failed write is
@@ -2134,7 +2377,6 @@ void RecordingCoordinator::RecordingThreadProc(const exosnap::engine::RecorderCo
                     QStringLiteral("could not mark this recording as finalized in the recovery manifest"));
             }
             PostStateChange(UiRecordingState::Saving);
-            SyncWebcamService(false);
             RunRemuxJob(transient_mkv, output_path, std::move(ui_result));
             return;
         }
@@ -2167,8 +2409,8 @@ void RecordingCoordinator::RecordingThreadProc(const exosnap::engine::RecorderCo
 
         // Schedule the final segment remux (same as intermediate segments).
         if (final_seg.succeeded && !final_seg.path.empty()) {
-            const std::optional<std::filesystem::path> mp4_final =
-                DeriveSegmentPathLogged(output_path, final_seg.index, "final segment remux target");
+            const auto mp4_final = DeriveSegmentPathLogged(output_path, final_seg.index, "final segment remux target",
+                                                           MediaPublicationPathOccupied);
             if (mp4_final.has_value()) {
                 {
                     // Handing the id to the job and giving it up are one
@@ -2179,9 +2421,10 @@ void RecordingCoordinator::RecordingThreadProc(const exosnap::engine::RecorderCo
                     job->transient_mkv = final_seg.path;
                     job->output_mp4 = *mp4_final;
                     job->manifest_id = current_manifest_id_;
-                    QueueSegmentRemux(*job,
-                                      [this, transient = job->transient_mkv, out = job->output_mp4,
-                                       id = job->manifest_id] { return RunSegmentRemuxWork(transient, out, id); });
+                    QueueSegmentRemux(
+                        *job, [this, transient = job->transient_mkv, out = job->output_mp4, id = job->manifest_id] {
+                            return RunSegmentRemuxWork(transient, out, id, false);
+                        });
                     segment_remux_jobs_.push_back(std::move(job));
                     current_manifest_id_.clear(); // now owned by the job
                 }
@@ -2196,32 +2439,11 @@ void RecordingCoordinator::RecordingThreadProc(const exosnap::engine::RecorderCo
         }
 
         PostStateChange(UiRecordingState::Saving);
-        SyncWebcamService(false);
 
         // Drain: join all segment remux jobs (intermediate + final).
-        const bool all_ok = DrainSegmentRemuxJobs(/*cancel=*/false);
-
-        // Build the final UI result.
-        if (all_ok) {
-            // Rewrite each segment's file_path from the transient MKV to the output MP4,
-            // and accumulate the total output bytes across all segments.
-            uint64_t total_bytes = 0;
-            for (auto& seg : ui_result.segments) {
-                const std::optional<std::filesystem::path> seg_mp4 = DeriveSegmentPathLogged(
-                    output_path, static_cast<uint32_t>(seg.index), "final result segment path rewrite");
-                if (!seg_mp4.has_value()) {
-                    // Leave this segment's file_path/size as-is (still the transient
-                    // MKV path set earlier) rather than guess at a possibly-wrong MP4
-                    // path; the failure is already logged.
-                    continue;
-                }
-                seg.file_path = QString::fromStdWString(seg_mp4->wstring());
-                std::error_code sz_ec;
-                const auto sz = std::filesystem::file_size(*seg_mp4, sz_ec);
-                if (!sz_ec)
-                    total_bytes += static_cast<uint64_t>(sz);
-            }
-            ui_result.output_file_bytes = total_bytes;
+        const bool remux_ok = DrainSegmentRemuxJobs(/*cancel=*/false);
+        const bool delivery_ok = ApplyPublishedSegmentPaths(ui_result);
+        if (remux_ok && delivery_ok) {
             // Point the top-level output_path at the first segment for UI consistency
             // (same convention as single-file: the path the user asked for).
             ui_result.output_path = output_path.wstring();
@@ -2238,13 +2460,58 @@ void RecordingCoordinator::RecordingThreadProc(const exosnap::engine::RecorderCo
             PostResult(std::move(ui_result));
             PostStateChange(UiRecordingState::Failed);
         }
-        SyncWebcamService(false);
         return;
+    }
+
+    if (!result.succeeded && reached_split && config.container == exosnap::engine::Container::Mp4) {
+        PostStateChange(UiRecordingState::Saving);
+        (void)DrainSegmentRemuxJobs(/*cancel=*/false);
+        (void)ApplyPublishedSegmentPaths(ui_result);
     }
 
     if (result.succeeded) {
         auto publish = [&](const std::filesystem::path& partial, const std::filesystem::path& final) {
-            if (const unsigned long move_error = AtomicReplaceInPlace(partial, final); move_error != 0) {
+            std::optional<exosnap::engine::CompletedSegment> completed;
+            {
+                std::lock_guard lock(segments_mutex_);
+                const auto segment = std::find_if(segments_.begin(), segments_.end(),
+                                                  [&](const auto& item) { return item.path == partial; });
+                if (segment != segments_.end())
+                    completed = *segment;
+            }
+            const auto markers = completed ? PartitionSegmentMarkers(ui_result.markers, completed->session_start_ms,
+                                                                     completed->duration_ms)
+                                           : ui_result.markers;
+            if (config.container == exosnap::engine::Container::WebM && config.resolved_audio_plan) {
+                const auto manifest = completed ? completed->audio_manifest : nullptr;
+                if (!manifest) {
+                    ui_result.succeeded = false;
+                    ui_result.error_phase = L"MetadataIncomplete";
+                    ui_result.error_detail = L"The recording has no frozen audio identity manifest.";
+                    return false;
+                }
+                exosnap::engine::MediaIdentitySidecarReferences references;
+                if (!markers.empty())
+                    references.marker_refs.push_back(
+                        QString::fromStdWString(DeriveMarkerSidecarPath(final).filename().wstring()).toStdString());
+                auto sidecar = exosnap::engine::WriteMediaIdentitySidecar(partial, *manifest, {}, references);
+                if (!sidecar.succeeded()) {
+                    ui_result.succeeded = false;
+                    ui_result.error_phase = L"MetadataIncomplete";
+                    ui_result.error_detail = QString::fromStdString(sidecar.error()->context).toStdWString();
+                    return false;
+                }
+            }
+            std::string metadata_error;
+            if (!StageMarkerSidecarForPublication(partial, final, markers, metadata_error,
+                                                  completed ? std::optional<int>{static_cast<int>(completed->index)}
+                                                            : std::nullopt)) {
+                ui_result.succeeded = false;
+                ui_result.error_phase = L"MetadataIncomplete";
+                ui_result.error_detail = QString::fromStdString(metadata_error).toStdWString();
+                return false;
+            }
+            if (const unsigned long move_error = PublishMediaAndIdentitySidecar(partial, final); move_error != 0) {
                 ui_result.succeeded = false;
                 ui_result.error_phase = L"Publish";
                 ui_result.error_detail =
@@ -2255,6 +2522,17 @@ void RecordingCoordinator::RecordingThreadProc(const exosnap::engine::RecorderCo
                         .arg(QString::fromStdWString(partial.wstring()), QString::fromStdWString(final.wstring()))
                         .arg(move_error));
                 return false;
+            }
+            if (completed && completed->media_descriptor) {
+                const auto& descriptor = *completed->media_descriptor;
+                if (recording_artifacts_->RebindClosedSource({descriptor.recording_id, descriptor.segment_id,
+                                                              descriptor.writer_generation,
+                                                              descriptor.descriptor_revision},
+                                                             final) != ArtifactDisposition::Completed)
+                    diagnostics::AppLog::warning(QStringLiteral("recording.artifacts"),
+                                                 QStringLiteral("Published source locator could not be rebound."));
+                std::lock_guard lock(segments_mutex_);
+                edit_master_paths_.insert_or_assign(partial, final);
             }
             return true;
         };
@@ -2270,6 +2548,7 @@ void RecordingCoordinator::RecordingThreadProc(const exosnap::engine::RecorderCo
                     break;
                 }
                 segment.file_path = QString::fromStdWString(final_segment->wstring());
+                segment.edit_master_path = segment.file_path;
             }
         }
     }
@@ -2294,13 +2573,24 @@ void RecordingCoordinator::RecordingThreadProc(const exosnap::engine::RecorderCo
     const bool published = ui_result.succeeded;
     PostResult(std::move(ui_result));
     PostStateChange(published ? UiRecordingState::Completed : UiRecordingState::Failed);
-    // is_recording_ is already false here; restore the idle preview capture if the
-    // Record page still wants a live PiP, otherwise release the device.
-    SyncWebcamService(false);
 }
 
 void RecordingCoordinator::RunRemuxJob(const std::filesystem::path& transient_mkv,
                                        const std::filesystem::path& final_mp4, UiRecordingResult base_result) {
+    if (on_edit_master_ready_) {
+        EditContext context;
+        context.output_path = QString::fromStdWString(final_mp4.wstring());
+        context.mkv_master_path = QString::fromStdWString(transient_mkv.wstring());
+        context.duration_seconds = base_result.media_duration_seconds;
+        context.markers = base_result.markers;
+        context.delivery_pending = true;
+        auto callback = on_edit_master_ready_;
+        if (QCoreApplication::instance())
+            QMetaObject::invokeMethod(
+                QCoreApplication::instance(), [callback, context] { callback(context); }, Qt::QueuedConnection);
+        else
+            callback(context);
+    }
     is_remuxing_.store(true);
     remux_cancel_requested_.store(false);
     transient_mkv_path_ = transient_mkv;
@@ -2326,10 +2616,25 @@ void RecordingCoordinator::RunRemuxJob(const std::filesystem::path& transient_mk
         // rename it onto the final path. A kill/powerloss mid-remux leaves only the
         // temp — the user-visible output path never holds a half-written MP4.
         const std::filesystem::path remux_temp = MakeSiblingTempPath(final_mp4);
-        auto remux_result = exosnap::engine::RemuxToProgressiveMp4(transient_mkv, remux_temp, progress_cb);
+        engine::RemuxIoControl io{[storage = background_storage_](uint64_t bytes, const std::atomic<bool>* cancel) {
+                                      return storage->Acquire(bytes, cancel);
+                                  },
+                                  &remux_cancel_requested_};
+        auto remux_result = exosnap::engine::RemuxToProgressiveMp4(transient_mkv, remux_temp, progress_cb,
+                                                                   engine::TrimRange{}, nullptr, &io);
+        MetadataCompanionPublicationGuard companion_guard(std::move(remux_result.created_metadata_companions));
 
         if (remux_result.success) {
-            if (const unsigned long move_err = AtomicReplaceInPlace(remux_temp, final_mp4); move_err != 0) {
+            std::string metadata_error;
+            if (!StageMarkerSidecarForPublication(remux_temp, final_mp4, base.markers, metadata_error, std::nullopt,
+                                                  [&] { return !remux_cancel_requested_.load(); }))
+                remux_result = exosnap::engine::RemuxResult::Fail(0, metadata_error);
+        }
+
+        if (remux_result.success && remux_cancel_requested_.load())
+            remux_result = exosnap::engine::RemuxResult::Fail(0, "Metadata publication cancelled");
+        if (remux_result.success) {
+            if (const unsigned long move_err = PublishMediaAndIdentitySidecar(remux_temp, final_mp4); move_err != 0) {
                 // The remux produced a complete file but publishing it atomically
                 // failed. The transient MKV is still the trustworthy recording, so
                 // demote this to a remux failure: drop the temp, keep the MKV.
@@ -2337,6 +2642,8 @@ void RecordingCoordinator::RunRemuxJob(const std::filesystem::path& transient_mk
                     diagnostics::AppLog::warning(QStringLiteral("remux"), QString::fromStdString(left));
                 remux_result = exosnap::engine::RemuxResult::Fail(
                     0, "Atomic move to final output failed (Win32 error " + std::to_string(move_err) + ")");
+            } else {
+                companion_guard.Commit();
             }
         } else {
             // Failed or cancelled: the target path was never written. Drop the temp so
@@ -2353,39 +2660,10 @@ void RecordingCoordinator::RunRemuxJob(const std::filesystem::path& transient_mk
         is_remuxing_.store(false);
 
         if (remux_result.success) {
-            // Retain the transient MKV as the edit master by renaming it to .edit.mkv.
-            // The companion file lives alongside the final MP4 for the edit surface.
-            std::filesystem::path edit_master = transient_mkv;
-            edit_master.replace_extension(L".edit.mkv");
-            std::error_code ec;
-            std::filesystem::rename(transient_mkv, edit_master, ec);
-            if (ec) {
-                // Rename failed (e.g. cross-device); fall back to copy+delete.
-                std::error_code copy_ec;
-                std::filesystem::copy_file(transient_mkv, edit_master,
-                                           std::filesystem::copy_options::overwrite_existing, copy_ec);
-                if (!copy_ec) {
-                    std::error_code del_ec;
-                    std::filesystem::remove(transient_mkv, del_ec);
-                    ec = del_ec; // report deletion error if any, clear on success
-                }
-            }
-            if (!ec) {
-                mkv_master_path_ = edit_master;
-                final_result.mkv_master_path = edit_master.wstring();
-                diagnostics::AppLog::info(
-                    QStringLiteral("remux"),
-                    QStringLiteral("edit master retained: \"%1\"").arg(QString::fromStdWString(edit_master.wstring())));
-            } else {
-                // Retention failed — edit surface degrades gracefully (no master path).
-                mkv_master_path_.clear();
-                diagnostics::AppLog::warning(QStringLiteral("remux"),
-                                             QStringLiteral("edit master retention failed: %1")
-                                                 .arg(QString::fromStdWString(ToWide(ec.message()))));
-                // Best-effort cleanup of the original transient path.
-                std::error_code del_ec;
-                std::filesystem::remove(transient_mkv, del_ec);
-            }
+            mkv_master_path_ = RetainEditMaster(transient_mkv);
+            final_result.mkv_master_path = mkv_master_path_.wstring();
+            for (auto& segment : final_result.segments)
+                segment.edit_master_path = QString::fromStdWString(mkv_master_path_.wstring());
 
             // Update file size to reflect the final MP4.
             std::error_code size_ec;
@@ -2443,8 +2721,6 @@ void RecordingCoordinator::RunRemuxJob(const std::filesystem::path& transient_mk
             PostResult(std::move(final_result));
             PostStateChange(UiRecordingState::Failed);
         }
-
-        SyncWebcamService(false);
     });
 }
 
@@ -2459,6 +2735,7 @@ void RecordingCoordinator::QueueSegmentRemux(SegmentRemuxJob& job, std::function
     const auto queued_at = std::chrono::steady_clock::now();
     pending_segment_remux_jobs_.fetch_add(1);
     segment_remux_pool_.start([this, &job, work = std::move(work), queued_at] {
+        active_segment_remux_jobs_.fetch_add(1);
         const auto pending = pending_segment_remux_jobs_.fetch_sub(1) - 1;
         const auto age_ms =
             std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - queued_at).count();
@@ -2474,12 +2751,126 @@ void RecordingCoordinator::QueueSegmentRemux(SegmentRemuxJob& job, std::function
             job.error_message = "Unexpected remux failure";
             job.succeeded = false;
         }
+        active_segment_remux_jobs_.fetch_sub(1);
         job.completed.store(true, std::memory_order_release);
     });
 }
 
+std::filesystem::path RecordingCoordinator::RetainEditMaster(const std::filesystem::path& source) {
+    std::shared_ptr<const engine::RecordingMediaDescriptor> descriptor;
+    {
+        std::lock_guard lock(segments_mutex_);
+        const auto segment =
+            std::find_if(segments_.begin(), segments_.end(), [&](const auto& item) { return item.path == source; });
+        if (segment != segments_.end())
+            descriptor = segment->media_descriptor;
+    }
+    auto master = source;
+    master.replace_extension(L".edit.mkv");
+    const auto markers = ReadMarkerSidecar(DeriveMarkerSidecarPath(source));
+    const auto marker_bytes = SerializeMarkerSidecar(markers, QString::fromStdWString(master.filename().wstring()))
+                                  .toJson(QJsonDocument::Indented);
+    const auto identity_sidecar = std::filesystem::path(master.wstring() + L".exosnap.json");
+    const auto source_identity = std::filesystem::path(source.wstring() + L".exosnap.json");
+    std::error_code identity_error;
+    const bool master_identity_exists = std::filesystem::exists(identity_sidecar, identity_error);
+    const bool master_identity_unavailable = static_cast<bool>(identity_error);
+    const bool source_identity_exists = std::filesystem::exists(source_identity, identity_error);
+    const bool identities_clear =
+        !master_identity_exists && !master_identity_unavailable && !source_identity_exists && !identity_error;
+    HANDLE marker_reservation = INVALID_HANDLE_VALUE;
+    bool marker_ready = false;
+    if (descriptor && identities_clear) {
+        // Hold the exact companion identity through the media rename. A path-only
+        // existence check would allow another publisher to install unrelated markers.
+        marker_reservation = CreateFileW(DeriveMarkerSidecarPath(master).c_str(), GENERIC_WRITE | DELETE,
+                                         FILE_SHARE_READ, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (marker_reservation != INVALID_HANDLE_VALUE) {
+            DWORD written = 0;
+            marker_ready = markers.empty() ||
+                           (WriteFile(marker_reservation, marker_bytes.constData(),
+                                      static_cast<DWORD>(marker_bytes.size()), &written, nullptr) &&
+                            written == static_cast<DWORD>(marker_bytes.size()) && FlushFileBuffers(marker_reservation));
+        }
+    }
+    const bool renamed = marker_ready && recording_artifacts_->RenameClosed(
+                                             {descriptor->recording_id, descriptor->segment_id,
+                                              descriptor->writer_generation, descriptor->descriptor_revision},
+                                             master, true) == ArtifactDisposition::Completed;
+    if (marker_reservation != INVALID_HANDLE_VALUE) {
+        if (!renamed || markers.empty()) {
+            FILE_DISPOSITION_INFO disposition{TRUE};
+            if (!SetFileInformationByHandle(marker_reservation, FileDispositionInfo, &disposition, sizeof(disposition)))
+                diagnostics::AppLog::warning(
+                    QStringLiteral("recording.artifacts"),
+                    QStringLiteral("Owned edit-master marker reservation could not be removed."));
+        }
+        if (!CloseHandle(marker_reservation))
+            diagnostics::AppLog::warning(QStringLiteral("recording.artifacts"),
+                                         QStringLiteral("Edit-master marker reservation could not be closed."));
+    }
+    if (!renamed) {
+        diagnostics::AppLog::warning(
+            QStringLiteral("recording.artifacts"),
+            QStringLiteral("Edit master remains at its source path; publication was not completed."));
+        master = source;
+    }
+    {
+        std::lock_guard lock(segments_mutex_);
+        edit_master_paths_.insert_or_assign(source, master);
+    }
+    return master;
+}
+
+std::optional<RecordingArtifactRegistry::SourceLease>
+RecordingCoordinator::AcquireEditMasterLease(const std::filesystem::path& path) {
+    std::shared_ptr<const engine::RecordingMediaDescriptor> descriptor;
+    {
+        std::lock_guard lock(segments_mutex_);
+        const auto segment = std::find_if(segments_.begin(), segments_.end(), [&](const auto& item) {
+            const auto alias = edit_master_paths_.find(item.path);
+            return item.path == path || (alias != edit_master_paths_.end() && alias->second == path);
+        });
+        if (segment != segments_.end())
+            descriptor = segment->media_descriptor;
+    }
+    if (!descriptor)
+        return std::nullopt;
+    return recording_artifacts_->AcquireSourceLease({descriptor->recording_id, descriptor->segment_id,
+                                                     descriptor->writer_generation, descriptor->descriptor_revision},
+                                                    descriptor->file_identity);
+}
+
+bool RecordingCoordinator::ApplyPublishedSegmentPaths(UiRecordingResult& result) {
+    bool complete = true;
+    uint64_t total_bytes = 0;
+    for (auto& segment : result.segments) {
+        const std::filesystem::path transient(segment.file_path.toStdWString());
+        std::filesystem::path published;
+        {
+            std::lock_guard lock(segments_mutex_);
+            if (const auto path = published_segment_paths_.find(transient); path != published_segment_paths_.end())
+                published = path->second;
+            if (const auto master = edit_master_paths_.find(transient); master != edit_master_paths_.end())
+                segment.edit_master_path = QString::fromStdWString(master->second.wstring());
+        }
+        std::error_code size_error;
+        const auto size = published.empty() ? 0 : std::filesystem::file_size(published, size_error);
+        if (size_error || size == 0) {
+            complete = false;
+            continue;
+        }
+        segment.file_path = QString::fromStdWString(published.wstring());
+        segment.file_size_bytes = static_cast<qint64>(size);
+        total_bytes += static_cast<uint64_t>(size);
+    }
+    result.output_file_bytes = total_bytes;
+    return complete;
+}
+
 bool RecordingCoordinator::RunSegmentRemuxWork(const std::filesystem::path& transient_mkv,
-                                               const std::filesystem::path& output_mp4, const QString& manifest_id) {
+                                               const std::filesystem::path& output_mp4, const QString& manifest_id,
+                                               bool replace_existing) {
     diagnostics::AppLog::info(QStringLiteral("remux"),
                               QStringLiteral("segment start transient=\"%1\" output=\"%2\"")
                                   .arg(QString::fromStdWString(transient_mkv.filename().wstring()),
@@ -2491,14 +2882,33 @@ bool RecordingCoordinator::RunSegmentRemuxWork(const std::filesystem::path& tran
     // atomically rename it onto the segment path. A kill mid-remux leaves only the
     // temp — the segment output path never holds a half-written MP4.
     const std::filesystem::path segment_temp = MakeSiblingTempPath(output_mp4);
-    auto result = exosnap::engine::RemuxToProgressiveMp4(transient_mkv, segment_temp, progress_cb);
+    engine::RemuxIoControl io{[storage = background_storage_](uint64_t bytes, const std::atomic<bool>* cancel) {
+                                  return storage->Acquire(bytes, cancel);
+                              },
+                              &remux_cancel_requested_};
+    auto result = exosnap::engine::RemuxToProgressiveMp4(transient_mkv, segment_temp, progress_cb, engine::TrimRange{},
+                                                         nullptr, &io);
+    MetadataCompanionPublicationGuard companion_guard(std::move(result.created_metadata_companions));
 
     if (result.success) {
-        if (const unsigned long move_err = AtomicReplaceInPlace(segment_temp, output_mp4); move_err != 0) {
+        std::string metadata_error;
+        const auto markers = ReadMarkerSidecar(DeriveMarkerSidecarPath(transient_mkv));
+        if (!StageMarkerSidecarForPublication(segment_temp, output_mp4, markers, metadata_error, std::nullopt,
+                                              [&] { return !remux_cancel_requested_.load(); }))
+            result = exosnap::engine::RemuxResult::Fail(0, metadata_error);
+    }
+
+    if (result.success && remux_cancel_requested_.load())
+        result = exosnap::engine::RemuxResult::Fail(0, "Metadata publication cancelled");
+    if (result.success) {
+        if (const unsigned long move_err = PublishMediaAndIdentitySidecar(segment_temp, output_mp4, replace_existing);
+            move_err != 0) {
             if (const std::string left = DescribeFailedStagingRemoval(segment_temp); !left.empty())
                 diagnostics::AppLog::warning(QStringLiteral("remux"), QString::fromStdString(left));
             result = exosnap::engine::RemuxResult::Fail(0, "Atomic move to segment output failed (Win32 error " +
                                                                std::to_string(move_err) + ")");
+        } else {
+            companion_guard.Commit();
         }
     } else {
         // Failed or cancelled: the segment path was never written. Drop the temp.
@@ -2507,14 +2917,11 @@ bool RecordingCoordinator::RunSegmentRemuxWork(const std::filesystem::path& tran
     }
 
     if (result.success) {
-        // Delete the transient MKV for this segment.
-        std::error_code ec;
-        std::filesystem::remove(transient_mkv, ec);
-        if (ec) {
-            diagnostics::AppLog::warning(QStringLiteral("remux"),
-                                         QStringLiteral("segment transient MKV removal failed: %1 path=\"%2\"")
-                                             .arg(QString::fromStdWString(ToWide(ec.message())),
-                                                  QString::fromStdWString(transient_mkv.filename().wstring())));
+        (void)RetainEditMaster(transient_mkv);
+        {
+            std::lock_guard lock(segments_mutex_);
+            // Deriving the name again would skip this file once it exists.
+            published_segment_paths_.insert_or_assign(transient_mkv, output_mp4);
         }
 
         std::error_code size_ec;
@@ -2564,7 +2971,7 @@ bool RecordingCoordinator::RunSegmentRemuxWork(const std::filesystem::path& tran
     return result.success;
 }
 
-void RecordingCoordinator::ReapFinishedSegmentRemuxJobs() {
+size_t RecordingCoordinator::ReapFinishedSegmentRemuxJobs() {
     // Opportunistic, never a barrier: only jobs that have already published
     // `completed` are taken, so removal never blocks and a running
     // remux is left alone. Called at each split boundary, which is the natural
@@ -2591,11 +2998,7 @@ void RecordingCoordinator::ReapFinishedSegmentRemuxJobs() {
         }
     }
 
-    if (!finished.empty()) {
-        diagnostics::AppLog::info(
-            QStringLiteral("remux"),
-            QStringLiteral("reaped %1 finished segment remux job(s)").arg(static_cast<qulonglong>(finished.size())));
-    }
+    return finished.size();
 }
 
 bool RecordingCoordinator::DrainSegmentRemuxJobs(bool cancel) {
@@ -2621,22 +3024,25 @@ bool RecordingCoordinator::DrainSegmentRemuxJobs(bool cancel) {
     return all_succeeded;
 }
 
-uint64_t RecordingCoordinator::PendingRemuxReserveBytes() const {
-    // Sum the on-disk sizes of the transient MKV files of jobs that are still
-    // RUNNING. joinable() is not that question — a jthread reports joinable from
-    // construction until it is joined, so a job that finished in the first minute
-    // of a two-hour session would keep its bytes in the reserve for the rest of
-    // it, and a FAILED job (whose transient MKV is deliberately retained) would do
-    // so permanently. The explicit completion flag is the only honest signal.
-    std::lock_guard<std::mutex> lock(segment_remux_mutex_);
+uint64_t RecordingCoordinator::RemuxReserveBytes() const {
+    std::vector<std::filesystem::path> sources;
+    {
+        std::lock_guard<std::mutex> lock(segment_remux_mutex_);
+        if (!active_remux_source_.empty())
+            sources.push_back(active_remux_source_);
+        for (const auto& job : segment_remux_jobs_)
+            if (!job->completed.load(std::memory_order_acquire))
+                sources.push_back(job->transient_mkv);
+    }
     uint64_t total = 0;
-    for (const auto& job : segment_remux_jobs_) {
-        if (job->completed.load(std::memory_order_acquire))
-            continue; // finished — its transient MKV is either gone or permanent
+    for (const auto& source : sources) {
         std::error_code ec;
-        const auto sz = std::filesystem::file_size(job->transient_mkv, ec);
-        if (!ec)
+        const auto sz = std::filesystem::file_size(source, ec);
+        if (!ec) {
+            if (sz > UINT64_MAX - total)
+                return UINT64_MAX;
             total += static_cast<uint64_t>(sz);
+        }
     }
     return total;
 }
@@ -2662,8 +3068,8 @@ size_t RecordingCoordinator::SegmentRemuxJobCountForTest() const {
     return segment_remux_jobs_.size();
 }
 
-uint64_t RecordingCoordinator::PendingRemuxReserveBytesForTest() const {
-    return PendingRemuxReserveBytes();
+uint64_t RecordingCoordinator::RemuxReserveBytesForTest() const {
+    return RemuxReserveBytes();
 }
 
 void RecordingCoordinator::ReapFinishedSegmentRemuxJobsForTest() {
@@ -2800,8 +3206,10 @@ void RecordingCoordinator::SetOutputSettings(const OutputSettingsModel& settings
     split_settings_.duration_ms = SplitDurationMs(output_settings_.split);
     split_settings_.size_bytes = SplitSizeBytes(output_settings_.split);
 }
-void RecordingCoordinator::SetEncoderDeviceResolution(const exosnap::engine::ResolvedEncoderDevice& resolved) {
+void RecordingCoordinator::SetEncoderDeviceResolution(const exosnap::engine::ResolvedEncoderDevice& resolved,
+                                                      const capability::CapabilitySet* capabilities) {
     resolved_encoder_device_ = resolved;
+    encoder_caps_ = capabilities ? std::optional(*capabilities) : std::nullopt;
 }
 
 void RecordingCoordinator::SetVideoSettings(const VideoSettingsModel& settings) {
@@ -2886,43 +3294,29 @@ void RecordingCoordinator::SetReadyFrameRequester(ReadyFrameRequester requester)
     ready_frame_requester_ = std::move(requester);
 }
 
-void RecordingCoordinator::WriteSnapshotAndNotify(QThreadPool& pool, FrameCapturedCallback cb,
-                                                  const std::wstring& folder, bool has_target_context,
-                                                  const FilenameTargetContext& target_context,
+void RecordingCoordinator::WriteSnapshotAndNotify(const std::shared_ptr<WorkerCallbackOwner>& owner,
+                                                  FrameCapturedCallback cb, const std::wstring& folder,
+                                                  bool has_target_context, const FilenameTargetContext& target_context,
                                                   const QString& log_context_suffix, bool ok, uint32_t width,
                                                   uint32_t height, std::vector<uint8_t> bgra, const QString& error) {
-    using diagnostics::AppLog;
+    if (!owner)
+        return;
+    std::lock_guard lock(owner->mutex);
+    if (!owner->coordinator)
+        return;
 
-    if (!ok) {
-        AppLog::warning(QStringLiteral("capture_frame"),
-                        QStringLiteral("readback failed") + log_context_suffix + QStringLiteral(": ") + error);
-        QCoreApplication* application = QCoreApplication::instance();
-        if (application == nullptr) {
-            if (!QCoreApplication::closingDown() && cb)
-                cb(false, {}, error);
+    auto* pool = &owner->coordinator->snapshot_pool_;
+    pool->start([pool, cb = std::move(cb), folder, has_target_context, target_context, log_context_suffix, ok, width,
+                 height, bgra = std::move(bgra), error]() mutable {
+        using diagnostics::AppLog;
+        if (!ok) {
+            AppLog::warning(QStringLiteral("capture_frame"),
+                            QStringLiteral("readback failed") + log_context_suffix + QStringLiteral(": ") + error);
+            if (QCoreApplication::instance() && !QCoreApplication::closingDown() && cb)
+                QMetaObject::invokeMethod(pool, [cb, error] { cb(false, {}, error); }, Qt::QueuedConnection);
             return;
         }
-        QMetaObject::invokeMethod(
-            application,
-            [cb, error]() mutable {
-                if (cb)
-                    cb(false, {}, error);
-            },
-            Qt::QueuedConnection);
-        return;
-    }
 
-    // Build output path (collision-safe) from folder and context. Runs off the
-    // caller's thread (VideoThread for Recording/Paused, the DXGI preview render
-    // thread for Ready) — capture everything needed by value, never `this`.
-    //
-    // The pool, not a detached thread: everything below touches Qt (QDateTime,
-    // QDir, QImage, QFile, a function-static QRegularExpression, and finally
-    // QCoreApplication::instance()), so it must not be running once Qt's statics
-    // are torn down. A detached thread has no owner and nothing to wait on it;
-    // the pool's owner joins it in ~RecordingCoordinator.
-    pool.start([cb, folder, has_target_context, target_context, log_context_suffix, width, height,
-                bgra = std::move(bgra)]() mutable {
         const QString dir_path = QString::fromStdWString(folder);
         const QString datetime = QDateTime::currentDateTime().toString(QStringLiteral("yyyy-MM-dd_HH-mm-ss"));
         QString name_base = datetime;
@@ -2971,7 +3365,7 @@ void RecordingCoordinator::WriteSnapshotAndNotify(QThreadPool& pool, FrameCaptur
         if (application == nullptr || QCoreApplication::closingDown())
             return;
         QMetaObject::invokeMethod(
-            application,
+            pool,
             [cb, saved, out_path, log_context_suffix]() mutable {
                 if (saved) {
                     AppLog::info(QStringLiteral("capture_frame"),
@@ -2983,7 +3377,7 @@ void RecordingCoordinator::WriteSnapshotAndNotify(QThreadPool& pool, FrameCaptur
                                                                          log_context_suffix + QStringLiteral(": ") +
                                                                          out_path);
                     if (cb)
-                        cb(false, {}, QStringLiteral("Failed to write PNG file"));
+                        cb(false, {}, QCoreApplication::translate("RecordingActions", "Failed to write PNG file"));
                 }
             },
             Qt::QueuedConnection);
@@ -2997,35 +3391,30 @@ void RecordingCoordinator::CaptureFrame() {
     if (st == UiRecordingState::Recording || st == UiRecordingState::Paused) {
         AppLog::info(QStringLiteral("capture_frame"), QStringLiteral("snapshot requested"));
 
-        // Capture everything needed by value — the callback fires from VideoThread;
-        // the coordinator is alive because the recording thread is joined before
-        // destruction, but we still avoid capturing 'this' for safety.
         const FrameCapturedCallback cb_copy = on_frame_captured_;
         const std::wstring folder = EffectiveOutputFolder().wstring();
         const bool has_ctx = has_output_target_context_;
         const FilenameTargetContext ctx = output_target_context_;
-        // The one thing the callback needs from the coordinator: the pool that owns
-        // the PNG write. Safe on this path because session_ is a member and the
-        // destructor joins the recording thread (which is what makes Record() —
-        // and with it VideoThread, the only firer of this callback) finish before
-        // any member is destroyed.
-        QThreadPool* pool = &snapshot_pool_;
+        const auto owner = recording_callback_owner_.load();
 
         session_.RequestFrameSnapshot(
-            [cb_copy, folder, has_ctx, ctx, pool](bool ok, uint32_t w, uint32_t h, std::vector<uint8_t> bgra,
-                                                  const std::string& err) mutable {
-                WriteSnapshotAndNotify(*pool, cb_copy, folder, has_ctx, ctx, QString(), ok, w, h, std::move(bgra),
+            [cb_copy, folder, has_ctx, ctx, owner](bool ok, uint32_t w, uint32_t h, std::vector<uint8_t> bgra,
+                                                   const std::string& err) mutable {
+                WriteSnapshotAndNotify(owner, cb_copy, folder, has_ctx, ctx, QString(), ok, w, h, std::move(bgra),
                                        QString::fromStdString(err));
             },
             record_request_.load());
         return;
     }
 
-    if (st == UiRecordingState::Ready) {
+    // Completed is idle too: the preview has already left the engine tap and the
+    // transport offers the next recording without a dismissal first.
+    if (st == UiRecordingState::Ready || st == UiRecordingState::Completed) {
         if (!ready_frame_requester_) {
             AppLog::warning(QStringLiteral("capture_frame"), QStringLiteral("no preview frame source in Ready state"));
             if (on_frame_captured_)
-                on_frame_captured_(false, {}, QStringLiteral("No preview frame available"));
+                on_frame_captured_(false, {},
+                                   QCoreApplication::translate("RecordingActions", "No preview frame available"));
             return;
         }
 
@@ -3035,20 +3424,9 @@ void RecordingCoordinator::CaptureFrame() {
         const std::wstring folder = EffectiveOutputFolder().wstring();
         const bool has_ctx = has_output_target_context_;
         const FilenameTargetContext ctx = output_target_context_;
-        // Unlike the engine path above, the requester's callback fires on the DXGI
-        // preview render thread, which this class does not own and cannot join: the
-        // pool pointer is only sound while the coordinator outlives the pending
-        // request. That is one readback frame (~16 ms) and it is strictly narrower
-        // than what the detached thread exposed before (the whole PNG encode and
-        // write, on Qt statics). Closing it properly means the preview renderer
-        // has to be quiesced before the coordinator is destroyed, which is the
-        // owner's ordering to fix, not this class's.
-        QThreadPool* pool = &snapshot_pool_;
-
-        ready_frame_requester_([cb_copy, folder, has_ctx, ctx, pool](bool ok, uint32_t w, uint32_t h,
-                                                                     std::vector<uint8_t> bgra,
-                                                                     const QString& err) mutable {
-            WriteSnapshotAndNotify(*pool, cb_copy, folder, has_ctx, ctx, QStringLiteral(" (Ready)"), ok, w, h,
+        ready_frame_requester_([cb_copy, folder, has_ctx, ctx, owner = idle_snapshot_owner_](
+                                   bool ok, uint32_t w, uint32_t h, std::vector<uint8_t> bgra, const QString& err) {
+            WriteSnapshotAndNotify(owner, cb_copy, folder, has_ctx, ctx, QStringLiteral(" (Ready)"), ok, w, h,
                                    std::move(bgra), err);
         });
         return;
@@ -3058,7 +3436,8 @@ void RecordingCoordinator::CaptureFrame() {
     AppLog::warning(QStringLiteral("capture_frame"),
                     QStringLiteral("rejected: unsupported state %1").arg(static_cast<int>(st)));
     if (on_frame_captured_)
-        on_frame_captured_(false, {}, QStringLiteral("Capture frame is not available in this state"));
+        on_frame_captured_(
+            false, {}, QCoreApplication::translate("RecordingActions", "Capture frame is not available in this state"));
 }
 
 void RecordingCoordinator::PostStateChange(UiRecordingState new_state) {
@@ -3268,6 +3647,19 @@ void RecordingCoordinator::PostDiagnostics(exosnap::engine::RecordingDiagnostics
         last_snapshot_ = snapshot;
         has_last_snapshot_ = true;
     }
+    const bool recording = snapshot.lifecycle == engine::DiagnosticsLifecycle::Recording ||
+                           snapshot.lifecycle == engine::DiagnosticsLifecycle::Paused;
+    const bool pressure =
+        snapshot.valid &&
+        (snapshot.health == engine::PipelineHealth::Critical ||
+         snapshot.bottleneck == engine::PipelineBottleneck::Disk ||
+         (snapshot.video_queue.availability == engine::MetricAvailability::Available &&
+          snapshot.video_queue.current_depth > 16) ||
+         (snapshot.audio_queue.availability == engine::MetricAvailability::Available &&
+          snapshot.audio_queue.current_depth > 64) ||
+         (snapshot.mux.availability == engine::MetricAvailability::Available && snapshot.mux.latest_write_ms > 100) ||
+         snapshot.disk.write_failures > 0 || snapshot.disk.durability_flush_failures > 0);
+    background_storage_->SetPaused(recording && pressure);
     if (!on_diagnostics_updated_) {
         return;
     }
@@ -3332,7 +3724,7 @@ void RecordingCoordinator::PostAppMeter(float rms_linear) {
         QCoreApplication::instance(), [cb, rms_linear]() { cb(rms_linear); }, Qt::QueuedConnection);
 }
 
-void RecordingCoordinator::PostRecordingMeter(std::array<float, 3> per_track_rms) {
+void RecordingCoordinator::PostRecordingMeter(std::array<float, exosnap::engine::kMaxAudioTracks> per_track_rms) {
     if (!on_recording_meter_updated_) {
         return;
     }
@@ -3410,49 +3802,34 @@ void RecordingCoordinator::AddMarker(RecordingMarkerType type) {
         return;
     }
 
-    // The lock is SCOPED, and that is the whole point of this block.
-    //
-    // WriteMarkerSidecar() takes markers_mutex_ itself to snapshot the list, and
-    // markers_mutex_ is a plain std::mutex. Calling it from inside this critical
-    // section is a self-deadlock on the calling thread — which is the GUI thread,
-    // so the application hangs permanently on the FIRST marker of a recording.
-    //
-    // No test reached it: test_recording_markers.cpp says so out loud ("we can't
-    // reach real recording") and exercises the data model instead. The
-    // control-channel product journey is what finally pressed the same button a
-    // user presses, and it timed out here.
-    //
-    // The sidecar write must stay outside for a second reason as well: it is
-    // filesystem I/O, and holding a lock the stats thread also takes across a
-    // disk write puts the recording's own cadence behind it.
+    size_t count = 0;
+    uint64_t time_ms = 0;
+    bool report_limit = false;
     {
-        std::lock_guard<std::mutex> lock(markers_mutex_);
-
+        std::lock_guard lock(markers_mutex_);
         if (markers_.size() >= kMaxRecordingMarkers) {
-            if (!markers_limit_reported_) {
-                diagnostics::AppLog::warning(
-                    QStringLiteral("marker"),
-                    QStringLiteral("rejected: marker limit %1 reached").arg(kMaxRecordingMarkers));
-                markers_limit_reported_ = true;
-            }
-            return;
+            report_limit = !std::exchange(markers_limit_reported_, true);
+        } else {
+            time_ms = last_media_time_ns_ / 1000000ULL;
+            RecordingMarker marker;
+            marker.time_ms = time_ms;
+            marker.type = type;
+            marker.label = RecordingMarkerTypeDefaultLabel(type);
+            markers_.push_back(std::move(marker));
+            count = markers_.size();
         }
-
-        const uint64_t time_ms = last_media_time_ns_ / 1000000ULL;
-
-        RecordingMarker marker;
-        marker.time_ms = time_ms;
-        marker.type = type;
-        marker.label = RecordingMarkerTypeDefaultLabel(type);
-
-        markers_.push_back(marker);
-
-        diagnostics::AppLog::info(QStringLiteral("marker"), QStringLiteral("added id=%1 time_ms=%2 type=%3")
-                                                                .arg(markers_.size())
-                                                                .arg(time_ms)
-                                                                .arg(QLatin1String(RecordingMarkerTypeToString(type))));
     }
-
+    // A stalled log or sidecar write must not pin the snapshot lock used by the mux callback.
+    if (count == 0) {
+        if (report_limit)
+            diagnostics::AppLog::warning(QStringLiteral("marker"),
+                                         QStringLiteral("rejected: marker limit %1 reached").arg(kMaxRecordingMarkers));
+        return;
+    }
+    diagnostics::AppLog::info(QStringLiteral("marker"), QStringLiteral("added id=%1 time_ms=%2 type=%3")
+                                                            .arg(count)
+                                                            .arg(time_ms)
+                                                            .arg(QLatin1String(RecordingMarkerTypeToString(type))));
     WriteMarkerSidecar();
 }
 
@@ -3489,13 +3866,9 @@ void RecordingCoordinator::WriteMarkerSidecar() {
     }
 }
 
-void RecordingCoordinator::WriteSegmentMarkerSidecar(const exosnap::engine::CompletedSegment& segment) {
-    std::vector<RecordingMarker> snapshot;
-    {
-        std::lock_guard<std::mutex> lock(markers_mutex_);
-        snapshot = markers_;
-    }
-    if (snapshot.empty())
+void RecordingCoordinator::WriteSegmentMarkerSidecar(const exosnap::engine::CompletedSegment& segment,
+                                                     const std::vector<RecordingMarker>& markers) {
+    if (markers.empty())
         return;
 
     // Partition + rebase to segment-local time. The half-open window excludes the
@@ -3503,7 +3876,7 @@ void RecordingCoordinator::WriteSegmentMarkerSidecar(const exosnap::engine::Comp
     // segments (it lands in the next segment at 0 ms). duration_ms == 0 yields an
     // empty window -> no sidecar.
     const std::vector<RecordingMarker> local =
-        PartitionSegmentMarkers(snapshot, segment.session_start_ms, segment.duration_ms);
+        PartitionSegmentMarkers(markers, segment.session_start_ms, segment.duration_ms);
 
     // Zero-marker segment => no sidecar at all (no orphan files).
     if (local.empty())

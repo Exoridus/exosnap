@@ -10,9 +10,9 @@
 if(NOT Qt6_FOUND OR NOT TARGET Qt6::Qml)
     # The SAME floor app/ requires. Without it this probe accepts any Qt6 it finds
     # -- including one a stale cache still points at -- caches that decision, and
-    # then app/'s 6.11 probe fails against it. One version statement per tree, or
+    # then app/'s 6.12 probe fails against it. One version statement per tree, or
     # the first directory to ask silently decides for the last one.
-    find_package(Qt6 6.11 QUIET COMPONENTS Core Gui Qml Quick QuickControls2)
+    find_package(Qt6 6.12 QUIET COMPONENTS Core Gui Qml Quick QuickControls2)
 endif()
 
 # QTP0001 puts a QML module's resources under /qt/qml, which is one of the
@@ -95,6 +95,8 @@ set(_updater_shared_qml
     "${_updater_quick_dir}/ExoTheme.qml"
     "${_updater_quick_dir}/ExoButton.qml"
     "${_updater_quick_dir}/ExoGlyph.qml"
+    "${_updater_quick_dir}/ExoSetupHeader.qml"
+    "${_updater_quick_dir}/ExoSetupProgress.qml"
 )
 foreach(_shared_qml IN LISTS _updater_shared_qml)
     get_filename_component(_shared_name "${_shared_qml}" NAME)
@@ -120,6 +122,7 @@ target_include_directories(exosnap_updater PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}"
     "${PROJECT_SOURCE_DIR}/app"
     "${_updater_quick_dir}"
+    "${PROJECT_SOURCE_DIR}/libs/capability/include"
 )
 target_link_libraries(exosnap_updater PRIVATE
     Qt6::Core Qt6::Gui Qt6::Qml Qt6::Quick Qt6::QuickControls2
@@ -197,13 +200,13 @@ endif()
 # verify/close/swap/verify/relaunch flow. Without this rule the exe never lands in
 # the CMake install tree, so neither the portable ZIP nor the MSI (both derived
 # from that tree) contain it, and the update feature is non-functional in packaged
-# builds. It installs to the prefix root exactly like exosnap.exe; the MSI
+# builds. It installs beside the real application under runtime; the MSI
 # auto-harvest and the ZIP both pick it up automatically from the staging tree.
 # No separate Qt deploy is needed — windeployqt (driven by the exosnap target)
 # already stages the full Quick runtime and its `qml/` import trees flat in the
 # same tree, which is what the updater module imports at runtime.
 if(WIN32)
-    install(TARGETS exosnap_updater RUNTIME DESTINATION .)
+    install(TARGETS exosnap_updater RUNTIME DESTINATION runtime)
 endif()
 
 # ---- Dev convenience: stage the Qt runtime next to the build-tree exe ----

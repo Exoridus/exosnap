@@ -1,8 +1,20 @@
+#include <cstddef>
+#include <cstdint>
 #include <gtest/gtest.h>
 
+#include "exosnap/engine/audio_limits.h"
+#include "exosnap/engine/codec_types.h"
+#include "exosnap/engine/packet_types.h"
+#include "exosnap/engine/pipeline_diagnostics.h"
+#include "exosnap/engine/recorder_session.h"
+#include "exosnap/engine/session_stats.h"
+#include "exosnap/engine/split_trigger_source.h"
+#include "mux_queue.h"
+#include "perf_histogram.h"
 #include "pipeline_diagnostics_aggregator.h"
 
 #include <chrono>
+#include <utility>
 
 namespace {
 
@@ -14,6 +26,19 @@ using std::chrono::milliseconds;
 const clock::time_point kBase = clock::time_point{} + std::chrono::hours(10);
 clock::time_point At(int64_t ms) {
     return kBase + milliseconds(ms);
+}
+
+TEST(PipelineDiagnostics, ResolvedAudioTracksDetermineStaticCountAndQueueBudget) {
+    RecorderConfig config;
+    config.record_audio = true;
+    config.resolved_audio_plan.emplace();
+    config.resolved_audio_plan->tracks.resize(8);
+    const auto active = MakeDiagnosticsStaticConfig(config);
+    EXPECT_EQ(active.audio_track_count, 8u);
+    EXPECT_EQ(active.audio_queue_capacity, AudioHoldPacketLimit(8));
+    config.record_audio = false;
+    const auto disabled = MakeDiagnosticsStaticConfig(config);
+    EXPECT_EQ(disabled.audio_track_count, 0u);
 }
 
 DiagnosticsStaticConfig MakeConfig(bool split_supported = true, bool audio = true) {
@@ -230,6 +255,21 @@ TEST(PipelineDiagnostics, ResetStampsGenerationAndClearsCounters) {
     EXPECT_EQ(s.session_generation, 8u);
     EXPECT_EQ(s.capture.frames_captured, 0u);
     EXPECT_EQ(s.video_encoder.forced_keyframes, 0u);
+}
+
+TEST(PipelineDiagnostics, VfrHeartbeatsRemainSeparateFromCfrDuplicatesAndLoss) {
+    PipelineDiagnosticsAggregator agg;
+    agg.Reset(1, MakeConfig());
+    agg.OnFrameDuplicated();
+    agg.OnVfrEncoderHeartbeat();
+    agg.OnVfrEncoderHeartbeat();
+    const auto summary = agg.BuildPerfSummary();
+    EXPECT_EQ(summary.duplicated_frames, 1u);
+    EXPECT_EQ(summary.vfr_encoder_heartbeats, 2u);
+    EXPECT_EQ(summary.dropped_backpressure, 0u);
+    EXPECT_EQ(summary.dropped_processing_failure, 0u);
+    agg.Reset(2, MakeConfig());
+    EXPECT_EQ(agg.BuildPerfSummary().vfr_encoder_heartbeats, 0u);
 }
 
 TEST(PipelineDiagnostics, RecordingSnapshotIsValidInitializingIsNot) {
@@ -686,17 +726,85 @@ TEST(PipelineDiagnostics, AudioFormatQueuePeakAndDiscontinuities) {
 // Queues
 // ---------------------------------------------------------------------------
 
-TEST(PipelineDiagnostics, QueueCapacityVideoUnboundedAudioBounded) {
+TEST(PipelineDiagnostics, ProductionMuxQueuePublishesItsBound) {
+    PipelineDiagnosticsAggregator agg;
+    agg.Reset(1, MakeDiagnosticsStaticConfig(RecorderConfig{}));
+    agg.OnMuxQueueDepth({5, 0, {}});
+    const auto snapshot = agg.BuildSnapshot(At(0), MakeStats(), DiagnosticsLifecycle::Recording, 0.0);
+    EXPECT_TRUE(snapshot.video_queue.bounded);
+    EXPECT_GT(snapshot.video_queue.capacity, 0u);
+}
+
+TEST(PipelineDiagnostics, MuxPacketAndByteLimitsFollowTheObservedQueue) {
+    MuxQueue queue;
+    queue.Configure({3, 64, milliseconds(1)});
+    EncodedAudioPacket packet;
+    packet.bytes.reserve(128);
+    packet.bytes.resize(1);
+    const auto retained = packet.bytes.capacity();
+    ASSERT_EQ(queue.Push(
+                  MuxItem{std::move(packet)}, [] { return false; }, [] { return false; }, [](auto, double) {}),
+              MuxQueueWait::Ready);
+    PipelineDiagnosticsAggregator agg;
+    agg.Reset(1, MakeDiagnosticsStaticConfig(RecorderConfig{}));
+    EXPECT_FALSE(agg.BuildSnapshot(At(0), MakeStats(), DiagnosticsLifecycle::Recording, 0).video_queue.retained_bytes);
+    agg.OnMuxQueueDepth(queue.ReadMeasurements());
+    auto snapshot = agg.BuildSnapshot(At(0), MakeStats(), DiagnosticsLifecycle::Recording, 0);
+    EXPECT_EQ(snapshot.video_queue.current_depth, 1u);
+    EXPECT_EQ(snapshot.video_queue.capacity, 3u);
+    EXPECT_EQ(snapshot.video_queue.byte_capacity.value_or(0), 64u);
+    EXPECT_EQ(snapshot.video_queue.retained_bytes.value_or(0), retained);
+    ASSERT_TRUE(queue.Pop());
+    agg.OnMuxQueueDepth(queue.ReadMeasurements());
+    snapshot = agg.BuildSnapshot(At(0), MakeStats(), DiagnosticsLifecycle::Recording, 0);
+    EXPECT_EQ(snapshot.video_queue.retained_bytes.value_or(1), 0u);
+    EXPECT_EQ(snapshot.video_queue.peak_retained_bytes.value_or(0), retained);
+    queue.Configure({0, 0, milliseconds(1)});
+    agg.OnMuxQueueDepth(queue.ReadMeasurements());
+    snapshot = agg.BuildSnapshot(At(0), MakeStats(), DiagnosticsLifecycle::Recording, 0);
+    EXPECT_TRUE(snapshot.video_queue.bounded);
+    ASSERT_TRUE(snapshot.video_queue.byte_capacity);
+    EXPECT_EQ(*snapshot.video_queue.byte_capacity, 0u);
+}
+
+TEST(PipelineDiagnostics, MuxQueuePeaksIncludeStatesBetweenObservations) {
+    MuxQueue queue;
+    const auto push = [&](size_t reserve) {
+        EncodedAudioPacket packet;
+        packet.bytes.reserve(reserve);
+        return queue.Push(MuxItem{std::move(packet)}, [] { return false; }, [] { return false; }, [](auto, double) {});
+    };
+    ASSERT_EQ(push(100), MuxQueueWait::Ready);
+    ASSERT_EQ(push(200), MuxQueueWait::Ready);
+    const auto peak_bytes = queue.ReadMeasurements().retained_bytes;
+    ASSERT_TRUE(queue.Pop());
+    ASSERT_TRUE(queue.Pop());
+
+    PipelineDiagnosticsAggregator agg;
+    agg.Reset(1, MakeDiagnosticsStaticConfig(RecorderConfig{}));
+    agg.OnMuxQueueDepth(queue.ReadMeasurements());
+    auto snapshot = agg.BuildSnapshot(At(0), MakeStats(), DiagnosticsLifecycle::Recording, 0);
+    EXPECT_EQ(snapshot.video_queue.current_depth, 0u);
+    EXPECT_EQ(snapshot.video_queue.peak_depth, 2u);
+    EXPECT_EQ(snapshot.video_queue.retained_bytes.value_or(1), 0u);
+    EXPECT_EQ(snapshot.video_queue.peak_retained_bytes.value_or(0), peak_bytes);
+
+    queue.Reset();
+    EXPECT_EQ(queue.ReadMeasurements().peak_packets, 0u);
+    EXPECT_EQ(queue.ReadMeasurements().peak_retained_bytes, 0u);
+}
+
+TEST(PipelineDiagnostics, QueueCapacityMuxAndAudioBounded) {
     PipelineDiagnosticsAggregator agg;
     agg.Reset(1, MakeConfig());
-    agg.OnVideoQueueDepth(2);
-    agg.OnVideoQueueDepth(5);
+    agg.OnMuxQueueDepth({2, 0, {}});
+    agg.OnMuxQueueDepth({5, 0, {}});
     agg.OnAudioPremuxDepth(10);
     const auto s = agg.BuildSnapshot(At(0), MakeStats(), DiagnosticsLifecycle::Recording, 0.0);
     EXPECT_EQ(s.video_queue.current_depth, 5u);
     EXPECT_EQ(s.video_queue.peak_depth, 5u);
-    EXPECT_FALSE(s.video_queue.bounded);
-    EXPECT_EQ(s.video_queue.capacity, 0u);
+    EXPECT_TRUE(s.video_queue.bounded);
+    EXPECT_EQ(s.video_queue.capacity, 2048u);
     EXPECT_TRUE(s.audio_queue.bounded);
     EXPECT_EQ(s.audio_queue.capacity, 600u);
     EXPECT_EQ(s.audio_queue.peak_depth, 10u);
@@ -884,7 +992,7 @@ TEST(PipelineDiagnosticsClassifier, SustainedDiskLatencyReturnsDisk) {
     for (int i = 0; i < 6; ++i) {
         stats.video_frames_captured = static_cast<uint64_t>(12 * (i + 1));
         stats.encoded_video_packets = static_cast<uint64_t>(12 * (i + 1));
-        agg.OnVideoQueueDepth(12);
+        agg.OnMuxQueueDepth({12, 0, {}});
         agg.OnDiskWrite(At(200 * i), 20.0, 1024); // 20 ms write-call latency (> 8 ms warn)
         agg.OnMuxProducerWait(At(200 * i), 30.0);
         s = agg.BuildSnapshot(At(200 * i), stats, DiagnosticsLifecycle::Recording, 0.2 * i + 2.0);
@@ -900,7 +1008,7 @@ TEST(PipelineDiagnosticsClassifier, SustainedMuxQueueReturnsMuxer) {
     for (int i = 0; i < 6; ++i) {
         stats.video_frames_captured = static_cast<uint64_t>(12 * (i + 1));
         stats.encoded_video_packets = static_cast<uint64_t>(12 * (i + 1));
-        agg.OnVideoQueueDepth(16); // >= mux_queue_warn (8), writes healthy
+        agg.OnMuxQueueDepth({16, 0, {}}); // >= mux_queue_warn (8), writes healthy
         agg.OnMuxProducerWait(At(200 * i), 30.0);
         s = agg.BuildSnapshot(At(200 * i), stats, DiagnosticsLifecycle::Recording, 0.2 * i + 2.0);
     }
@@ -916,7 +1024,7 @@ TEST(PipelineDiagnosticsClassifier, SingleSpikeDoesNotTrigger) {
         stats.video_frames_captured = static_cast<uint64_t>(12 * (i + 1));
         stats.encoded_video_packets = static_cast<uint64_t>(12 * (i + 1));
         // single transient spike on iteration 2 only
-        agg.OnVideoQueueDepth(i == 2 ? 32u : 0u);
+        agg.OnMuxQueueDepth({i == 2 ? 32u : 0u, 0, {}});
         s = agg.BuildSnapshot(At(200 * i), stats, DiagnosticsLifecycle::Recording, 0.2 * i + 2.0);
     }
     EXPECT_EQ(s.bottleneck, PipelineBottleneck::None);
@@ -930,7 +1038,7 @@ TEST(PipelineDiagnosticsClassifier, NotRecordingClearsBottleneck) {
     for (int i = 0; i < 6; ++i) {
         stats.video_frames_captured = static_cast<uint64_t>(12 * (i + 1));
         stats.encoded_video_packets = static_cast<uint64_t>(12 * (i + 1));
-        agg.OnVideoQueueDepth(16);
+        agg.OnMuxQueueDepth({16, 0, {}});
         (void)agg.BuildSnapshot(At(200 * i), stats, DiagnosticsLifecycle::Recording, 0.2 * i + 2.0);
     }
     // ...then stop: bottleneck must clear immediately.
@@ -959,6 +1067,18 @@ TEST(PipelineDiagnostics, StaticConfigDerivesSourceTypeAndSplitSupport) {
 
     cfg.container = Container::Mp4;
     EXPECT_FALSE(MakeDiagnosticsStaticConfig(cfg).split_supported);
+}
+
+TEST(PipelineDiagnostics, AudioQueueCapacityMatchesRecordedTrackBudget) {
+    RecorderConfig config;
+    config.record_audio = false;
+    EXPECT_EQ(MakeDiagnosticsStaticConfig(config).audio_queue_capacity, 0u);
+    config.record_audio = true;
+    EXPECT_EQ(MakeDiagnosticsStaticConfig(config).audio_queue_capacity, 1200u);
+    for (uint32_t tracks : {1u, 3u, 8u}) {
+        config.audio_track_plan.tracks.resize(tracks);
+        EXPECT_EQ(MakeDiagnosticsStaticConfig(config).audio_queue_capacity, tracks * 1200u);
+    }
 }
 
 TEST(PipelineDiagnostics, SessionGuardRejectsOlderGeneration) {
@@ -1447,11 +1567,11 @@ TEST(QueueSaturation, VideoQueueCountsRisingEdgeOnly) {
     PipelineDiagnosticsAggregator agg;
     agg.Reset(1, MakeConfig());
     // Default mux_queue_warn == 8.
-    agg.OnVideoQueueDepth(2);  // below
-    agg.OnVideoQueueDepth(10); // rising edge -> +1
-    agg.OnVideoQueueDepth(12); // stays saturated -> no new event
-    agg.OnVideoQueueDepth(3);  // drops below -> reset edge
-    agg.OnVideoQueueDepth(9);  // rising edge again -> +1
+    agg.OnMuxQueueDepth({2, 0, {}});  // below
+    agg.OnMuxQueueDepth({10, 0, {}}); // rising edge -> +1
+    agg.OnMuxQueueDepth({12, 0, {}}); // stays saturated -> no new event
+    agg.OnMuxQueueDepth({3, 0, {}});  // drops below -> reset edge
+    agg.OnMuxQueueDepth({9, 0, {}});  // rising edge again -> +1
     EXPECT_EQ(agg.SamplePerfWindow(At(0)).queue_saturation_events, 2u);
 }
 
@@ -1469,11 +1589,11 @@ TEST(QueueSaturation, AudioPremuxUsesCriticalRatioOfCapacity) {
 TEST(QueueSaturation, ResetClearsCounterAndEdgeState) {
     PipelineDiagnosticsAggregator agg;
     agg.Reset(1, MakeConfig());
-    agg.OnVideoQueueDepth(20); // +1, and leaves the edge latched high
+    agg.OnMuxQueueDepth({20, 0, {}}); // +1, and leaves the edge latched high
     EXPECT_EQ(agg.SamplePerfWindow(At(0)).queue_saturation_events, 1u);
     agg.Reset(2, MakeConfig());
     // After reset the latch is cleared, so the next high depth is a fresh edge.
-    agg.OnVideoQueueDepth(20); // +1
+    agg.OnMuxQueueDepth({20, 0, {}}); // +1
     EXPECT_EQ(agg.SamplePerfWindow(At(0)).queue_saturation_events, 1u);
 }
 
@@ -1563,9 +1683,6 @@ TEST(PipelineDiagnostics, EndpointInUseIsCarriedOnTheAudioSnapshot) {
     EXPECT_FALSE(s.audio.degraded_endpoint_in_use);
 }
 
-// GPU execution past the budget while the recorder's own submissions stay cheap
-// is the captured application's load, not the compositor's: a bottleneck of its
-// own, so the card does not blame the recorder's composition.
 TEST(PipelineDiagnostics, LateGpuExecutionWithoutOutputImpactStaysNeutral) {
     PipelineDiagnosticsAggregator agg;
     agg.Reset(1, MakeConfig());
@@ -1581,7 +1698,57 @@ TEST(PipelineDiagnostics, LateGpuExecutionWithoutOutputImpactStaysNeutral) {
         s = agg.BuildSnapshot(At(i * 1000 + 999), stats, DiagnosticsLifecycle::Recording, 2.0 + i);
     }
     EXPECT_EQ(s.bottleneck, PipelineBottleneck::None) << s.bottleneck_reason;
-    EXPECT_GT(s.compositor.gpu_exec_p99_ms, 16.7);
+    EXPECT_FALSE(s.compositor.gpu_exec_p99_ms.has_value());
+    EXPECT_EQ(agg.SamplePerfWindow(At(5999)).composition_gpu.p99_ms, 30.0);
+}
+
+TEST(PipelineDiagnostics, IndependentGpuPassPercentilesDoNotIdentifyAGpuBottleneck) {
+    PipelineDiagnosticsAggregator agg;
+    agg.Reset(1, MakeConfig());
+    auto stats = MakeStats();
+    stats.encoded_video_packets = 1;
+
+    for (int i = 0; i < 6; ++i) {
+        for (int frame = 0; frame < 20; ++frame) {
+            const auto now = At(i * 1000 + frame * 50);
+            agg.OnCompositionGpuTime(now, frame % 2 == 0 ? 12.0 : 0.0);
+            agg.OnHdrTonemapGpuTime(now, frame % 2 == 0 ? 0.0 : 12.0);
+        }
+        agg.OnFrameDroppedProcessingFailure();
+        const auto now = At(i * 1000 + 999);
+        const auto snapshot = agg.BuildSnapshot(now, stats, DiagnosticsLifecycle::Recording, 2.0 + i);
+        EXPECT_FALSE(snapshot.compositor.gpu_exec_p99_ms.has_value());
+        EXPECT_NE(snapshot.bottleneck, PipelineBottleneck::Gpu);
+        const auto stages = agg.SamplePerfWindow(now);
+        EXPECT_DOUBLE_EQ(stages.composition_gpu.p99_ms, 12.0);
+        EXPECT_DOUBLE_EQ(stages.hdr_tonemap_gpu.p99_ms, 12.0);
+    }
+}
+
+TEST(PipelineDiagnostics, DurationSkewComparesAlignedTracksInLiveAndTerminalSnapshots) {
+    PipelineDiagnosticsAggregator agg;
+    agg.Reset(1, MakeConfig());
+    auto stats = MakeStats();
+    stats.video_duration_ns = 800'000'000;
+    stats.audio_duration_ns = 1'200'000'000;
+    stats.aligned_audio_duration_ns[0] = 1'000'000'000;
+    const auto no_video = agg.BuildSnapshot(At(0), stats, DiagnosticsLifecycle::Recording, 1.0);
+    EXPECT_EQ(no_video.duration_skew_availability, MetricAvailability::Unavailable);
+
+    stats.mux_video_progress_ns = 1'000'000'000;
+    stats.aligned_audio_duration_ns[0] = 0;
+    const auto no_audio = agg.BuildSnapshot(At(50), stats, DiagnosticsLifecycle::Recording, 1.05);
+    EXPECT_EQ(no_audio.duration_skew_availability, MetricAvailability::Unavailable);
+
+    stats.aligned_audio_duration_ns[0] = 1'000'000'000;
+    const auto aligned = agg.BuildSnapshot(At(100), stats, DiagnosticsLifecycle::Recording, 1.1);
+    EXPECT_EQ(aligned.duration_skew_availability, MetricAvailability::Available);
+    EXPECT_DOUBLE_EQ(aligned.duration_skew_ms, 0.0);
+
+    stats.aligned_audio_duration_ns[2] = 990'000'000;
+    const auto completed = agg.BuildSnapshot(At(150), stats, DiagnosticsLifecycle::Completed, 1.2);
+    EXPECT_EQ(completed.duration_skew_availability, MetricAvailability::Available);
+    EXPECT_DOUBLE_EQ(completed.duration_skew_ms, 10.0);
 }
 
 TEST(PacingOutcomeContract, UnselectedRingFramesAreNotRecordingLoss) {
@@ -1662,4 +1829,30 @@ TEST(PipelineDiagnostics, MaterialWriteAndDurabilityTimingRemainSeparate) {
     EXPECT_DOUBLE_EQ(s.disk.durability_flush_total_ms, 100.0);
     EXPECT_EQ(s.disk.durability_flush_failures, 1u);
     EXPECT_EQ(s.disk.write_failures, 0u);
+}
+
+TEST(PipelineDiagnosticsAggregator, VisualHistoryAvailabilityStartsWithTheFirstSampleAndResetsPerSession) {
+    PipelineDiagnosticsAggregator agg;
+    agg.Reset(1, MakeConfig());
+    EXPECT_FALSE(agg.BuildSnapshot(At(0), MakeStats(), DiagnosticsLifecycle::Recording, 0).visual_sampler);
+
+    agg.OnVisualHistorySample(false, false);
+    const auto measured_zero = agg.BuildSnapshot(At(0), MakeStats(), DiagnosticsLifecycle::Recording, 0);
+    ASSERT_TRUE(measured_zero.visual_sampler);
+    EXPECT_EQ(measured_zero.visual_sampler->history_samples, 1U);
+    EXPECT_EQ(measured_zero.visual_sampler->history_busy_reads, 0U);
+    EXPECT_EQ(measured_zero.visual_sampler->history_missing_reads, 0U);
+
+    agg.OnVisualHistorySample(true, false);
+    agg.OnVisualHistorySample(false, true);
+    const auto failures = agg.BuildSnapshot(At(1), MakeStats(), DiagnosticsLifecycle::Recording, 1);
+    ASSERT_TRUE(failures.visual_sampler);
+    EXPECT_EQ(failures.visual_sampler->history_samples, 3U);
+    EXPECT_EQ(failures.visual_sampler->history_busy_reads, 1U);
+    EXPECT_EQ(failures.visual_sampler->history_missing_reads, 1U);
+    EXPECT_FALSE(failures.visual_runtime);
+    EXPECT_FALSE(failures.visual_sources);
+
+    agg.Reset(2, MakeConfig());
+    EXPECT_FALSE(agg.BuildSnapshot(At(2), MakeStats(), DiagnosticsLifecycle::Recording, 0).visual_sampler);
 }

@@ -1,5 +1,12 @@
 #include "QuickApplication.h"
 
+#include "CaptureExclusion.h"
+#include "EditThumbnailImageProvider.h"
+#include "extensions/BuiltinVisualSettings.h"
+#include "models/VisualSceneEdits.h"
+
+#include <QScopedValueRollback>
+
 #include "services/SystemAppearance.h"
 
 #include "NativeMenuAppearance.h"
@@ -8,19 +15,22 @@
 
 #include "services/DisplayIdentityEnumerator.h"
 #include "services/DisplayIdentityResolver.h"
-#include "services/ElevatedRelaunch.h"
 #include "services/RecordingCoordinator.h"
 #include "services/TargetDisplayFacts.h"
 #include "services/UpdateService.h"
+#include "settings/ConfigPaths.h"
 
+#include "EditTrackLayoutModel.h"
 #include "diagnostics/AppLog.h"
 #include "diagnostics/ConfigSummary.h"
 #include "diagnostics/CrashSessionContext.h"
 #include "diagnostics/ElevationProvider.h"
 #include "diagnostics/FixActionDispatcher.h"
+#include "diagnostics/PresentProvider.h"
 #include "diagnostics/PresentSnapshotOverlay.h"
 #include "diagnostics/StartupClock.h"
 #include "models/AudioMeterScale.h"
+#include "models/AudioRoutingMigration.h"
 #include "models/CompletedRecording.h"
 #include "models/EditContextFactory.h"
 #include "models/FrameRateLimits.h"
@@ -32,19 +42,24 @@
 #include "ui/theme/ExoSnapMetrics.h"
 #include "visual_tests/CanonicalMachine.h"
 #include "visual_tests/DiagnosticsLiveScenario.h"
+#include "visual_tests/EditVisualMedia.h"
+#include "visual_tests/EditVisualStateNames.h"
 #include "visual_tests/RecordVisualStateNames.h"
 
 #include "ExoSnapBuildInfo.h"
 
 #include <QCoreApplication>
+#include <QCryptographicHash>
 #include <QDateTime>
 #include <QDesktopServices>
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
+#include <QFontDatabase>
 #include <QGuiApplication>
 #include <QIcon>
 #include <QMetaObject>
+#include <QPainter>
 #include <QPixmap>
 #include <QPointer>
 #include <QProcess>
@@ -58,9 +73,11 @@
 // replacement is post-1.0 work with no product benefit.
 #include <QSystemTrayIcon>
 #include <QThread>
+#include <QTimer>
 #include <QVariant>
 #include <QVariantMap>
 
+#include <update/distribution_context.h>
 #include <update/install_mode_detector.h>
 // The private message the staged updater posts to ask this process to close for
 // the swap. One header, both sides -- a second copy of the number would compile
@@ -71,11 +88,13 @@
 #include <capability/capability_builder.h>
 #include <capability/codec_selection.h>
 #include <capability/encoder_device_resolver.h>
+#include <capability/nvenc_tuning_policy.h>
 #include <capability/support_level.h>
 #include <exosnap/engine/dxgi_od_capture_src.h>
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <exception>
 #include <iterator>
@@ -137,9 +156,9 @@ namespace {
     return icon;
 }
 
-models::AboutInfo buildAboutInfo(const PersistedAppSettings& settings) {
-    const bool is_scoop = UpdateService::IsScoopManagedInstall(QCoreApplication::applicationDirPath());
-    return models::BuildAboutInfo(settings.update_channel, exosnap::update::DetectInstallMode(), is_scoop);
+models::AboutInfo buildAboutInfo(const PersistedAppSettings& settings,
+                                 exosnap::update::DistributionContext distribution) {
+    return models::BuildAboutInfo(settings.update_channel, distribution);
 }
 
 // Labels come from ui/CodecLabels.h -- the documented single source of truth for
@@ -161,6 +180,47 @@ QString formatLabel(const RecordingPresetConfig& config, engine::FrameSize sourc
                                : QStringLiteral("VFR");
     return dimensions + codec + QStringLiteral(" · ") + timing +
            (config.output.hdr_mode == engine::HdrMode::Hdr10 ? QStringLiteral(" · HDR10") : QString());
+}
+
+std::pair<engine::VisualSourceId, engine::SceneItemId>
+VisualPilotTarget(const VisualSceneConfig& scene, std::string_view type_id, const CapabilityRegistry& registry,
+                  std::pair<engine::VisualSourceId, engine::SceneItemId> preferred = {}) {
+    const auto* type = registry.FindVisualSource(type_id);
+    if (!type)
+        return {};
+    std::pair<engine::VisualSourceId, engine::SceneItemId> first;
+    for (const auto& item : scene.items) {
+        const auto source = std::ranges::find_if(scene.sources, [&](const auto& candidate) {
+            return candidate.id == item.source && candidate.type_id == type_id &&
+                   candidate.settings_version == type->settings_version;
+        });
+        if (source != scene.sources.end()) {
+            const auto target = std::pair{source->id, item.id};
+            if (target == preferred)
+                return target;
+            if (first.first == engine::VisualSourceId{})
+                first = target;
+        }
+    }
+    if (first.first != engine::VisualSourceId{})
+        return first;
+    // A source whose last item was removed stays addressable without an item, so enabling it again restores one.
+    const auto orphan = std::ranges::find_if(scene.sources, [&](const auto& candidate) {
+        return candidate.type_id == type_id && candidate.settings_version == type->settings_version;
+    });
+    return orphan == scene.sources.end() ? first : std::pair{orphan->id, engine::SceneItemId{}};
+}
+
+ChoiceSnapshot RetainVisualChoice(ChoiceSnapshot choices, const std::string& selected) {
+    if (!selected.empty() &&
+        std::ranges::none_of(choices.choices, [&](const auto& choice) { return choice.id == selected; })) {
+        choices.choices.push_back(
+            {selected,
+             {"", selected},
+             false,
+             LocalizedText{"", QCoreApplication::translate("QuickApplication", "Unavailable").toStdString()}});
+    }
+    return choices;
 }
 
 // Harness-only, env-configured (never input synthesis): three readings in dBFS,
@@ -364,11 +424,11 @@ std::optional<std::vector<exosnap::engine::CaptureTarget>> HarnessCaptureTargets
 } // namespace
 
 QuickApplication::QuickApplication()
-    : settings_(settings_store_.Load()), recovery_service_(recovery_manifest_store_),
-      about_view_model_(buildAboutInfo(settings_)), record_view_model_adapter_(&record_view_model_),
-      overlay_adapter_(&record_view_model_), recording_coordinator_(std::make_unique<RecordingCoordinator>()),
-      webcam_frame_provider_(new RecordWebcamFrameProvider), target_still_provider_(new CaptureTargetStillProvider),
-      edit_tile_provider_(new EditTimelineTileProvider) {
+    : settings_(settings_store_.Load()), distribution_(exosnap::update::DetectDistributionContext()),
+      recovery_service_(recovery_manifest_store_), about_view_model_(buildAboutInfo(settings_, distribution_)),
+      record_view_model_adapter_(&record_view_model_), overlay_adapter_(&record_view_model_),
+      recording_coordinator_(std::make_unique<RecordingCoordinator>()),
+      target_still_provider_(new CaptureTargetStillProvider), edit_tile_provider_(new EditTimelineTileProvider) {
     // QCR-201. Latched here for the same reason preset_store_repaired_ is: the
     // load runs in the constructor, long before initializeNotifications() exists
     // to report it. The write block itself needs no latch — it follows from
@@ -380,6 +440,20 @@ QuickApplication::QuickApplication()
     preset_registry_.LoadState(persisted.user_presets,
                                persisted.selected_id.empty() ? std::string(kDefaultPresetId) : persisted.selected_id);
     live_config_ = persisted.live.has_value() ? SanitizePresetConfig(*persisted.live) : MakeDefaultPreset().config;
+    const QString visual_output = qEnvironmentVariable("EXOSNAP_OUTPUT_DIR");
+    if (CaptureExclusion::RenderOnlyPreviewAllowed(QGuiApplication::platformName(), QCoreApplication::arguments()) &&
+        !qEnvironmentVariable("EXOSNAP_CONFIG_DIR").isEmpty() && !visual_output.isEmpty() &&
+        QDir(visual_output).exists()) {
+        // Settings validation reads the configured path, while recording uses the
+        // runtime override. Both must validate the same real isolated fixture.
+        live_config_.output.output_folder = RecordingCoordinator::EffectiveOutputFolderFor(live_config_.output);
+    }
+    if (persisted.read_only) {
+        live_config_.audio_read_only = true;
+        live_config_.visual_read_only = true;
+        live_config_.visual_validation_error = persisted.validation_error;
+        live_config_.audio_validation_error = "The preset store uses an unsupported configuration version.";
+    }
     seed_video_codec_from_capabilities_ = !persisted.live.has_value();
     // Latched rather than raised here: the notification manager is not wired up
     // until initializeNotifications(). Silently repairing a user's saved
@@ -470,6 +544,12 @@ class QuickConsoleDisplayStateFilter final : public QAbstractNativeEventFilter {
 } // namespace
 
 QuickApplication::~QuickApplication() {
+    privileged_diagnostics_.Stop();
+    shutting_down_visual_sources_ = true;
+    settings_adapter_.setWebcamSourceStatus(std::nullopt);
+    edit_export_adapter_.cancelAndWait();
+    recording_review_adapter_.close();
+    recording_review_adapter_.player()->setSession(nullptr);
     if (console_display_notify_ != nullptr) {
         UnregisterPowerSettingNotification(static_cast<HPOWERNOTIFY>(console_display_notify_));
         console_display_notify_ = nullptr;
@@ -483,9 +563,7 @@ QuickApplication::~QuickApplication() {
     // FIRST, before anything else can be freed. QCoreApplication holds a raw
     // pointer to this filter, and the destruction order here is the wrong way
     // round: QGuiApplication in main() outlives QuickApplication, so a Win32
-    // message dispatched during Qt's own teardown -- or by the ShellExecuteEx in
-    // ProductionBootstrap's pending elevated relaunch, which pumps -- would reach
-    // a freed filter. Same shape QuickWindowChrome::detach() already uses.
+    // message dispatched during Qt teardown would reach a freed filter.
     if (hotkey_event_filter_)
         QCoreApplication::instance()->removeNativeEventFilter(hotkey_event_filter_.get());
     if (updater_handoff_filter_)
@@ -504,13 +582,21 @@ QuickApplication::~QuickApplication() {
     // and the coordinator is destroyed before record_preview_adapter_ -- so the
     // join has to happen here, not in the adapter's own destructor.
     record_preview_adapter_.waitForPendingReadyFrames();
-    // Stop the camera before dropping the callback. This is no longer a safety
-    // requirement -- WebcamService publishes its registration as an immutable
-    // snapshot, so clearing it can no longer destroy a closure a live reader is
-    // holding -- but it stays the right order: a camera nobody listens to has no
-    // reason to keep running for the rest of teardown.
-    recording_coordinator_->SetWebcamPreviewActive(false);
+    QObject::disconnect(&webcam_preview_feed_, nullptr, nullptr, nullptr);
     recording_coordinator_->SetWebcamFrameCallback({});
+    recording_coordinator_->SetVisualOverlayAcknowledgement({});
+    recording_coordinator_->SetVisualRuntime(visual_runtime_, {});
+    if (visual_sources_)
+        visual_sources_->RequestShutdown();
+    recording_coordinator_->WaitForVisualControl();
+    gamepad_overlay_.WaitForVisualControl();
+    webcam_preview_feed_.setFrame({});
+    if (visual_runtime_ && settings_visual_consumer_ != 0)
+        visual_runtime_->UnregisterConsumer(settings_visual_consumer_);
+    if (visual_sources_) {
+        visual_sources_->CollectRetired();
+        visual_sources_.reset();
+    }
     if (webcam_overlay_persist_timer_.isActive())
         persistLiveConfig();
     // A plain close never reaches closeApproved -- ShellAdapter::requestClose
@@ -519,8 +605,6 @@ QuickApplication::~QuickApplication() {
     // window, and is therefore safe after the engine is gone.
     if (window_geometry_)
         window_geometry_->flush();
-    if (!webcam_provider_registered_)
-        delete webcam_frame_provider_;
     // Stopped before the provider it feeds is destroyed: the worker emits into
     // this object, and a queued emission from a joined thread is one that never
     // arrives rather than one that arrives late.
@@ -539,30 +623,40 @@ void QuickApplication::applyShowNotifications() {
     notifications_adapter_.applyShowNotifications(settings_.show_notifications);
 }
 
-void QuickApplication::applyDpcLatencyGate() {
-    // The kernel DPC/ISR session is its own privilege boundary: opening it means
-    // a system trace, which needs elevation and is NOT implied by the present
-    // opt-in (or by a token that happens to hold the present trace right). It is
-    // applied here so the gate is one place, and a refused or absent DPC reading
-    // leaves every other diagnostic source untouched.
-    const bool elevated = elevation_provider_.IsElevated();
-    const bool gate_open = in_depth_diagnostics_ && elevated;
-    // Start() is itself idempotent (it returns true for an already-open session), and
-    // this runs on the startup path plus on an actual opt-in change, never per refresh.
-    // Stop() likewise releases the session and, with it, the reading.
-    bool started = false;
-    if (gate_open) {
-        started = dpc_provider_.Start();
+void QuickApplication::setPrivilegedDiagnostics(bool enabled) {
+    if (enabled) {
+        if (!settings_.ask_admin_for_diagnostics || !in_depth_diagnostics_ || !present_provider_)
+            return;
+        privileged_diagnostics_.Start(present_provider_->openResult() ==
+                                          diagnostics::PresentTraceOpenResult::AccessDenied,
+                                      elevation_provider_.IsElevated());
     } else {
-        dpc_provider_.Stop();
+        privileged_diagnostics_.Stop();
     }
-    // Logged in both directions, and it is the only way to tell the three states apart
-    // from the outside: gate closed (nothing opened), gate open but the session refused
-    // (ETW said no), gate open and measuring.
-    diagnostics::AppLog::info(QStringLiteral("dpc"), QStringLiteral("kernel trace optIn=%1 elevated=%2 started=%3")
-                                                         .arg(in_depth_diagnostics_ ? 1 : 0)
-                                                         .arg(elevated ? 1 : 0)
-                                                         .arg(started ? 1 : 0));
+    privileged_diagnostics_timer_.start();
+    refreshPrivilegedDiagnostics();
+}
+
+void QuickApplication::refreshPrivilegedDiagnostics() {
+    using diagnostics::PrivilegedDiagnosticsState;
+    const auto state = privileged_diagnostics_.Status();
+    diagnostics_adapter_.setPrivilegedDiagnosticsState(state, privileged_diagnostics_.KernelTraceOpen());
+    if (state == PrivilegedDiagnosticsState::Running && present_provider_ && !using_privileged_present_) {
+        if (auto backend = privileged_diagnostics_.MakePresentBackend()) {
+            using_privileged_present_ = present_provider_->AttachPrivilegedBackend(std::move(backend));
+            if (using_privileged_present_)
+                updatePresentAttribution(present_target_pid_, /*force=*/true);
+        }
+    } else if (state != PrivilegedDiagnosticsState::Running && using_privileged_present_) {
+        using_privileged_present_ = false;
+        present_provider_->SetOptIn(false);
+        present_provider_->SetOptIn(in_depth_diagnostics_);
+        diagnostics_adapter_.setPresentSample(std::nullopt);
+        diagnostics_adapter_.setPresentProviderState(present_provider_->state());
+    }
+    if (state != PrivilegedDiagnosticsState::Starting && state != PrivilegedDiagnosticsState::Running &&
+        state != PrivilegedDiagnosticsState::Stopping)
+        privileged_diagnostics_timer_.stop();
 }
 
 void QuickApplication::applyCrashReportPolicy() {
@@ -597,7 +691,8 @@ void QuickApplication::initializeCrashSession() {
     // BeginSession overwrites the sidecar with this session's marker. Honest
     // crash detection is "the previous session never marked a clean exit", which
     // works even in the OFF/stub build with no Crashpad behind it.
-    crash_dir_ = crash_capture::ResolveCrashDir();
+    const auto persistence_root = QDir::toNativeSeparators(settings::ResolvePersistenceOverride());
+    crash_dir_ = crash_capture::ResolveCrashDir(persistence_root.toStdString());
     if (crash_dir_.empty()) {
         diagnostics::AppLog::warning(QStringLiteral("crash"),
                                      QStringLiteral("Crash dir unavailable — session tracking disabled"));
@@ -645,15 +740,6 @@ void QuickApplication::initializeRecordWorkflow() {
     meter_update_timer_.setSingleShot(true);
     meter_update_timer_.setInterval(33);
     QObject::connect(&meter_update_timer_, &QTimer::timeout, &record_view_model_adapter_, [this]() { updateMeters(); });
-    webcam_frame_delivery_timer_.setSingleShot(true);
-    webcam_frame_delivery_timer_.setInterval(33);
-    QObject::connect(&webcam_frame_delivery_timer_, &QTimer::timeout, &record_view_model_adapter_, [this]() {
-        if (!record_view_model_adapter_.active())
-            return;
-        ++webcam_frame_revision_;
-        record_view_model_adapter_.setWebcamFrameSource(
-            QStringLiteral("image://record-webcam/frame?revision=%1").arg(webcam_frame_revision_));
-    });
     webcam_overlay_persist_timer_.setSingleShot(true);
     webcam_overlay_persist_timer_.setInterval(250);
     QObject::connect(&webcam_overlay_persist_timer_, &QTimer::timeout, &record_view_model_adapter_,
@@ -684,6 +770,8 @@ void QuickApplication::initializeRecordWorkflow() {
     });
 
     recording_coordinator_->SetRecoveryManifestStore(&recovery_manifest_store_);
+    initializeVisualSources();
+
     recording_coordinator_->SetOutputSettings(live_config_.output);
     recording_coordinator_->SetVideoSettings(live_config_.video);
     recording_coordinator_->SetWebcamSettings(webcamSettingsForCapture());
@@ -696,14 +784,37 @@ void QuickApplication::initializeRecordWorkflow() {
         ReadyFrameComposition composition;
         composition.normalized_source_rect = record_view_model_adapter_.normalizedSourceRect();
         composition.video = live_config_.video;
-        composition.webcam = webcamSettingsForCapture();
-        if (webcam_frame_provider_ != nullptr)
-            composition.webcam_frame = webcam_frame_provider_->latestFrame();
+        composition.visual_runtime = visual_runtime_;
+        if (accepted_visual_scene_ && visual_sources_) {
+            for (const auto& source : accepted_visual_scene_->sources) {
+                if (!source.enabled || source.type_id != "org.exosnap.gamepad/controller" ||
+                    std::ranges::none_of(accepted_visual_scene_->items, [&](const auto& item) {
+                        return item.source == source.id && item.properties.output_visible;
+                    }))
+                    continue;
+                const auto settings = ProjectGamepadSettings(source.settings);
+                if (!settings.succeeded() || settings.value()->view == GamepadView::TwoDimensional)
+                    continue;
+                const auto address = visual_sources_->CurrentAddress(source.id);
+                const auto status = address ? visual_sources_->Status(*address) : std::nullopt;
+                if (!status || status->token.address != *address) {
+                    callback(
+                        false, 0, 0, {},
+                        QCoreApplication::translate("QuickApplication", "The requested 3D source is unavailable."));
+                    return;
+                }
+                composition.required_gpu_tokens.push_back(status->token);
+            }
+        }
         record_preview_adapter_.requestReadyFrame(std::move(composition), std::move(callback));
     });
     wireRecordCommands();
 
     recording_coordinator_->SetStateChangedCallback([this](UiRecordingState state) {
+        if (update_check_deferred_ && (state == UiRecordingState::Ready || state == UiRecordingState::Completed)) {
+            update_check_deferred_ = false;
+            triggerUpdateCheck(false);
+        }
         // Cleared on the way out of Saving, and on the way in: a fraction left
         // over from the previous recording would show as that recording's
         // progress for as long as the next remux takes to report.
@@ -731,11 +842,17 @@ void QuickApplication::initializeRecordWorkflow() {
         // only what the capture is supposed to show.
         if (!visualScenarioLatched())
             record_view_model_.SetState(state);
+        // Preview teardown also publishes presentation changes after a result opens Review.
+        // Only a recording lifecycle transition may retire that completed result.
+        if (record_view_model_adapter_.recording() || record_view_model_adapter_.preparing() ||
+            record_view_model_adapter_.finalizing())
+            recording_review_adapter_.close();
         record_view_model_.capability_status_text = recording_coordinator_->CapabilityStatusText();
         if (state == UiRecordingState::Blocked) {
             QString reason = QString::fromStdWString(record_view_model_.capability_status_text);
             if (reason.isEmpty())
-                reason = QStringLiteral("Recording is blocked by the current system configuration.");
+                reason = QCoreApplication::translate("QuickApplication",
+                                                     "Recording is blocked by the current system configuration.");
             // Raised once per blocked transition, not re-raised while the state
             // holds: the blocker is a standing condition and a toast per state
             // synchronisation would be a stream of the same sentence.
@@ -743,7 +860,7 @@ void QuickApplication::initializeRecordWorkflow() {
                 blocked_page_notice_ = reason;
                 notifications::NotificationEvent event;
                 event.type = notifications::NotificationType::CaptureActionFailed;
-                event.title = QStringLiteral("Recording is blocked");
+                event.title = QCoreApplication::translate("QuickApplication", "Recording is blocked");
                 event.body = reason;
                 // The blocker's own detail lives on the Diagnostics page, which is
                 // where the removed page notice used to send the user.
@@ -757,6 +874,7 @@ void QuickApplication::initializeRecordWorkflow() {
         // post-flight numbers. They feed the Edit surface's report badge, so
         // carrying them over would attribute one recording's drops to the next.
         if (state == UiRecordingState::Recording && previous != UiRecordingState::Paused) {
+            pending_edit_master_.reset();
             peak_av_drift_ms_ = 0.0;
             av_drift_ever_available_ = false;
             last_completed_snapshot_ = {};
@@ -806,6 +924,13 @@ void QuickApplication::initializeRecordWorkflow() {
             countdown_progress_ = 0.0;
         }
         updateMeterServices();
+        uint8_t demand = visual_demand_;
+        const auto recording = static_cast<uint8_t>(VisualConsumer::Recording);
+        if (recording_coordinator_->VisualSessionOwnsDevice())
+            demand |= recording;
+        else
+            demand &= static_cast<uint8_t>(~recording);
+        updateVisualSources(demand);
         synchronizeRecordState();
         if (!locksCaptureTargets(state) && capture_target_refresh_pending_) {
             capture_target_refresh_pending_ = false;
@@ -820,21 +945,62 @@ void QuickApplication::initializeRecordWorkflow() {
     });
     recording_coordinator_->SetDiagnosticsCallback(
         [this](const exosnap::engine::RecordingDiagnosticsSnapshot& measured) {
-            // The engine measures no presentation, so the present
-            // fields arrive Unavailable on every snapshot; the elevation- and opt-in-gated
-            // ETW consumer is the only producer and it lives here. Overlaying ONCE at the
-            // single fan-out point is what makes the Diagnostics surface, the
-            // capture-stall classifier's exclusive-fullscreen refinement and
-            // `pipeline.snapshot` answer from the same measurement instead of three.
-            //
-            // This runs on the GUI thread (PostDiagnostics queues it onto the application
-            // object), which is the thread PresentMonEtwSession::Latest() requires.
             exosnap::engine::RecordingDiagnosticsSnapshot snapshot = measured;
+            if (visual_sources_ && accepted_visual_scene_) {
+                auto& rows = snapshot.visual_sources.emplace();
+                rows.reserve(accepted_visual_scene_->sources.size());
+                for (const auto& source : accepted_visual_scene_->sources) {
+                    engine::VisualSourceDiagnostics row;
+                    row.source_id = engine::ToUuid(source.id);
+                    row.type_id = source.type_id;
+                    for (const auto& item : accepted_visual_scene_->items) {
+                        if (item.source == source.id)
+                            row.item_ids.push_back(engine::ToUuid(item.id));
+                    }
+                    if (const auto address = visual_sources_->CurrentAddress(source.id)) {
+                        row.runtime_generation = address->runtime.value;
+                        if (const auto status = visual_sources_->Status(*address);
+                            status && status->token.address == *address) {
+                            row.request_revision = status->token.request.value;
+                            row.native_gamepad = gamepad_overlay_.NativeDiagnostics(status->token);
+                            switch (status->phase) {
+                            case SourcePhase::Dormant:
+                                row.provider_phase = "dormant";
+                                break;
+                            case SourcePhase::Preparing:
+                                row.provider_phase = "preparing";
+                                break;
+                            case SourcePhase::Ready:
+                                row.provider_phase = "ready";
+                                break;
+                            case SourcePhase::Waiting:
+                                row.provider_phase = "waiting";
+                                break;
+                            case SourcePhase::Failed:
+                                row.provider_phase = "failed";
+                                break;
+                            case SourcePhase::Stopping:
+                                row.provider_phase = "stopping";
+                                break;
+                            }
+                            if (status->reason)
+                                row.provider_error_code = static_cast<uint32_t>(status->reason->code);
+                        }
+                    }
+                    rows.push_back(std::move(row));
+                }
+            }
             if (present_provider_ != nullptr) {
-                const diagnostics::PresentSample sample = present_provider_->Sample();
-                diagnostics::ApplyPresentSample(snapshot.capture, sample);
-                diagnostics_adapter_.setPresentSample(
-                    sample.available ? std::optional<diagnostics::PresentSample>(sample) : std::nullopt);
+                if (in_depth_diagnostics_ &&
+                    (snapshot.capture.source_type == exosnap::engine::CaptureSourceType::Display ||
+                     snapshot.capture.source_type == exosnap::engine::CaptureSourceType::Region) &&
+                    diagnostics::CaptureProgressExpected(snapshot.lifecycle))
+                    updatePresentAttribution(presentTargetPidForSelection(), /*force=*/false);
+                std::optional<diagnostics::PresentSample> sample = present_provider_->Sample();
+                // Apply the current source evidence before publishing the snapshot or classifying a stall.
+                diagnostics::ApplyPresentSample(snapshot.capture, sample, present_target_pid_,
+                                                std::chrono::steady_clock::now());
+                diagnostics_adapter_.setPresentSample(sample->available ? std::move(sample) : std::nullopt);
                 diagnostics_adapter_.setPresentProviderState(present_provider_->state());
             }
             record_view_model_.av_drift_available =
@@ -874,7 +1040,61 @@ void QuickApplication::initializeRecordWorkflow() {
                      [this, sink = recording_coordinator_->FrozenLedgerSink()]() {
                          sink->Set(diagnostics_adapter_.frozenLedger(), diagnostics_adapter_.compensatedConditions());
                      });
+    recording_coordinator_->SetClipJobsChangedCallback([this] {
+        const auto jobs = recording_coordinator_->RecordingClipSnapshots();
+        recording_clip_adapter_.setJobs(jobs);
+        diagnostics_adapter_.setClipResources(
+            recording_clip_adapter_.diagnosticResources(recording_coordinator_->RecordingStorageReserveBytes()));
+        for (const auto& job : jobs)
+            if (job.phase == RecordingClipPhase::Completed && job.asset_id && job.completed &&
+                published_clip_assets_.insert(*job.asset_id).second)
+                record_view_model_.AddToRecentRecordings(*job.completed);
+        record_view_model_adapter_.synchronize();
+    });
+    QObject::connect(&recording_clip_adapter_, &RecordingClipAdapter::planRequested, &recording_clip_adapter_,
+                     [this](int64_t seconds) {
+                         const auto requested = recording_coordinator_->RequestRecordingClip(seconds);
+                         if (!requested.succeeded()) {
+                             notifications::NotificationEvent event;
+                             event.type = notifications::NotificationType::CaptureActionFailed;
+                             event.title = QCoreApplication::translate("QuickApplication", "Clip unavailable");
+                             event.body =
+                                 requested.error()->code == engine::EngineErrorCode::ProductCapabilityUnavailable
+                                     ? recording_clip_adapter_.unavailableReason()
+                                     : QString::fromStdString(requested.error()->context);
+                             notifications_adapter_.manager().Enqueue(std::move(event));
+                         }
+                     });
+    QObject::connect(
+        &recording_clip_adapter_, &RecordingClipAdapter::confirmRequested, &recording_clip_adapter_,
+        [this](engine::JobId job, uint64_t generation) {
+            const auto snapshots = recording_coordinator_->RecordingClipSnapshots();
+            const auto requested = std::find_if(snapshots.begin(), snapshots.end(), [&](const auto& snapshot) {
+                return snapshot.job_id == job && snapshot.generation == generation;
+            });
+            if (requested != snapshots.end() && recording_coordinator_->ConfirmRecordingClip(job, generation))
+                recording_clip_adapter_.acceptConfirmedDuration(requested->requested_duration_seconds);
+        });
+    QObject::connect(&recording_clip_adapter_, &RecordingClipAdapter::cancelRequested, &recording_clip_adapter_,
+                     [this](engine::JobId job, uint64_t generation) {
+                         (void)recording_coordinator_->CancelRecordingClip(job, generation);
+                     });
+    QObject::connect(&recording_clip_adapter_, &RecordingClipAdapter::openCompletedRequested, &recording_clip_adapter_,
+                     [this](engine::MediaId asset) {
+                         const auto jobs = recording_coordinator_->RecordingClipSnapshots();
+                         const auto completed = std::find_if(jobs.begin(), jobs.end(), [&](const auto& job) {
+                             return job.phase == RecordingClipPhase::Completed && job.asset_id == asset &&
+                                    job.completed && job.completed->succeeded;
+                         });
+                         if (completed == jobs.end() || !QFileInfo::exists(completed->completed->file_path))
+                             return;
+                         pending_master_editor_lease_.reset();
+                         edit_session_adapter_.setEditContext(MakeEditContextForCurrentSession(
+                             *completed->completed, completed->completed->file_path, 0.0, false, {}));
+                     });
     recording_coordinator_->SetResultReadyCallback([this](const UiRecordingResult& result) {
+        pending_edit_master_.reset();
+        edit_session_adapter_.setDeliveryPending(false);
         record_view_model_.SetResult(result);
         diagnostics_adapter_.setLastSession(result);
         // Only a failure earns a page banner. A SUCCESSFUL stop used to add a
@@ -905,12 +1125,19 @@ void QuickApplication::initializeRecordWorkflow() {
             // capture can send anything, so only there is the action offered.
             presentRecordingFailure(*failure, crash_capture::IsActive());
         }
-        // "Open editor when finished" (PersistedAppSettings): the overlay opening
-        // by itself IS the post-recording feedback. The Widgets shell drove this
-        // off its SAVED chrome transition; here the result callback is the same
-        // edge, and openEditorForCurrentRecording() re-checks every gate.
-        if (result.succeeded && settings_.open_editor_when_finished)
-            openEditorForCurrentRecording();
+    });
+    QObject::connect(&record_view_model_adapter_, &RecordViewModelAdapter::editMasterRequested,
+                     &record_view_model_adapter_, [this] { openEditorForCurrentRecording(); });
+    recording_coordinator_->SetEditMasterReadyCallback(
+        [this, alive = QPointer<RecordViewModelAdapter>(&record_view_model_adapter_)](const EditContext& context) {
+            if (!alive)
+                return;
+            pending_edit_master_ = context;
+            synchronizeRecordState();
+        });
+    QObject::connect(&edit_session_adapter_, &EditSessionAdapter::openChanged, &record_view_model_adapter_, [this] {
+        if (!edit_session_adapter_.open())
+            pending_master_editor_lease_.reset();
     });
     // A toast, not the page notice. The banner above the Preview Surface is for
     // UNRESOLVED conditions; a frame that has been written is a confirmation, and
@@ -925,7 +1152,7 @@ void QuickApplication::initializeRecordWorkflow() {
         notifications::NotificationEvent event;
         if (success) {
             event.type = notifications::NotificationType::FrameCaptured;
-            event.title = QStringLiteral("Frame saved");
+            event.title = QCoreApplication::translate("QuickApplication", "Frame saved");
             // The file name, never the path: a toast carrying a full path grows
             // as wide as the deepest folder the user happens to record into.
             event.body = QFileInfo(path).fileName();
@@ -933,8 +1160,10 @@ void QuickApplication::initializeRecordWorkflow() {
             event.action_payload = path;
         } else {
             event.type = notifications::NotificationType::CaptureActionFailed;
-            event.title = QStringLiteral("Frame capture failed");
-            event.body = error.isEmpty() ? QStringLiteral("The frame could not be written.") : error;
+            event.title = QCoreApplication::translate("QuickApplication", "Frame capture failed");
+            event.body = error.isEmpty()
+                             ? QCoreApplication::translate("QuickApplication", "The frame could not be written.")
+                             : error;
         }
         notifications_adapter_.manager().Enqueue(std::move(event));
     });
@@ -944,8 +1173,10 @@ void QuickApplication::initializeRecordWorkflow() {
             // toast does not move the preview it is talking about.
             notifications::NotificationEvent event;
             event.type = notifications::NotificationType::CaptureActionFailed;
-            event.title = QStringLiteral("Split was not started");
-            event.body = message.isEmpty() ? QStringLiteral("The recording could not be split.") : message;
+            event.title = QCoreApplication::translate("QuickApplication", "Split was not started");
+            event.body = message.isEmpty()
+                             ? QCoreApplication::translate("QuickApplication", "The recording could not be split.")
+                             : message;
             notifications_adapter_.manager().Enqueue(std::move(event));
         }
         synchronizeRecordState();
@@ -956,9 +1187,10 @@ void QuickApplication::initializeRecordWorkflow() {
     recording_coordinator_->SetRecoveryProtectionLostCallback([this](const QString& detail) {
         notifications::NotificationEvent event;
         event.type = notifications::NotificationType::RecoveryProtectionUnavailable;
-        event.title = QStringLiteral("Recovery protection unavailable");
-        event.body = QStringLiteral("This recording has no crash-recovery entry: %1. The recording itself is "
-                                    "unaffected, but it cannot be recovered if ExoSnap is interrupted.")
+        event.title = QCoreApplication::translate("QuickApplication", "Recovery protection unavailable");
+        event.body = QCoreApplication::translate(
+                         "QuickApplication", "This recording has no crash-recovery entry: %1. The recording itself is "
+                                             "unaffected, but it cannot be recovered if ExoSnap is interrupted.")
                          .arg(detail);
         notifications_adapter_.manager().Enqueue(std::move(event));
     });
@@ -974,57 +1206,96 @@ void QuickApplication::initializeRecordWorkflow() {
         preflight_app_rms_ = std::clamp(rms, 0.0f, 1.0f);
         scheduleMeterUpdate();
     });
-    recording_coordinator_->SetRecordingMeterCallback([this](const std::array<float, 3>& rms) {
-        record_view_model_.UpdateMeterRms(rms);
-        scheduleMeterUpdate();
-    });
-    recording_coordinator_->SetWebcamStatusCallback(&record_view_model_adapter_,
-                                                    [this](bool ok, const QString& reason) {
-                                                        webcam_error_ = ok ? QString{} : reason;
-                                                        synchronizeRecordState();
-                                                    });
-    recording_coordinator_->SetWebcamFrameCallback(&record_view_model_adapter_, [this](QImage frame) {
-        if (webcam_frame_provider_ == nullptr)
+    recording_coordinator_->SetRecordingMeterCallback(
+        [this](const std::array<float, exosnap::engine::kMaxAudioTracks>& rms) {
+            record_view_model_.UpdateMeterRms(rms);
+            scheduleMeterUpdate();
+        });
+    recording_coordinator_->SetWebcamFrameCallback(&record_view_model_adapter_, [this](uint64_t) {
+        if (shutting_down_visual_sources_)
             return;
-        webcam_frame_provider_->submitFrame(std::move(frame));
-        if (record_view_model_adapter_.active() && !webcam_frame_delivery_timer_.isActive())
-            webcam_frame_delivery_timer_.start();
+        refreshVisualSettingsPreview();
+        record_preview_adapter_.visualContentChanged();
     });
+    // The Settings card's preview keeps the camera open only while it is on
+    // screen; the device rule still requires the webcam to be enabled.
+    QObject::connect(&webcam_preview_feed_, &WebcamPreviewFeed::hasViewersChanged, &record_view_model_adapter_,
+                     [this]() {
+                         recording_coordinator_->SetWebcamSettingsPreviewActive(
+                             !isolated_edit_harness_ && webcam_preview_feed_.hasViewers() &&
+                             !(settings_adapter_.recordingActive() && settings_adapter_.editingNextRecording()));
+                     });
 
+    if (HarnessCaptureTargets()) {
+        capture_target_notifier_.setWindowIdentityObserverForTest(
+            [](const auto& target) -> std::optional<WindowCaptureIdentity> {
+                return WindowCaptureIdentity{target.native_id, static_cast<uint32_t>(target.native_id), 1, 0,
+                                             QStringLiteral("fixture-application:%1").arg(target.native_id)};
+            });
+    }
     capture_target_notifier_.setEnumerator([this]() {
         if (auto seeded = HarnessCaptureTargets())
             return CaptureTargetSnapshot{std::move(*seeded)};
         return CaptureTargetSnapshot{recording_coordinator_->EnumerateTargets()};
     });
-    // Target stills for the source picker. The service runs only while the
-    // picker reports visible cards, and the identities it is handed are resolved
-    // here rather than in QML because the capture target is engine state.
-    QObject::connect(&record_view_model_adapter_, &RecordViewModelAdapter::visibleTargetIdentitiesChanged,
-                     &record_view_model_adapter_, [this](const QStringList& identities) {
-                         if (identities.isEmpty()) {
-                             target_still_service_.setVisibleTargets({});
-                             target_still_service_.stop();
-                             return;
-                         }
-                         // Built in the order QML listed them, which is the order the
-                         // cards are laid out in: the first pass after opening then
-                         // fills the grid top down instead of in target-list order.
-                         std::vector<CaptureTargetStillService::Request> requests;
-                         requests.reserve(static_cast<std::size_t>(identities.size()));
-                         for (const QString& identity : identities) {
-                             for (const exosnap::engine::CaptureTarget& target : record_view_model_.targets) {
-                                 if (RecordViewModelAdapter::TargetIdentity(target) != identity)
-                                     continue;
-                                 requests.push_back({identity, target});
-                                 break;
-                             }
-                         }
-                         target_still_service_.setVisibleTargets(std::move(requests));
-                         target_still_service_.start();
-                     });
+    // The picker captures only visible cards. Resolve their identities here so
+    // the worker can validate each native window before using its item.
+    QObject::connect(
+        &record_view_model_adapter_, &RecordViewModelAdapter::visibleTargetIdentitiesChanged,
+        &record_view_model_adapter_, [this](const QStringList& identities) {
+            if (identities.isEmpty()) {
+                target_still_service_.setVisibleTargets({});
+                return;
+            }
+            if (HarnessCaptureTargets()) {
+                for (const QString& identity : identities) {
+                    QImage image(480, 270, QImage::Format_RGB32);
+                    image.fill(QColor(32, 57, 76));
+                    QPainter painter(&image);
+                    painter.fillRect(16, 16, 448, 28, QColor(62, 100, 123));
+                    painter.fillRect(16, 60, 136, 194, QColor(43, 76, 94));
+                    painter.fillRect(168, 60, 296, 90, QColor(72, 125, 139));
+                    painter.setPen(Qt::white);
+                    painter.drawText(QRect(184, 166, 264, 72), Qt::AlignCenter, QStringLiteral("Synthetic preview"));
+                    painter.end();
+                    record_view_model_adapter_.setTargetStill(
+                        identity, target_still_provider_->submitStill(identity, std::move(image)));
+                }
+                return;
+            }
+            // Built in the order QML listed them, which is the order the
+            // cards are laid out in: the first pass after opening then
+            // fills the grid top down instead of in target-list order.
+            std::vector<CaptureTargetStillService::Request> requests;
+            requests.reserve(static_cast<std::size_t>(identities.size()));
+            for (const QString& identity : identities) {
+                for (const exosnap::engine::CaptureTarget& target : record_view_model_.targets) {
+                    if (record_view_model_adapter_.targetIdentity(target) != identity)
+                        continue;
+                    std::function<bool()> valid;
+                    if (target.kind == engine::CaptureTarget::Kind::Window) {
+                        const auto& facts = capture_target_notifier_.currentSnapshot().window_identities;
+                        const auto witness = std::find_if(facts.begin(), facts.end(), [&identity](const auto& entry) {
+                            return entry.stableIdentity() == identity;
+                        });
+                        if (witness == facts.end())
+                            continue;
+                        valid = capture_target_notifier_.windowIdentityValidator(*witness);
+                        if (!valid())
+                            continue;
+                    }
+                    requests.push_back({identity, target, std::move(valid)});
+                    break;
+                }
+            }
+            const bool has_requests = !requests.empty();
+            target_still_service_.setVisibleTargets(std::move(requests));
+            if (has_requests)
+                target_still_service_.start();
+        });
     QObject::connect(&target_still_service_, &CaptureTargetStillService::stillReady, &record_view_model_adapter_,
                      [this](const QString& identity, const QImage& image) {
-                         if (target_still_provider_ == nullptr)
+                         if (target_still_provider_ == nullptr || !record_view_model_adapter_.targetVisible(identity))
                              return;
                          record_view_model_adapter_.setTargetStill(
                              identity, target_still_provider_->submitStill(identity, image));
@@ -1033,7 +1304,61 @@ void QuickApplication::initializeRecordWorkflow() {
         &target_still_service_, &CaptureTargetStillService::stillUnavailable, &record_view_model_adapter_,
         [this](const QString& identity) { record_view_model_adapter_.setTargetStillUnavailable(identity); });
 
+    record_view_model_adapter_.setHiddenWindowRules(settings_.hidden_window_rules);
+    QObject::connect(&record_view_model_adapter_, &RecordViewModelAdapter::hiddenWindowRulesChanged,
+                     &record_view_model_adapter_, [this]() {
+                         settings_.hidden_window_rules.clear();
+                         for (const auto& value : record_view_model_adapter_.hiddenWindowRules()) {
+                             const auto row = value.toMap();
+                             HiddenCaptureRule rule;
+                             rule.id = row.value(QStringLiteral("id")).toString();
+                             rule.kind = row.value(QStringLiteral("kind")).toString() == QStringLiteral("application")
+                                             ? HiddenCaptureRuleKind::Application
+                                             : HiddenCaptureRuleKind::Title;
+                             rule.title_match =
+                                 row.value(QStringLiteral("match")).toString() == QStringLiteral("equals")
+                                     ? HiddenCaptureTitleMatch::Equals
+                                     : HiddenCaptureTitleMatch::Contains;
+                             rule.text = row.value(QStringLiteral("text")).toString();
+                             rule.case_sensitive = row.value(QStringLiteral("caseSensitive")).toBool();
+                             rule.application_scope = row.value(QStringLiteral("applicationScope")).toString();
+                             rule.enabled = row.value(QStringLiteral("enabled")).toBool();
+                             settings_.hidden_window_rules.push_back(std::move(rule));
+                         }
+                         persistAppSettings(SettingsWriteIntent::UserEdit);
+                         settings_adapter_.setAppSettings(settings_);
+                     });
+    record_view_model_adapter_.setTargetConfirmation([this](const QString& identity, int capture_mode) {
+        if (locksCaptureTargets(record_view_model_.state))
+            return false;
+        capture_target_notifier_.rescan();
+        const auto& snapshot = capture_target_notifier_.currentSnapshot();
+        refreshCaptureTargets(snapshot, DiscoveryReason::Rescan);
+        for (int index = 0; index < static_cast<int>(record_view_model_.targets.size()); ++index) {
+            const auto& target = record_view_model_.targets[static_cast<size_t>(index)];
+            if (record_view_model_adapter_.targetIdentity(target) != identity ||
+                (capture_mode == static_cast<int>(CaptureMode::Window)) !=
+                    (target.kind == engine::CaptureTarget::Kind::Window))
+                continue;
+            if (target.kind == engine::CaptureTarget::Kind::Window) {
+                const auto facts =
+                    std::find_if(snapshot.window_identities.begin(), snapshot.window_identities.end(),
+                                 [&identity](const auto& entry) { return entry.stableIdentity() == identity; });
+                if (facts == snapshot.window_identities.end() || !capture_target_notifier_.isCurrent(*facts))
+                    return false;
+            }
+            selectTarget(index, static_cast<CaptureMode>(capture_mode));
+            return true;
+        }
+        return false;
+    });
+    QObject::connect(&capture_target_notifier_, &CaptureTargetNotifier::windowLifetimeInvalidated,
+                     &record_view_model_adapter_, [this](qulonglong) {
+                         target_still_service_.setVisibleTargets({});
+                         target_still_service_.stop();
+                     });
     capture_target_notifier_.start();
+    synchronizeWindowIdentities(capture_target_notifier_.currentSnapshot());
     record_view_model_.targets = capture_target_notifier_.currentSnapshot().targets;
     ++record_view_model_.targets_revision;
     record_view_model_.target_display_names.reserve(record_view_model_.targets.size());
@@ -1131,20 +1456,29 @@ void QuickApplication::initializeRecordWorkflow() {
                          synchronizeRecordState();
                          updateMeterServices();
                      });
-    QObject::connect(&webcam_notifier_, &WebcamDeviceNotifier::snapshotChanged, &record_view_model_adapter_,
-                     [this](const WebcamDeviceSnapshot& snapshot, DiscoveryReason) {
-                         webcam_available_ = !snapshot.devices.isEmpty();
-                         // The discovered device is never written into the
-                         // configuration: an empty device_id means "not pinned to
-                         // a camera", and resolving it in place made a freshly
-                         // seeded profile differ from the built-in Default it was
-                         // seeded from, so the preset bar opened on (changed).
-                         default_webcam_device_id_ = webcam_available_ ? snapshot.devices.front().id : std::string{};
-                         if (webcam_available_) {
-                             recording_coordinator_->SetWebcamSettings(webcamSettingsForCapture());
-                         }
-                         synchronizeRecordState();
-                     });
+    QObject::connect(
+        &webcam_notifier_, &WebcamDeviceNotifier::snapshotChanged, &record_view_model_adapter_,
+        [this](const WebcamDeviceSnapshot& snapshot, DiscoveryReason) {
+            visual_camera_choices_.choices.clear();
+            visual_camera_choices_.choices.push_back(
+                {"", {"", QCoreApplication::translate("QuickApplication", "Automatic").toStdString()}, true, {}});
+            if (visual_camera_choices_.revision != UINT64_MAX)
+                ++visual_camera_choices_.revision;
+            for (const auto& device : snapshot.devices)
+                visual_camera_choices_.choices.push_back({device.id, {"", device.name}, true, {}});
+            settings_adapter_.refreshVisualOptions();
+            webcam_available_ = !snapshot.devices.isEmpty();
+            // The discovered device is never written into the
+            // configuration: an empty device_id means "not pinned to
+            // a camera", and resolving it in place made a freshly
+            // seeded profile differ from the built-in Default it was
+            // seeded from, so the preset bar opened on (changed).
+            default_webcam_device_id_ = webcam_available_ ? snapshot.devices.front().id : std::string{};
+            recording_coordinator_->SetWebcamSettings(webcamSettingsForCapture());
+            synchronizeRecordState();
+            for (const auto& device : snapshot.devices)
+                enumerateWebcamFormats(device.id);
+        });
     audio_notifier_.start();
     webcam_notifier_.start();
     audio_notifier_.rescan();
@@ -1384,20 +1718,6 @@ void QuickApplication::wireRecordCommands() {
                      &record_view_model_adapter_, [this]() { recording_coordinator_->CaptureFrame(); });
     QObject::connect(&record_view_model_adapter_, &RecordViewModelAdapter::addMarkerRequested,
                      &record_view_model_adapter_, [this]() { recording_coordinator_->AddMarker(); });
-    QObject::connect(&record_view_model_adapter_, &RecordViewModelAdapter::openEditorRequested,
-                     &record_view_model_adapter_, [this]() { openEditorForCurrentRecording(); });
-    QObject::connect(&record_view_model_adapter_, &RecordViewModelAdapter::revealRecordingRequested,
-                     &record_view_model_adapter_, [this]() {
-                         const QString path = record_view_model_.current_completed_recording.file_path;
-                         if (path.isEmpty())
-                             return;
-                         // "explorer /select,<path>" opens the containing folder AND
-                         // highlights the file, so it strictly contains what a plain
-                         // "open the output folder" would do. Same call the export
-                         // panel makes, for the same reason.
-                         QProcess::startDetached(QStringLiteral("explorer"),
-                                                 {QStringLiteral("/select,"), QDir::toNativeSeparators(path)});
-                     });
     QObject::connect(&record_view_model_adapter_, &RecordViewModelAdapter::openRecentRequested,
                      &record_view_model_adapter_, [](const QString& path) {
                          if (!path.isEmpty())
@@ -1447,11 +1767,38 @@ void QuickApplication::wireRecordCommands() {
                      [this]() { updateMeterServices(); });
     QObject::connect(&record_view_model_adapter_, &RecordViewModelAdapter::webcamOverlayRectRequested,
                      &record_view_model_adapter_, [this](const QRectF& rect) { updateWebcamOverlay(rect); });
+    QObject::connect(&record_view_model_adapter_, &RecordViewModelAdapter::webcamOutputVisibleRequested,
+                     &record_view_model_adapter_, [this](bool visible) {
+                         auto projected = webcamSettingsForEdit();
+                         if (!projected.succeeded())
+                             return;
+                         auto webcam = *projected.value();
+                         webcam.output_visible = visible;
+                         if (!commitRecordWebcamEdit(webcam))
+                             return;
+                         webcam_overlay_persist_timer_.start();
+                         synchronizeRecordState();
+                     });
 }
 
 void QuickApplication::synchronizeRecordState() {
-    const bool mkv = live_config_.output.container == capability::Container::Matroska ||
-                     live_config_.output.container == capability::Container::WebM;
+    const auto state =
+        pending_record_visual_state_.isEmpty() ? recording_coordinator_->State() : record_view_model_.state;
+    settings_adapter_.setRecordVisualEditingAllowed(IsWebcamOverlayEditable(state));
+    const bool busy = locksCaptureTargets(state);
+    if (settings_adapter_.recordingActive() != busy)
+        settings_adapter_.setVisualTargets({}, {}, {}, {});
+    settings_adapter_.setControlsLocked(busy);
+    bindVisualSettingsTargets();
+    if (!busy && draft_changed_during_recording_) {
+        draft_changed_during_recording_ = false;
+        applyPresetConfig(live_config_);
+        return;
+    }
+    const auto& record_config = busy ? settings_adapter_.sessionConfig() : live_config_;
+    record_view_model_.audio_configuration_valid = !record_config.audio_read_only;
+    const bool mkv = record_config.output.container == capability::Container::Matroska ||
+                     record_config.output.container == capability::Container::WebM;
     const QSize previewSize = record_preview_adapter_.sourceSize();
     engine::FrameSize sourceSize{static_cast<uint32_t>(std::max(0, previewSize.width())),
                                  static_cast<uint32_t>(std::max(0, previewSize.height()))};
@@ -1459,7 +1806,7 @@ void QuickApplication::synchronizeRecordState() {
         record_view_model_.region.IsValid())
         sourceSize = {static_cast<uint32_t>(record_view_model_.region.width),
                       static_cast<uint32_t>(record_view_model_.region.height)};
-    record_view_model_adapter_.setFormatText(formatLabel(live_config_, sourceSize));
+    record_view_model_adapter_.setFormatText(formatLabel(record_config, sourceSize));
     // The Settings audio card scopes its sources to the capture target by name:
     // "Everything except Chrome" is a different recording from "Everything the
     // computer plays", and the two are the same row.
@@ -1473,17 +1820,28 @@ void QuickApplication::synchronizeRecordState() {
                       record_view_model_.targets[static_cast<std::size_t>(target_index)]))
                 : QString());
     }
-    record_view_model_adapter_.setDeviceState(microphone_available_, webcam_available_, live_config_.webcam.enabled,
+    const auto camera_target = VisualPilotTarget(record_config.visual_scene, "org.exosnap.webcam/camera",
+                                                 visual_registry_, {visual_camera_source_, visual_camera_item_});
+    const auto camera_projection =
+        ProjectSceneWebcam(record_config.visual_scene, camera_target.first, camera_target.second);
+    const auto record_webcam = camera_projection.succeeded() ? *camera_projection.value() : WebcamSettings{};
+    record_view_model_adapter_.setDeviceState(microphone_available_, webcam_available_, record_webcam.enabled,
                                               webcam_error_);
-    record_view_model_adapter_.setWebcamPresentation(
-        QRectF(live_config_.webcam.overlay.x_norm, live_config_.webcam.overlay.y_norm,
-               live_config_.webcam.overlay.w_norm, live_config_.webcam.overlay.h_norm),
-        live_config_.webcam.mirror, live_config_.webcam.opacity);
-    const WebcamChromaKeySettings::ActiveRgb key_color = live_config_.webcam.chroma_key.active_color();
-    webcam_frame_provider_->setChromaKey(live_config_.webcam.chroma_key.enabled, key_color.r, key_color.g, key_color.b,
-                                         live_config_.webcam.chroma_key.tolerance,
-                                         live_config_.webcam.chroma_key.softness,
-                                         live_config_.webcam.chroma_key.spill_reduction);
+    record_view_model_adapter_.setWebcamPresentation(QRectF(record_webcam.overlay.x_norm, record_webcam.overlay.y_norm,
+                                                            record_webcam.overlay.w_norm, record_webcam.overlay.h_norm),
+                                                     record_webcam.mirror, record_webcam.opacity,
+                                                     record_webcam.output_visible,
+                                                     !record_config.visual_read_only && camera_projection.succeeded());
+    const WebcamChromaKeySettings::ActiveRgb key_color = record_webcam.chroma_key.active_color();
+    exosnap::engine::ChromaKeyParams chroma;
+    chroma.enabled = record_webcam.chroma_key.enabled;
+    chroma.r = key_color.r;
+    chroma.g = key_color.g;
+    chroma.b = key_color.b;
+    chroma.tolerance = record_webcam.chroma_key.tolerance;
+    chroma.softness = record_webcam.chroma_key.softness;
+    chroma.spill_reduction = record_webcam.chroma_key.spill_reduction;
+    webcam_preview_feed_.setStyle(record_webcam.mirror, record_webcam.opacity, chroma);
     // Latched at the first live state and cleared when the session ends: it lists
     // the sources that were resolved into a track, which is what a live mute can
     // reach. Refilling it as rows change would let a source muted mid-run drop
@@ -1503,22 +1861,20 @@ void QuickApplication::synchronizeRecordState() {
         }
     }
     record_view_model_adapter_.setLiveToggleableSources(live_toggleable_sources_);
-    record_view_model_adapter_.setCountdownState(live_config_.countdown_seconds, countdown_remaining_,
+    record_view_model_adapter_.setCountdownState(record_config.countdown_seconds, countdown_remaining_,
                                                  countdown_progress_);
     record_view_model_adapter_.setPreviewFrameReady(record_preview_adapter_.frameReady());
     record_view_model_adapter_.setSplitEnabled(mkv && !recording_coordinator_->IsSplitPending());
-    // Recording configuration must not be editable while a capture is in flight:
-    // container and codec are fixed for the session once the encoder is up.
-    // Sampling this once during initialization left every Settings row unlocked
-    // for the whole run, because nothing re-evaluated it on a state change.
-    //
-    // A visual scenario has no coordinator behind it, so under one the view model
-    // is the authority. Without this, `--record-visual-state recording` rendered
-    // the Settings page in its idle arrangement -- every locked row editable and
-    // no lock banner -- which is exactly the state that decides whether a blocked
-    // control reads as blocked.
-    settings_adapter_.setControlsLocked(locksCaptureTargets(
-        pending_record_visual_state_.isEmpty() ? recording_coordinator_->State() : record_view_model_.state));
+    const bool clip_available = recording_coordinator_->CanRequestRecordingClip();
+    recording_clip_adapter_.setAvailability(
+        clip_available,
+        (!RecordingClipAdapter::productAvailable() || clip_available)
+            ? QString()
+            : QCoreApplication::translate("QuickApplication",
+                                          "Start recording and wait for committed media to create a clip."));
+    record_view_model_adapter_.setPendingEditMasterAvailable(record_view_model_.state == UiRecordingState::Saving &&
+                                                             pending_edit_master_ &&
+                                                             canOpenEditorForCurrentRecording());
     // The single edge that re-points the exclusive-fullscreen probe: every
     // selection change and every recording-state change already lands here, and
     // the unchanged case costs one comparison.
@@ -1527,9 +1883,49 @@ void QuickApplication::synchronizeRecordState() {
     // Same cadence and the same reason as the tray: the on-screen overlays are
     // presence surfaces and must never lag the state the window is showing.
     overlay_adapter_.synchronize();
+    synchronizeOverlayTelemetry();
     // After synchronize(), so the tray reads the state the window is about to
     // show rather than the one it is replacing.
     refreshTrayState();
+}
+
+void QuickApplication::synchronizeOverlayTelemetry() {
+    OverlayTelemetryInputs overlay_values;
+    overlay_values.recording = models::ResolveRecordingOverlayContent(
+        models::RecordingOverlayPresetFromToken(settings_.recording_overlay_preset),
+        settings_.recording_overlay_custom_elements);
+    overlay_values.diagnostics = models::ResolveDiagnosticsOverlayContent(
+        models::DiagnosticsOverlayPresetFromToken(settings_.diagnostics_overlay_preset),
+        settings_.diagnostics_overlay_custom_elements);
+    overlay_values.state = static_cast<models::RecordingOverlayState>(overlay_adapter_.recordingState());
+    overlay_values.recording_active = overlay_adapter_.recordingOverlayActive();
+    overlay_values.diagnostics_active = overlay_adapter_.diagnosticsOverlayActive();
+    overlay_values.source_identity = record_view_model_adapter_.selectedTargetIdentity();
+    overlay_values.elapsed = record_view_model_adapter_.elapsedText();
+    overlay_values.size = record_view_model_adapter_.outputSizeText();
+    overlay_values.source_name = record_view_model_adapter_.sourceName();
+    overlay_values.fps = record_view_model_adapter_.capturedFpsText();
+    overlay_values.drops = record_view_model_adapter_.droppedFramesText();
+    overlay_values.drift = record_view_model_adapter_.driftText();
+    for (const QVariant& value : record_view_model_adapter_.confidenceIndicators()) {
+        const QVariantMap audio = value.toMap();
+        const QString key = audio.value(QStringLiteral("key")).toString();
+        const bool muted = !audio.value(QStringLiteral("included")).toBool();
+        const bool degraded = audio.value(QStringLiteral("tone")) == QStringLiteral("warning");
+        if (key == QStringLiteral("microphone")) {
+            overlay_values.mic_muted = muted;
+            overlay_values.mic_degraded = degraded;
+        } else if (key == QStringLiteral("speaker")) {
+            overlay_values.sys_muted = muted;
+            overlay_values.sys_degraded = degraded;
+        }
+    }
+    if (diagnostics_adapter_.recording()) {
+        const auto& snapshot = diagnostics_adapter_.liveSnapshot();
+        overlay_values.health = snapshot.health;
+        overlay_values.bottleneck = snapshot.bottleneck;
+    }
+    overlay_telemetry_adapter_.submit(overlay_values);
 }
 
 void QuickApplication::selectTarget(int target_index, CaptureMode mode) {
@@ -1549,7 +1945,8 @@ void QuickApplication::selectTarget(int target_index, CaptureMode mode) {
     record_view_model_.capture_mode = mode;
     const capability::CaptureTargetKind target_kind =
         mode == CaptureMode::Window ? capability::CaptureTargetKind::Window : capability::CaptureTargetKind::Display;
-    record_view_model_.ApplyTargetKindPreservingAudio(target_kind);
+    record_view_model_.ApplyTargetKindPreservingAudio(
+        target_kind, live_config_.audio_intent ? &*live_config_.audio_intent : nullptr);
     if (mode == CaptureMode::Window) {
         DWORD process_id = 0;
         GetWindowThreadProcessId(reinterpret_cast<HWND>(target.native_id), &process_id);
@@ -1595,6 +1992,17 @@ void QuickApplication::selectTarget(int target_index, CaptureMode mode) {
     synchronizeRecordState();
 }
 
+void QuickApplication::synchronizeWindowIdentities(const CaptureTargetSnapshot& snapshot) {
+    QHash<quintptr, QString> identities;
+    QHash<quintptr, QString> applications;
+    for (const auto& entry : snapshot.window_identities) {
+        if (!capture_target_notifier_.isCurrent(entry))
+            continue;
+        identities.insert(entry.native_id, entry.stableIdentity());
+        applications.insert(entry.native_id, entry.application_identity);
+    }
+    record_view_model_adapter_.setWindowIdentities(std::move(identities), std::move(applications));
+}
 void QuickApplication::refreshCaptureTargets(const CaptureTargetSnapshot& snapshot, DiscoveryReason reason) {
     if (locksCaptureTargets(record_view_model_.state)) {
         capture_target_refresh_pending_ = true;
@@ -1606,13 +2014,15 @@ void QuickApplication::refreshCaptureTargets(const CaptureTargetSnapshot& snapsh
         record_view_model_.selected_target_index < static_cast<int>(record_view_model_.targets.size())) {
         previous = record_view_model_.targets[static_cast<size_t>(record_view_model_.selected_target_index)];
     }
+    const QString previous_identity = previous ? record_view_model_adapter_.targetIdentity(*previous) : QString{};
+    synchronizeWindowIdentities(snapshot);
     record_view_model_.targets = snapshot.targets;
     ++record_view_model_.targets_revision;
     if (target_still_provider_ != nullptr) {
         QSet<QString> live;
         live.reserve(static_cast<qsizetype>(record_view_model_.targets.size()));
         for (const exosnap::engine::CaptureTarget& target : record_view_model_.targets)
-            live.insert(RecordViewModelAdapter::TargetIdentity(target));
+            live.insert(record_view_model_adapter_.targetIdentity(target));
         target_still_provider_->retainOnly(live);
     }
     record_view_model_.target_display_names.clear();
@@ -1626,18 +2036,10 @@ void QuickApplication::refreshCaptureTargets(const CaptureTargetSnapshot& snapsh
     if (previous.has_value()) {
         for (int index = 0; index < static_cast<int>(record_view_model_.targets.size()); ++index) {
             const auto& candidate = record_view_model_.targets[static_cast<size_t>(index)];
-            if (candidate.kind == previous->kind && candidate.native_id == previous->native_id) {
-                resolved_index = index;
-                break;
-            }
-        }
-    }
-    if (resolved_index < 0 && record_view_model_.capture_mode == CaptureMode::Window &&
-        !live_config_.capture.window_key.empty()) {
-        for (int index = 0; index < static_cast<int>(record_view_model_.targets.size()); ++index) {
-            const auto& candidate = record_view_model_.targets[static_cast<size_t>(index)];
-            if (candidate.kind == exosnap::engine::CaptureTarget::Kind::Window &&
-                RecordViewModel::TargetLabelFromCaptureTarget(candidate) == live_config_.capture.window_key) {
+            if (candidate.kind == previous->kind && candidate.native_id == previous->native_id &&
+                (candidate.kind != engine::CaptureTarget::Kind::Window ||
+                 (!previous_identity.isEmpty() &&
+                  record_view_model_adapter_.targetIdentity(candidate) == previous_identity))) {
                 resolved_index = index;
                 break;
             }
@@ -1686,11 +2088,11 @@ void QuickApplication::refreshCaptureTargets(const CaptureTargetSnapshot& snapsh
             selectRegion(restored);
         }
     }
-    diagnostics::AppLog::info(QStringLiteral("CaptureTargetDiscovery"),
-                              QStringLiteral("Quick target model refreshed — targets:%1 selected:%2 reason:%3")
-                                  .arg(record_view_model_.targets.size())
-                                  .arg(resolved_index)
-                                  .arg(QLatin1StringView(DiscoveryReasonName(reason))));
+    diagnostics::AppLog::debug(QStringLiteral("CaptureTargetDiscovery"),
+                               QStringLiteral("Quick target model refreshed — targets:%1 selected:%2 reason:%3")
+                                   .arg(record_view_model_.targets.size())
+                                   .arg(resolved_index)
+                                   .arg(QLatin1StringView(DiscoveryReasonName(reason))));
     updateMeterServices();
     synchronizeRecordState();
 }
@@ -1710,8 +2112,9 @@ void QuickApplication::selectRegion(const QRectF& normalized_rect) {
     monitor.cbSize = sizeof(monitor);
     if (target.kind != exosnap::engine::CaptureTarget::Kind::Monitor ||
         GetMonitorInfoW(reinterpret_cast<HMONITOR>(target.native_id), &monitor) == FALSE) {
-        RaiseCaptureActionFailed(QStringLiteral("Region could not be applied"),
-                                 QStringLiteral("The selected display is no longer available."));
+        RaiseCaptureActionFailed(
+            QCoreApplication::translate("QuickApplication", "Region could not be applied"),
+            QCoreApplication::translate("QuickApplication", "The selected display is no longer available."));
         return;
     }
     const QRectF bounded = normalized_rect.normalized().intersected(QRectF(0.0, 0.0, 1.0, 1.0));
@@ -1723,8 +2126,9 @@ void QuickApplication::selectRegion(const QRectF& normalized_rect) {
     region.width = static_cast<int32_t>(std::lround(bounded.width() * monitor_width));
     region.height = static_cast<int32_t>(std::lround(bounded.height() * monitor_height));
     if (!region.IsValid()) {
-        RaiseCaptureActionFailed(QStringLiteral("Region is too small"),
-                                 QStringLiteral("Select a region at least 64 x 64 pixels."));
+        RaiseCaptureActionFailed(
+            QCoreApplication::translate("QuickApplication", "Region is too small"),
+            QCoreApplication::translate("QuickApplication", "Select a region at least 64 x 64 pixels."));
         return;
     }
     record_view_model_.region = region;
@@ -1764,6 +2168,10 @@ void QuickApplication::startRequested() {
         last_start_admission_ = StartAdmission::RefusedByBlockingSurface;
         return;
     }
+    if (live_config_.audio_read_only) {
+        last_start_admission_ = StartAdmission::RefusedByConfiguration;
+        return;
+    }
     if (!record_view_model_adapter_.canStart()) {
         last_start_admission_ = StartAdmission::RefusedByState;
         return;
@@ -1782,10 +2190,16 @@ void QuickApplication::startRequested() {
         last_start_admission_ = StartAdmission::Accepted;
         return;
     }
-    last_start_admission_ = startRecordingNow() ? StartAdmission::Accepted : StartAdmission::RefusedNoTarget;
+    if (startRecordingNow())
+        last_start_admission_ = StartAdmission::Accepted;
 }
 
 bool QuickApplication::startRecordingNow() {
+    last_start_admission_ = StartAdmission::RefusedNoTarget;
+    if (live_config_.audio_read_only) {
+        last_start_admission_ = StartAdmission::RefusedByConfiguration;
+        return false;
+    }
     if (record_view_model_.selected_target_index < 0 ||
         record_view_model_.selected_target_index >= static_cast<int>(record_view_model_.targets.size()))
         return false;
@@ -1802,11 +2216,15 @@ bool QuickApplication::startRecordingNow() {
     recording_coordinator_->SetOutputTargetContext(context);
     recording_coordinator_->SetOutputSettings(live_config_.output);
     recording_coordinator_->SetVideoSettings(live_config_.video);
-    recording_coordinator_->SetEncoderDeviceResolution(resolveEncoderDeviceFor(target));
+    const auto encoder_device = resolveEncoderDeviceFor(target);
+    const auto encoder_caps = encoderCapabilitiesFor(encoder_device);
+    recording_coordinator_->SetEncoderDeviceResolution(encoder_device, &encoder_caps);
     recording_coordinator_->SetWebcamSettings(webcamSettingsForCapture());
     record_view_model_.ResetStats();
-    recording_coordinator_->StartRecording(target, record_view_model_.audio_ui_state, crop);
-    return true;
+    last_start_admission_ = StartAdmission::RefusedByState;
+    return recording_coordinator_->StartRecording(target, record_view_model_.audio_ui_state, crop,
+                                                  engine::CaptureBackend::Default, live_config_.audio_intent,
+                                                  {audio_routing_adapter_.revision()});
 }
 
 void QuickApplication::cancelCountdown() {
@@ -1837,11 +2255,16 @@ void QuickApplication::updateCountdown() {
 
 void QuickApplication::toggleSource(const QString& key) {
     if (key == QStringLiteral("webcam")) {
-        if (!webcam_available_)
+        auto projected = webcamSettingsForEdit();
+        if (!projected.succeeded())
             return;
-        live_config_.webcam.enabled = !live_config_.webcam.enabled;
+        auto webcam = *projected.value();
+        if (!webcam_available_ && !webcam.enabled)
+            return;
+        webcam.enabled = !webcam.enabled;
+        if (!commitRecordWebcamEdit(webcam))
+            return;
         webcam_error_.clear();
-        recording_coordinator_->SetWebcamSettings(webcamSettingsForCapture());
         persistLiveConfig();
         // Webcam enable is also a Settings row; both surfaces write the same flag.
         syncConfigMirrors();
@@ -1898,7 +2321,8 @@ void QuickApplication::updateMeters() {
         settings_adapter_.setMeters(db[0], db[1], db[2]);
         return;
     }
-    const bool session = record_view_model_.state == UiRecordingState::Recording ||
+    const bool session = record_view_model_.state == UiRecordingState::Preparing ||
+                         record_view_model_.state == UiRecordingState::Recording ||
                          record_view_model_.state == UiRecordingState::Paused ||
                          record_view_model_.state == UiRecordingState::Stopping;
     const float system = recording_coordinator_->IsSysMeterRunning() ? preflight_system_rms_
@@ -1929,7 +2353,14 @@ std::optional<exosnap::engine::AppliedWebcamOverlay> QuickApplication::applyLive
 
     // Start from what is live now and change only the named fields, so a caller
     // moving the rectangle does not silently reset the opacity it never mentioned.
-    WebcamOverlayRect overlay = live_config_.webcam.overlay;
+    auto projected = webcamSettingsForEdit();
+    if (!projected.succeeded()) {
+        if (error)
+            *error = QString::fromStdString(projected.error()->context);
+        return std::nullopt;
+    }
+    auto webcam = *projected.value();
+    WebcamOverlayRect overlay = webcam.overlay;
     const auto number = [&fields](const char* key, float current) {
         const QJsonValue value = fields.value(QLatin1String(key));
         return value.isDouble() ? static_cast<float>(value.toDouble()) : current;
@@ -1938,10 +2369,15 @@ std::optional<exosnap::engine::AppliedWebcamOverlay> QuickApplication::applyLive
     overlay.y_norm = number("y", overlay.y_norm);
     overlay.w_norm = number("width", overlay.w_norm);
     overlay.h_norm = number("height", overlay.h_norm);
-    live_config_.webcam.overlay = SanitizeWebcamOverlayRect(overlay);
-    live_config_.webcam.opacity = number("opacity", live_config_.webcam.opacity);
+    webcam.overlay = SanitizeWebcamOverlayRect(overlay);
+    webcam.opacity = number("opacity", webcam.opacity);
     if (fields.value(QStringLiteral("mirror")).isBool())
-        live_config_.webcam.mirror = fields.value(QStringLiteral("mirror")).toBool();
+        webcam.mirror = fields.value(QStringLiteral("mirror")).toBool();
+    if (!commitRecordWebcamEdit(webcam)) {
+        if (error)
+            *error = QStringLiteral("The current scene rejected the overlay change");
+        return std::nullopt;
+    }
 
     // The production path, not a second one: the same call the drag makes.
     const std::optional<exosnap::engine::AppliedWebcamOverlay> applied =
@@ -1961,8 +2397,13 @@ void QuickApplication::updateWebcamOverlay(const QRectF& normalized_rect) {
     overlay.y_norm = static_cast<float>(normalized_rect.y());
     overlay.w_norm = static_cast<float>(normalized_rect.width());
     overlay.h_norm = static_cast<float>(normalized_rect.height());
-    live_config_.webcam.overlay = SanitizeWebcamOverlayRect(overlay);
-    recording_coordinator_->SetWebcamSettings(webcamSettingsForCapture());
+    auto projected = webcamSettingsForEdit();
+    if (!projected.succeeded())
+        return;
+    auto webcam = *projected.value();
+    webcam.overlay = SanitizeWebcamOverlayRect(overlay);
+    if (!commitRecordWebcamEdit(webcam))
+        return;
     webcam_overlay_persist_timer_.start();
     synchronizeRecordState();
 }
@@ -2017,10 +2458,11 @@ void QuickApplication::updateMeterServices() {
     // source row. Feeding them only for Record left the Settings readings at
     // silence while the user was looking at them.
     const bool visible = record_view_model_adapter_.active() || settings_adapter_.active();
-    const bool session = record_view_model_.state == UiRecordingState::Recording ||
+    const bool session = record_view_model_.state == UiRecordingState::Preparing ||
+                         record_view_model_.state == UiRecordingState::Recording ||
                          record_view_model_.state == UiRecordingState::Paused ||
                          record_view_model_.state == UiRecordingState::Stopping;
-    if (!visible || session) {
+    if (isolated_edit_harness_ || !visible || session) {
         meter_service_start_timer_.stop();
         recording_coordinator_->StopSysMeter();
         recording_coordinator_->StopAppMeter();
@@ -2032,6 +2474,8 @@ void QuickApplication::updateMeterServices() {
 }
 
 void QuickApplication::startMeterServices() {
+    if (isolated_edit_harness_)
+        return;
     // Same two pages as updateMeterServices(). Reading only the Record page here
     // let the Settings page arm the debounce and then bail out of its own timer,
     // so the per-source rows the user was looking at stayed at silence.
@@ -2058,7 +2502,7 @@ void QuickApplication::startMeterServices() {
     }
     const bool idle =
         record_view_model_.state == UiRecordingState::Ready || record_view_model_.state == UiRecordingState::Completed;
-    recording_coordinator_->SetWebcamPreviewActive(live_config_.webcam.enabled && idle);
+    recording_coordinator_->SetWebcamPreviewActive(RecordPreviewWantsWebcam(record_view_model_adapter_.active(), idle));
 }
 
 // ---------------------------------------------------------------------------
@@ -2066,6 +2510,7 @@ void QuickApplication::startMeterServices() {
 // ---------------------------------------------------------------------------
 
 void QuickApplication::initializeSettingsArea() {
+    settings_adapter_.setWebcamPreviewFeed(&webcam_preview_feed_);
     settings_adapter_.setAppSettings(settings_);
     // Seeded here as well as in saveAndPublishAppSettings(): the adapter is
     // constructed before settings_ has been handed to anyone, so without this a
@@ -2086,7 +2531,6 @@ void QuickApplication::initializeSettingsArea() {
                          recording_coordinator_->ApplyOutputFolderValidation(result);
                      });
     QObject::connect(&shell_adapter_, &ShellAdapter::currentPageChanged, &settings_adapter_, [this]() {
-        settings_adapter_.setActive(shell_adapter_.currentPage() == ShellAdapter::SettingsPage);
         if (shell_adapter_.currentPage() == ShellAdapter::SettingsPage) {
             settings_adapter_.requestOutputValidation(SettingsAdapter::OutputValidationTrigger::OutputCardReveal);
         }
@@ -2102,33 +2546,51 @@ void QuickApplication::initializeSettingsArea() {
 
     publishRefreshRateDerivedState();
 
-    QObject::connect(&audio_notifier_, &AudioDeviceNotifier::snapshotChanged, &settings_adapter_,
-                     [this](const AudioDeviceSnapshot& snapshot, DiscoveryReason) {
-                         QVariantList devices;
-                         for (const exosnap::engine::AudioInputDeviceInfo& device : snapshot.inputs) {
-                             QVariantMap entry;
-                             entry.insert(QStringLiteral("value"), QString::fromStdString(device.device_id));
-                             entry.insert(QStringLiteral("label"), QString::fromStdString(device.display_name));
-                             entry.insert(QStringLiteral("selectable"), true);
-                             entry.insert(QStringLiteral("reason"), QString());
-                             devices.append(entry);
-                         }
-                         settings_adapter_.setMicrophoneDevices(std::move(devices));
-                     });
-
-    QObject::connect(&webcam_notifier_, &WebcamDeviceNotifier::snapshotChanged, &settings_adapter_,
-                     [this](const WebcamDeviceSnapshot& snapshot, DiscoveryReason) {
-                         QVariantList devices;
-                         for (const auto& device : snapshot.devices) {
-                             QVariantMap entry;
-                             entry.insert(QStringLiteral("value"), QString::fromStdString(device.id));
-                             entry.insert(QStringLiteral("label"), QString::fromStdString(device.name));
-                             entry.insert(QStringLiteral("selectable"), true);
-                             entry.insert(QStringLiteral("reason"), QString());
-                             devices.append(entry);
-                         }
-                         settings_adapter_.setWebcamDevices(std::move(devices));
-                     });
+    const auto publish_microphones = [this](const AudioDeviceSnapshot& snapshot) {
+        QVariantList devices;
+        for (const exosnap::engine::AudioInputDeviceInfo& device : snapshot.inputs) {
+            QVariantMap entry;
+            entry.insert(QStringLiteral("value"), QString::fromStdString(device.device_id));
+            entry.insert(QStringLiteral("label"), QString::fromStdString(device.display_name));
+            entry.insert(QStringLiteral("selectable"), true);
+            entry.insert(QStringLiteral("reason"), QString());
+            entry.insert(QStringLiteral("isDefault"), device.is_default);
+            devices.append(entry);
+        }
+        settings_adapter_.setMicrophoneDevices(std::move(devices));
+        QString default_output;
+        for (const auto& output : snapshot.outputs) {
+            if (output.device_id == snapshot.default_output_id) {
+                default_output = QString::fromStdString(output.display_name);
+                break;
+            }
+        }
+        settings_adapter_.setDefaultOutputDeviceName(default_output);
+    };
+    const auto publish_webcams = [this](const WebcamDeviceSnapshot& snapshot) {
+        QVariantList devices;
+        for (const auto& device : snapshot.devices) {
+            QVariantMap entry;
+            entry.insert(QStringLiteral("value"), QString::fromStdString(device.id));
+            entry.insert(QStringLiteral("label"), QString::fromStdString(device.name));
+            entry.insert(QStringLiteral("selectable"), true);
+            entry.insert(QStringLiteral("reason"), QString());
+            devices.append(entry);
+        }
+        settings_adapter_.setWebcamDevices(std::move(devices));
+    };
+    QObject::connect(
+        &audio_notifier_, &AudioDeviceNotifier::snapshotChanged, &settings_adapter_,
+        [publish_microphones](const AudioDeviceSnapshot& snapshot, DiscoveryReason) { publish_microphones(snapshot); });
+    QObject::connect(
+        &webcam_notifier_, &WebcamDeviceNotifier::snapshotChanged, &settings_adapter_,
+        [publish_webcams](const WebcamDeviceSnapshot& snapshot, DiscoveryReason) { publish_webcams(snapshot); });
+    // The notifiers started in initializeRecordWorkflow(), and their first scan
+    // has already been emitted by now. They only emit on change, so without
+    // this the Settings page kept "No camera found" until a device was plugged
+    // in or out.
+    publish_microphones(audio_notifier_.currentSnapshot());
+    publish_webcams(webcam_notifier_.currentSnapshot());
 
     refreshPresetState();
     wireSettingsCommands();
@@ -2160,13 +2622,12 @@ void QuickApplication::initializeDiagnosticsArea() {
             .arg(QString::fromLatin1(diagnostics::PresentProviderStateKey(present_provider_->state())))
             .arg(present_provider_->IsAvailable() ? 1 : 0));
 
-    // DPC/ISR latency. The producer existed in this tree since the ETW slice
-    // landed but was compiled by no target at all and driven by nobody, so
-    // RecommendationEngine::checkDpcLatency evaluated an absent reading forever while
-    // the spec promised the check. The adapter samples this on every evaluation; the
-    // gate below decides whether there is anything to sample.
-    diagnostics_adapter_.setDpcLatencyProvider(&dpc_provider_);
-    applyDpcLatencyGate();
+    diagnostics_adapter_.setDpcLatencyProvider(&privileged_diagnostics_);
+    privileged_diagnostics_timer_.setInterval(250);
+    QObject::connect(&privileged_diagnostics_timer_, &QTimer::timeout, &diagnostics_adapter_,
+                     [this]() { refreshPrivilegedDiagnostics(); });
+    QObject::connect(&diagnostics_adapter_, &DiagnosticsAdapter::privilegedDiagnosticsToggled, &diagnostics_adapter_,
+                     [this](bool enabled) { setPrivilegedDiagnostics(enabled); });
 
     // The switch asks, this decides. The answer is session state and never
     // reaches the settings store.
@@ -2286,7 +2747,7 @@ void QuickApplication::refreshDiagnosticsData() {
         live_config_.output, live_config_.video, config.audio,
         std::filesystem::path(settings_store_.SettingsFilePath().toStdWString()),
         preset_registry_.SelectedPreset().name, std::string());
-    config.output_folder = live_config_.output.output_folder.string();
+    config.output_folder = diagnostics::PathAsUtf8(live_config_.output.output_folder);
     config.hotkeys_ok = true;
     config.hotkeys_summary = "None configured";
     diagnostics_adapter_.setDiagnosticConfig(std::move(config));
@@ -2334,19 +2795,20 @@ void QuickApplication::updateCaptureEvidenceTarget() {
             return false;
         if (!lhs.has_value())
             return true;
-        return lhs->kind == rhs->kind && lhs->native_id == rhs->native_id && lhs->description == rhs->description;
+        return lhs->kind == rhs->kind && lhs->native_id == rhs->native_id;
     };
-    if (!same_target(pushed_selected_target_, target)) {
+    const bool target_changed = !same_target(pushed_selected_target_, target);
+    const bool description_changed =
+        target && pushed_selected_target_ && target->description != pushed_selected_target_->description;
+    if (target_changed || description_changed) {
         pushed_selected_target_ = target;
+        if (target_changed)
+            updatePresentAttribution(presentTargetPidForSelection(), /*force=*/true);
         diagnostics_adapter_.setSelectedCaptureTarget(target);
         const auto adapter_facts = captureTargetAdapterFacts(target);
         diagnostics_adapter_.setCaptureTargetAdapter(adapter_facts);
         settings_adapter_.setCaptureAdapter(static_cast<int64_t>(adapter_facts.capture_adapter_luid),
                                             adapter_facts.known);
-        // Idle attribution boundary: present statistics follow the
-        // selection, so the Diagnostics page describes the source the user is
-        // looking at rather than whatever presented last.
-        updatePresentAttribution(presentTargetPidForSelection(), /*force=*/false);
     }
     // The selection just moved, so the display-derived facts are republished for
     // the new target. One shared implementation, so the blocker and the card that
@@ -2392,16 +2854,9 @@ void QuickApplication::refreshCaptureWindowEvidence() {
     if (!snapshot.active || snapshot.hwnd != evidence_target_hwnd_ || snapshot.hwnd == 0)
         return; // the worker has not caught up with the current target yet
 
-    // Push only on a verdict change. The engine derives nothing else from these
-    // two structs, and every push re-runs the whole recommendation checklist.
-    const diagnostics::ExclusiveEvidence next =
-        diagnostics::ResolveSnapshotEvidence(snapshot, evidence_target_hwnd_, false);
-    if (pushed_window_evidence_.has_value()) {
-        const diagnostics::ExclusiveEvidence current =
-            diagnostics::ResolveSnapshotEvidence(*pushed_window_evidence_, evidence_target_hwnd_, false);
-        if (pushed_window_evidence_->hwnd == snapshot.hwnd && current == next)
-            return;
-    }
+    // Every push re-runs the recommendation checklist.
+    if (pushed_window_evidence_ && diagnostics::SameWindowEvidenceVerdicts(*pushed_window_evidence_, snapshot))
+        return;
     pushed_window_evidence_ = snapshot;
     diagnostics_adapter_.setCaptureWindowEvidence(snapshot.facts, snapshot.evidence);
 }
@@ -2436,8 +2891,6 @@ void QuickApplication::observeWindowCaptureStall(const exosnap::engine::Recordin
     sample.is_window_target = snapshot.capture.source_type == exosnap::engine::CaptureSourceType::Window;
     sample.is_display_target = snapshot.capture.source_type == exosnap::engine::CaptureSourceType::Display ||
                                snapshot.capture.source_type == exosnap::engine::CaptureSourceType::Region;
-    if (sample.is_display_target && sample.capture_expected)
-        updatePresentAttribution(presentTargetPidForSelection(), /*force=*/false);
     sample.capture_expected = diagnostics::CaptureProgressExpected(snapshot.lifecycle);
     sample.frames_captured = snapshot.capture.frames_captured;
     sample.elapsed_seconds = snapshot.elapsed_seconds;
@@ -2492,9 +2945,7 @@ void QuickApplication::observeWindowCaptureStall(const exosnap::engine::Recordin
     }
     const diagnostics::WindowTargetFacts facts =
         diagnostics::GatherWindowTargetFacts(reinterpret_cast<HWND>(evidence_target_hwnd_));
-    // PresentMon's verdict when it happens to be available (elevation- and
-    // opt-in-gated). It only ever refines the cause; it never decides whether the
-    // stall is reported.
+    // The snapshot carries the classified mode only for a fresh observation of the current process.
     const bool present_fse =
         snapshot.capture.present_mode_availability == exosnap::engine::MetricAvailability::Available &&
         snapshot.capture.source_present_mode == exosnap::engine::PresentMode::ExclusiveFullscreen;
@@ -2697,11 +3148,130 @@ void QuickApplication::applyDiagnosticsFix(const QString& fix_id) {
 }
 
 void QuickApplication::wireSettingsCommands() {
+    QObject::connect(&shell_adapter_, &ShellAdapter::audioProfileRequested, &settings_adapter_, [this]() {
+        emit shell_adapter_.navigateToPageRequested(ShellAdapter::RecordPage);
+        settings_adapter_.requestSettingsFocus(SettingsAdapter::FocusTarget::AudioSources);
+    });
+    settings_adapter_.setAudioRouting(&audio_routing_adapter_);
+    QObject::connect(&settings_adapter_, &SettingsAdapter::recordingContextChanged, &audio_routing_adapter_, [this]() {
+        settings_camera_target_ = {};
+        settings_gamepad_target_ = {};
+        bindVisualSettingsTargets();
+        recording_coordinator_->SetWebcamSettingsPreviewActive(
+            !isolated_edit_harness_ && webcam_preview_feed_.hasViewers() &&
+            !(settings_adapter_.recordingActive() && settings_adapter_.editingNextRecording()));
+        refreshVisualSettingsPreview();
+        const auto& displayed = settings_adapter_.displayedConfig();
+        audio_routing_adapter_.refresh(
+            displayed.audio_intent.value_or(engine::AudioIntent{engine::TrackGraph1Intent{}}),
+            displayed.audio_read_only || settings_adapter_.controlsLocked(),
+            QString::fromStdString(displayed.audio_validation_error));
+    });
+    audio_routing_adapter_.configure(
+        [this](const engine::AudioIntent& intent, QString& error) {
+            auto candidate = live_config_;
+            candidate.audio_intent = intent;
+            candidate = SanitizePresetConfig(std::move(candidate));
+            if (!preset_store_.Save(preset_registry_.Presets(), preset_registry_.SelectedId(), candidate, &error))
+                return false;
+            live_config_ = std::move(candidate);
+            if (settings_adapter_.recordingActive())
+                draft_changed_during_recording_ = true;
+            settings_adapter_.setConfig(live_config_);
+            refreshPresetState();
+            synchronizeRecordState();
+            return true;
+        },
+        [this]() {
+            return ObserveRecordingAudioEnvironment(selectedCaptureTarget().value_or(engine::CaptureTarget{}),
+                                                    capabilities_.runtime.os.build_number,
+                                                    live_config_.audio_intent ? &*live_config_.audio_intent : nullptr);
+        },
+        [this](engine::AudioSourceId id, bool muted) {
+            return recording_coordinator_->SetAudioSourceMuted(id, muted);
+        });
+    audio_routing_adapter_.refresh(live_config_.audio_intent.value_or(engine::AudioIntent{engine::TrackGraph1Intent{}}),
+                                   live_config_.audio_read_only,
+                                   QString::fromStdString(live_config_.audio_validation_error));
+    audio_routing_meter_timer_.setInterval(100);
+    QObject::connect(&audio_routing_meter_timer_, &QTimer::timeout, &audio_routing_adapter_, [this]() {
+        const auto active = recording_coordinator_->ActiveAudioPlan();
+        const auto revision = active && locksCaptureTargets(recording_coordinator_->State())
+                                  ? std::optional<engine::ConfigRevision>{active->revision}
+                                  : std::nullopt;
+        if (revision != audio_routing_active_revision_) {
+            audio_routing_active_revision_ = revision;
+            audio_routing_adapter_.setActivePlan(revision ? active : std::nullopt);
+        }
+        const auto meters = recording_coordinator_->LatestAudioRoutingMeters();
+        audio_routing_adapter_.setMeters(meters.sources, meters.tracks, meters.physical);
+        diagnostics_adapter_.setAudioResources(audio_routing_adapter_.resourceDiagnostics());
+        diagnostics_adapter_.setClipResources(
+            recording_clip_adapter_.diagnosticResources(recording_coordinator_->RecordingStorageReserveBytes()));
+    });
+    audio_routing_meter_timer_.start();
     QObject::connect(&settings_adapter_, &SettingsAdapter::configEdited, &settings_adapter_,
                      [this]() { applySettingsConfigEdit(); });
+    QObject::connect(&settings_adapter_, &SettingsAdapter::activeVisualSceneEdited, &settings_adapter_, [this] {
+        const auto* scene = settings_adapter_.activeVisualScene();
+        if (!scene)
+            return;
+        const auto target = VisualPilotTarget(*scene, "org.exosnap.webcam/camera", visual_registry_,
+                                              {visual_camera_source_, visual_camera_item_});
+        const auto camera = ProjectSceneWebcam(*scene, target.first, target.second);
+        recording_coordinator_->SetWebcamSettings(camera.succeeded() ? resolveVisualWebcam(*camera.value())
+                                                                     : WebcamSettings{});
+        updateVisualSources(visual_demand_);
+        bindVisualSettingsTargets();
+        synchronizeRecordState();
+    });
+    QObject::connect(&settings_adapter_, &SettingsAdapter::visualDetailsRequested, &settings_adapter_,
+                     [this](engine::VisualAddress target, engine::SceneItemId item) {
+                         if (!visual_sources_ || target.runtime.value == 0 || target != settings_camera_target_ ||
+                             item != settings_camera_item_ ||
+                             (settings_adapter_.recordingActive() && settings_adapter_.editingNextRecording()))
+                             return;
+                         const auto current = visual_sources_->CurrentAddress(target.source);
+                         if (!current || *current != target)
+                             return;
+                         emit shell_adapter_.navigateToPageRequested(ShellAdapter::SettingsPage);
+                         settings_adapter_.requestSettingsFocus(SettingsAdapter::FocusTarget::Webcam);
+                     });
+    QObject::connect(
+        &settings_adapter_, &SettingsAdapter::visualRetryRequested, &settings_adapter_,
+        [this](const ActionInvocation& invocation, bool record) {
+            if (!visual_sources_ || invocation.target.runtime.value == 0 ||
+                (!record && settings_adapter_.recordingActive() && settings_adapter_.editingNextRecording()))
+                return;
+            const auto& config = record ? settings_adapter_.sessionConfig() : settings_adapter_.displayedConfig();
+            const auto source = std::ranges::find_if(
+                config.visual_scene.sources, [&](const auto& row) { return row.id == invocation.target.source; });
+            const auto current = visual_sources_->CurrentAddress(invocation.target.source);
+            if (config.visual_read_only || source == config.visual_scene.sources.end() || !current ||
+                *current != invocation.target ||
+                (record
+                     ? invocation.target.source != visual_gamepad_source_
+                     : (invocation.target != settings_camera_target_ && invocation.target != settings_gamepad_target_)))
+                return;
+            const auto* type = visual_registry_.FindVisualSource(source->type_id);
+            if (!type || !ValidateVisualAction(invocation, *type, *source, *current).succeeded())
+                return;
+            const auto action = std::ranges::find_if(type->actions, [&](const auto& row) {
+                return row.id == invocation.action_id && row.operation == ActionOperation::Retry;
+            });
+            if (action == type->actions.end())
+                return;
+            const auto result = visual_sources_->Retry(invocation.target);
+            if (!result.succeeded())
+                diagnostics::AppLog::warning(QStringLiteral("visual"), QString::fromStdString(result.error()->context));
+            bindVisualSettingsTargets();
+        });
     QObject::connect(&settings_adapter_, &SettingsAdapter::appSettingsEdited, &settings_adapter_, [this]() {
         const QString previous_update_channel = settings_.update_channel;
+        const bool previously_asked_admin = settings_.ask_admin_for_diagnostics;
         settings_ = settings_adapter_.appSettings();
+        if (previously_asked_admin && !settings_.ask_admin_for_diagnostics)
+            setPrivilegedDiagnostics(false);
         record_preview_adapter_.setPreviewFrameRate(settings_.preview_frame_rate);
         persistAppSettings(SettingsWriteIntent::UserEdit);
         if (settings_.update_channel != previous_update_channel)
@@ -2721,6 +3291,7 @@ void QuickApplication::wireSettingsCommands() {
         // settings edit alone. A toggle made this way could silently stay inert
         // for the rest of the recording it was meant to affect.
         overlay_adapter_.setAppSettings(settings_);
+        synchronizeRecordState();
     });
 
     QObject::connect(&settings_adapter_, &SettingsAdapter::presetSelected, &settings_adapter_,
@@ -2760,11 +3331,10 @@ void QuickApplication::wireSettingsCommands() {
 }
 
 void QuickApplication::syncConfigMirrors() {
-    // Settings mirror. Cheap enough for a user click; deliberately NOT called
-    // from the webcam-overlay drag, which is per-frame -- that field is not on
-    // the Settings surface at all, so applySettingsConfigEdit restores it from
-    // the owner instead of relying on this push.
+    // Hydration preserves the active/next split inside SettingsAdapter.
     settings_adapter_.setConfig(live_config_);
+    if (settings_adapter_.recordingActive())
+        return;
     // Record mirror. The audio rows are editable from BOTH surfaces (Record's
     // source toggles and the Settings audio section write the same enable/
     // separate flags), so a Settings edit has to land back in the view model or
@@ -2818,8 +3388,8 @@ bool QuickApplication::persistAppSettings(SettingsWriteIntent intent) {
                                  QStringLiteral("Failed to write %1").arg(settings_store_.SettingsFilePath()));
     notifications::NotificationEvent event;
     event.type = notifications::NotificationType::SettingsSaveFailed;
-    event.title = QStringLiteral("Settings could not be saved");
-    event.body = QStringLiteral("The change may be lost when ExoSnap restarts.");
+    event.title = QCoreApplication::translate("QuickApplication", "Settings could not be saved");
+    event.body = QCoreApplication::translate("QuickApplication", "The change may be lost when ExoSnap restarts.");
     notifications_adapter_.manager().Enqueue(std::move(event));
     return false;
 }
@@ -2846,16 +3416,36 @@ void QuickApplication::applyWindowCaptureExclusion() {
 }
 
 void QuickApplication::applySettingsConfigEdit() {
+    if (settings_adapter_.controlsLocked())
+        return;
     RecordingPresetConfig edited = settings_adapter_.config();
-    // The adapter mirrors the whole struct but the Settings surface exposes only
-    // part of it. Capture target/region, the countdown and the webcam overlay
-    // rect are Record-owned and are never edited here, so the adapter's copies
-    // of them are as old as the last push -- taking them wholesale is what
-    // reverted the user's capture source the moment they changed a codec.
+    // Target and countdown remain Record-owned. Visual fields are already
+    // scoped source/item transactions and must not be replaced with stale copies.
     edited.capture = live_config_.capture;
     edited.countdown_seconds = live_config_.countdown_seconds;
-    edited.webcam.overlay = live_config_.webcam.overlay;
+
+    if (edited.audio_intent) {
+        if (const auto* legacy = std::get_if<engine::LegacyRows25Intent>(&*edited.audio_intent)) {
+            auto synchronized = SynchronizeLegacyAudioRows(*legacy, edited.audio);
+            if (!synchronized.succeeded()) {
+                settings_adapter_.setConfig(live_config_);
+                return;
+            }
+            edited.audio_intent = std::move(*synchronized.value());
+        } else if (auto* graph = std::get_if<engine::TrackGraph1Intent>(&*edited.audio_intent)) {
+            graph->limiter = {edited.audio.limiter_enabled, edited.audio.limiter_ceiling_db};
+        }
+    }
     live_config_ = std::move(edited);
+    audio_routing_adapter_.refresh(live_config_.audio_intent.value_or(engine::AudioIntent{engine::TrackGraph1Intent{}}),
+                                   live_config_.audio_read_only,
+                                   QString::fromStdString(live_config_.audio_validation_error));
+    if (settings_adapter_.recordingActive()) {
+        draft_changed_during_recording_ = true;
+        persistLiveConfig();
+        refreshPresetState();
+        return;
+    }
     // Audio rows and the webcam enable/mirror flags ARE editable here, so the
     // Record-side mirror has to follow.
     record_view_model_.audio_ui_state = live_config_.audio;
@@ -2877,7 +3467,16 @@ void QuickApplication::applySettingsConfigEdit() {
 
 void QuickApplication::applyPresetConfig(RecordingPresetConfig config) {
     live_config_ = SanitizePresetConfig(std::move(config));
+    audio_routing_adapter_.refresh(live_config_.audio_intent.value_or(engine::AudioIntent{engine::TrackGraph1Intent{}}),
+                                   live_config_.audio_read_only,
+                                   QString::fromStdString(live_config_.audio_validation_error));
     settings_adapter_.setConfig(live_config_);
+    if (settings_adapter_.recordingActive()) {
+        draft_changed_during_recording_ = true;
+        persistLiveConfig();
+        refreshPresetState();
+        return;
+    }
     recording_coordinator_->SetOutputSettings(live_config_.output);
     recording_coordinator_->SetVideoSettings(live_config_.video);
     recording_coordinator_->SetWebcamSettings(webcamSettingsForCapture());
@@ -2889,12 +3488,493 @@ void QuickApplication::applyPresetConfig(RecordingPresetConfig config) {
     synchronizeRecordState();
 }
 
+void QuickApplication::initializeVisualSources() {
+    const auto accept = [this](const auto& result) {
+        if (result.succeeded())
+            return true;
+        diagnostics::AppLog::error(QStringLiteral("visual"), QString::fromStdString(result.error()->context));
+        webcam_error_ = QCoreApplication::translate("QuickApplication", "Visual sources could not be prepared.");
+        return false;
+    };
+
+    visual_runtime_ = std::make_shared<engine::VisualSceneRuntime>(engine::VisualBudgetPolicy{});
+    auto consumer = visual_runtime_->RegisterConsumer();
+    if (!accept(consumer))
+        return;
+    settings_visual_consumer_ = *consumer.value();
+
+    auto camera_hooks = recording_coordinator_->CreateWebcamControlHooks(
+        &record_view_model_adapter_,
+        [this](const toml::table& table) -> engine::Outcome<WebcamSettings> {
+            auto camera = ProjectWebcamSettings(table);
+            if (!camera.succeeded())
+                return *camera.error();
+            return resolveVisualWebcam(std::move(*camera.value()));
+        },
+        [this] { visualControlSettled(); });
+    const auto start = std::move(camera_hooks.request_start);
+    camera_hooks.request_start = [this, start](engine::SourceToken token, WebcamSettings camera,
+                                               engine::VisualPublicationWriter writer,
+                                               std::function<void(SourceStatus)> status) {
+        admitted_visual_camera_mode_ = camera;
+        start(token, std::move(camera), std::move(writer), std::move(status));
+    };
+    const auto update = std::move(camera_hooks.request_update);
+    camera_hooks.request_update = [this, update](engine::SourceToken token, WebcamSettings camera,
+                                                 engine::VisualPublicationWriter writer) {
+        admitted_visual_camera_mode_ = camera;
+        update(token, std::move(camera), std::move(writer));
+    };
+    const auto stop = std::move(camera_hooks.request_stop);
+    camera_hooks.request_stop = [this, stop] {
+        if (!recording_coordinator_->VisualSessionOwnsDevice())
+            admitted_visual_camera_mode_.reset();
+        stop();
+    };
+    auto gamepad_hooks = gamepad_overlay_.CreateControlHooks(visual_runtime_);
+    refreshVisualGamepadChoices();
+    visual_camera_choices_.revision = 1;
+    visual_camera_choices_.choices.push_back(
+        {"", {"", QCoreApplication::translate("QuickApplication", "Automatic").toStdString()}, true, {}});
+    if (!accept(RegisterWebcamModule(
+            visual_registry_, std::move(camera_hooks),
+            [this](const VisualSourceRecord& source) {
+                return RetainVisualChoice(visual_camera_choices_, source.settings["device_id"].value_or(std::string{}));
+            })) ||
+        !accept(RegisterGamepadModule(
+            visual_registry_, std::move(gamepad_hooks),
+            [this](const VisualSourceRecord& source) {
+                return RetainVisualChoice(visual_gamepad_choices_, source.settings["device"].value_or(std::string{}));
+            },
+            [this](const VisualSourceRecord& source) {
+                return RetainVisualChoice(visual_layout_choices_,
+                                          source.settings["layout"].value_or(std::string{"auto"}));
+            },
+            [this](const VisualSourceRecord& source) {
+                ChoiceSnapshot choices{visual_gamepad_choices_.revision, {}};
+                const auto saved_device = QString::fromStdString(source.settings["device"].value_or(std::string{}));
+                const bool current_source = source.id == visual_gamepad_source_;
+                const auto device = current_source && !gamepad_overlay_.sessionDevice().isEmpty()
+                                        ? gamepad_overlay_.sessionDevice()
+                                        : saved_device;
+                for (const auto& option : gamepad_overlay_.viewsForDevice(device)) {
+                    const auto row = option.toMap();
+                    choices.choices.push_back({row.value(QStringLiteral("value")).toString().toStdString(),
+                                               {"", row.value(QStringLiteral("label")).toString().toStdString()},
+                                               row.value(QStringLiteral("selectable")).toBool(),
+                                               {}});
+                }
+                return RetainVisualChoice(choices, source.settings["view"].value_or(std::string{"2d"}));
+            })) ||
+        !accept(visual_registry_.Seal()))
+        return;
+    settings_adapter_.setVisualRegistry(&visual_registry_);
+    visual_sources_ =
+        std::make_unique<VisualSourceManager>(visual_registry_, *visual_runtime_, [this](SourceStatus status) {
+            if (shutting_down_visual_sources_)
+                return;
+            if (status.token.address == settings_camera_target_)
+                settings_adapter_.setWebcamSourceStatus(status);
+            if (status.token.address.source == visual_camera_source_) {
+                webcam_error_ =
+                    status.reason && (status.phase == SourcePhase::Failed || status.phase == SourcePhase::Waiting)
+                        ? QCoreApplication::translate("QuickApplication", "Camera unavailable: %1")
+                              .arg(QString::fromStdString(status.reason->context))
+                        : QString{};
+                refreshVisualSettingsPreview();
+            }
+            record_preview_adapter_.visualContentChanged();
+            synchronizeRecordState();
+        });
+    QObject::connect(&gamepad_overlay_, &GamepadOverlay::devicesChanged, &record_view_model_adapter_,
+                     [this] { refreshVisualGamepadChoices(); });
+    QObject::connect(&settings_adapter_, &SettingsAdapter::visualSessionChoiceChanged, &gamepad_overlay_,
+                     [this](const QString& source, const QString& path, const QString& choice) {
+                         if (path == QStringLiteral("device") &&
+                             engine::FromUuid<engine::VisualSourceId>(source.toStdString()) == visual_gamepad_source_)
+                             gamepad_overlay_.setSessionDevice(choice);
+                     });
+    QObject::connect(&gamepad_overlay_, &GamepadOverlay::viewsChanged, &record_view_model_adapter_,
+                     [this] { refreshVisualGamepadChoices(); });
+    QObject::connect(&gamepad_overlay_, &GamepadOverlay::visualBindingInvalidated, &record_view_model_adapter_, [this] {
+        if (!shutting_down_visual_sources_ && visual_sources_) {
+            visual_sources_->RepublishScene();
+            record_preview_adapter_.visualContentChanged();
+        }
+    });
+    QObject::connect(&gamepad_overlay_, &GamepadOverlay::frameChanged, &record_view_model_adapter_, [this] {
+        if (!shutting_down_visual_sources_)
+            record_preview_adapter_.visualContentChanged();
+    });
+    QObject::connect(
+        &gamepad_overlay_, &GamepadOverlay::visualControlSettled, &record_view_model_adapter_,
+        [this] { visualControlSettled(); }, Qt::QueuedConnection);
+    const auto camera_target =
+        VisualPilotTarget(live_config_.visual_scene, "org.exosnap.webcam/camera", visual_registry_);
+    visual_camera_source_ = camera_target.first;
+    visual_camera_item_ = camera_target.second;
+    const auto gamepad_target =
+        VisualPilotTarget(live_config_.visual_scene, "org.exosnap.gamepad/controller", visual_registry_);
+    visual_gamepad_source_ = gamepad_target.first;
+    visual_gamepad_item_ = gamepad_target.second;
+    bindVisualSettingsTargets();
+    record_preview_adapter_.setVisualRuntime(visual_runtime_, visual_camera_item_);
+    recording_coordinator_->SetVisualRuntime(visual_runtime_, [this](uint8_t demand) { updateVisualSources(demand); });
+    recording_coordinator_->SetVisualOverlayAcknowledgement([this] { return acceptedWebcamOverlay(); });
+}
+
+void QuickApplication::refreshVisualGamepadChoices() {
+    const auto update = [](ChoiceSnapshot& destination, const QVariantList& options, bool layouts) {
+        destination.choices.clear();
+        if (destination.revision != UINT64_MAX)
+            ++destination.revision;
+        for (const auto& option : options) {
+            const auto row = option.toMap();
+            std::string id;
+            if (layouts) {
+                const int index = row.value(QStringLiteral("value")).toInt();
+                id = index < 0 ? "auto" : std::string(kGamepadOverlayArtworkIds.at(static_cast<size_t>(index)));
+            } else {
+                id = row.value(QStringLiteral("value")).toString().toStdString();
+            }
+            destination.choices.push_back({std::move(id),
+                                           {"", row.value(QStringLiteral("label")).toString().toStdString()},
+                                           row.value(QStringLiteral("selectable"), true).toBool(),
+                                           {},
+                                           row.value(QStringLiteral("sessionOnly")).toBool()});
+        }
+    };
+    update(visual_gamepad_choices_, gamepad_overlay_.devices(), false);
+    update(visual_layout_choices_, gamepad_overlay_.layouts(), true);
+    settings_adapter_.refreshVisualOptions();
+}
+
+void QuickApplication::updateVisualSources(uint8_t demand) {
+    visual_demand_ = isolated_edit_harness_ ? 0 : demand;
+    if (!visual_sources_ || shutting_down_visual_sources_ || updating_visual_sources_)
+        return;
+    const QScopedValueRollback guard(updating_visual_sources_, true);
+    const auto& record_config = settings_adapter_.recordingActive() ? settings_adapter_.sessionConfig() : live_config_;
+    auto desired = record_config.visual_read_only ? VisualSceneConfig{} : record_config.visual_scene;
+    const auto camera_target = VisualPilotTarget(desired, "org.exosnap.webcam/camera", visual_registry_,
+                                                 {visual_camera_source_, visual_camera_item_});
+    visual_camera_source_ = camera_target.first;
+    visual_camera_item_ = camera_target.second;
+    const auto gamepad_target = VisualPilotTarget(desired, "org.exosnap.gamepad/controller", visual_registry_,
+                                                  {visual_gamepad_source_, visual_gamepad_item_});
+    // A runtime-only device selection belongs to the previous source.
+    if (gamepad_target.first != visual_gamepad_source_)
+        gamepad_overlay_.setSessionDevice({});
+    visual_gamepad_source_ = gamepad_target.first;
+    visual_gamepad_item_ = gamepad_target.second;
+    const bool verification = !recording_coordinator_->VerificationWebcamSourceName().isEmpty();
+    if (verification) {
+        const auto camera_source = std::ranges::find_if(
+            desired.sources, [this](const auto& source) { return source.id == visual_camera_source_; });
+        if (camera_source != desired.sources.end())
+            camera_source->enabled = true;
+    }
+    const auto camera_projection = ProjectSceneWebcam(desired, visual_camera_source_, visual_camera_item_);
+    const auto camera = camera_projection.succeeded() ? *camera_projection.value() : WebcamSettings{};
+    const auto resolved = resolveVisualWebcam(camera);
+    const auto gamepad_projection = ProjectSceneGamepad(desired, visual_gamepad_source_, visual_gamepad_item_);
+    gamepad_overlay_.Configure(gamepad_projection.succeeded() ? *gamepad_projection.value() : GamepadOverlaySettings{});
+    record_preview_adapter_.setVisualRuntime(visual_runtime_, visual_camera_item_);
+    const bool restart_camera = visual_effective_camera_mode_ && !recording_coordinator_->VisualSessionOwnsDevice() &&
+                                (resolved.device_id != visual_effective_camera_mode_->device_id ||
+                                 resolved.width != visual_effective_camera_mode_->width ||
+                                 resolved.height != visual_effective_camera_mode_->height ||
+                                 resolved.fps != visual_effective_camera_mode_->fps);
+    auto validated = ValidateVisualScene(desired, visual_registry_);
+    if (!validated.succeeded()) {
+        diagnostics::AppLog::error(QStringLiteral("visual"), QString::fromStdString(validated.error()->context));
+        return;
+    }
+    auto serialized = WriteVisualScene(*validated.value());
+    if (!serialized.succeeded()) {
+        diagnostics::AppLog::error(QStringLiteral("visual"), QString::fromStdString(serialized.error()->context));
+        return;
+    }
+    const auto camera_record_changed = [&] {
+        if (!accepted_visual_scene_)
+            return true;
+        const auto find = [this](const VisualSceneConfig& scene) {
+            return std::ranges::find_if(scene.sources,
+                                        [this](const auto& source) { return source.id == visual_camera_source_; });
+        };
+        const auto before = find(*accepted_visual_scene_);
+        const auto after = find(*validated.value());
+        return before == accepted_visual_scene_->sources.end() || after == validated.value()->sources.end() ||
+               before->settings != after->settings || before->enabled != after->enabled;
+    }();
+    if ((restart_camera || verification != visual_verification_source_) && !camera_record_changed) {
+        if (const auto address = visual_sources_->CurrentAddress(visual_camera_source_)) {
+            const auto retried = visual_sources_->Retry(*address);
+            if (!retried.succeeded())
+                diagnostics::AppLog::warning(QStringLiteral("visual"),
+                                             QString::fromStdString(retried.error()->context));
+            else
+                visual_effective_camera_mode_ = resolved;
+        }
+    } else {
+        visual_effective_camera_mode_ = resolved;
+    }
+    visual_verification_source_ = verification;
+    bool scene_changed = !accepted_visual_scene_;
+    if (accepted_visual_scene_) {
+        const auto accepted = WriteVisualScene(*accepted_visual_scene_);
+        scene_changed = !accepted.succeeded() || *serialized.value() != *accepted.value();
+    }
+    if (scene_changed) {
+        if (visual_revision_.value == UINT64_MAX)
+            return;
+        const auto applied = visual_sources_->ApplyDesired(*validated.value(), {++visual_revision_.value});
+        if (!applied.succeeded()) {
+            diagnostics::AppLog::warning(QStringLiteral("visual"), QString::fromStdString(applied.error()->context));
+        } else {
+            const auto accepted_at = gamepad::NowCapture100ns();
+            accepted_visual_scene_ = std::move(*validated.value());
+            accepted_visual_revision_ = *applied.value();
+            accepted_visual_qpc_100ns_ = accepted_at;
+        }
+    }
+    // Add new owners before removing old ones so ownership handoff never creates zero demand.
+    for (const auto consumer :
+         {VisualConsumer::RecordPreview, VisualConsumer::SettingsPreview, VisualConsumer::Recording})
+        if ((visual_demand_ & static_cast<uint8_t>(consumer)) != 0)
+            visual_sources_->SetConsumerDemand(consumer, true);
+    for (const auto consumer :
+         {VisualConsumer::RecordPreview, VisualConsumer::SettingsPreview, VisualConsumer::Recording})
+        if ((visual_demand_ & static_cast<uint8_t>(consumer)) == 0)
+            visual_sources_->SetConsumerDemand(consumer, false);
+    bindVisualSettingsTargets();
+    refreshVisualSettingsPreview();
+    record_preview_adapter_.visualContentChanged();
+}
+
+std::optional<engine::AppliedWebcamOverlay> QuickApplication::acceptedWebcamOverlay() const {
+    if (!accepted_visual_scene_ || accepted_visual_revision_.value == 0)
+        return std::nullopt;
+    const auto& scene = *accepted_visual_scene_;
+    const auto camera = std::ranges::find_if(scene.sources, [this](const auto& source) {
+        return source.id == visual_camera_source_ && source.type_id == "org.exosnap.webcam/camera";
+    });
+    const auto item = std::ranges::find_if(scene.items, [this](const auto& item) {
+        return item.id == visual_camera_item_ && item.source == visual_camera_source_;
+    });
+    if (camera == scene.sources.end() || item == scene.items.end())
+        return std::nullopt;
+    const auto& properties = item->properties;
+    const auto& placement = properties.placement;
+    const auto& key = item->chroma_key;
+    const auto rgb = key.active_color();
+    engine::AppliedWebcamOverlay acknowledgement;
+    acknowledgement.sequence = accepted_visual_revision_.value;
+    acknowledgement.applied_qpc_100ns = accepted_visual_qpc_100ns_;
+    acknowledgement.applied = {.enabled = camera->enabled && properties.output_visible,
+                               .overlay_x_norm = placement.x,
+                               .overlay_y_norm = placement.y,
+                               .overlay_w_norm = placement.w,
+                               .overlay_h_norm = placement.h,
+                               .mirror = placement.mirror,
+                               .opacity = properties.opacity,
+                               .chroma_key_enabled = key.enabled,
+                               .chroma_r = rgb.r,
+                               .chroma_g = rgb.g,
+                               .chroma_b = rgb.b,
+                               .chroma_tolerance = key.tolerance,
+                               .chroma_softness = key.softness,
+                               .chroma_spill_reduction = key.spill_reduction};
+    return acknowledgement;
+}
+
+void QuickApplication::visualControlSettled() {
+    if (!visual_sources_ || shutting_down_visual_sources_ || updating_visual_sources_)
+        return;
+    const QScopedValueRollback guard(updating_visual_sources_, true);
+    visual_sources_->CollectRetired();
+    refreshVisualSettingsPreview();
+    record_preview_adapter_.visualContentChanged();
+}
+
+void QuickApplication::refreshVisualSettingsPreview(bool allow_busy_retry) {
+    if (!visual_runtime_ || !visual_sources_ || settings_visual_consumer_ == 0 || shutting_down_visual_sources_) {
+        settings_adapter_.setWebcamSourceStatus(std::nullopt);
+        return;
+    }
+    settings_adapter_.setWebcamSourceStatus(visual_sources_->Status(settings_camera_target_));
+    const auto address = visual_sources_->CurrentAddress(visual_camera_source_);
+    const auto clear = [this] {
+        webcam_preview_feed_.setFrame({});
+        if (settings_visual_address_)
+            visual_runtime_->InvalidateImage(settings_visual_consumer_, *settings_visual_address_);
+        settings_visual_address_.reset();
+    };
+    if (!webcam_preview_feed_.hasViewers() || !address ||
+        (settings_adapter_.recordingActive() && settings_adapter_.editingNextRecording())) {
+        clear();
+        return;
+    }
+    if (settings_visual_address_ != address) {
+        clear();
+        settings_visual_address_ = address;
+    }
+    engine::VisualReadLease image;
+    const auto result = visual_runtime_->TryReadImage(settings_visual_consumer_, *address, image);
+    if (result == engine::ReadResult::Updated && settings_visual_generation_ != UINT64_MAX) {
+        // Only the Settings surface crosses this copy boundary; recording reads host pins directly.
+        auto copy = std::make_shared<engine::WebcamFrameSnapshot>(image.Image());
+        copy->generation = ++settings_visual_generation_;
+        image.Reset();
+        webcam_preview_feed_.setFrame(std::move(copy));
+    } else if (result != engine::ReadResult::Unchanged) {
+        image.Reset();
+        if (result != engine::ReadResult::Busy)
+            clear();
+        if (result == engine::ReadResult::Busy && allow_busy_retry && !settings_visual_retry_queued_) {
+            settings_visual_retry_queued_ = true;
+            QMetaObject::invokeMethod(
+                &record_view_model_adapter_,
+                [this] {
+                    settings_visual_retry_queued_ = false;
+                    refreshVisualSettingsPreview(false);
+                },
+                Qt::QueuedConnection);
+        }
+    }
+}
+
+void QuickApplication::bindVisualSettingsTargets() {
+    if (!visual_registry_.IsSealed())
+        return;
+    const auto& record_config = settings_adapter_.recordingActive() ? settings_adapter_.sessionConfig() : live_config_;
+    const auto record_gamepad = VisualPilotTarget(record_config.visual_scene, "org.exosnap.gamepad/controller",
+                                                  visual_registry_, {visual_gamepad_source_, visual_gamepad_item_});
+    engine::VisualAddress record_address{record_gamepad.first, {}};
+    if (visual_sources_) {
+        if (const auto current = visual_sources_->CurrentAddress(record_gamepad.first))
+            record_address = *current;
+    }
+    settings_adapter_.setRecordGamepadTarget(record_address, record_gamepad.second);
+    const auto record_camera = VisualPilotTarget(record_config.visual_scene, "org.exosnap.webcam/camera",
+                                                 visual_registry_, {visual_camera_source_, visual_camera_item_});
+    engine::VisualAddress record_camera_address{record_camera.first, {}};
+    if (visual_sources_) {
+        if (const auto current = visual_sources_->CurrentAddress(record_camera.first))
+            record_camera_address = *current;
+    }
+    settings_adapter_.setRecordWebcamTarget(record_camera_address, record_camera.second);
+    const auto& scene = settings_adapter_.displayedConfig().visual_scene;
+    const auto camera = VisualPilotTarget(scene, "org.exosnap.webcam/camera", visual_registry_,
+                                          {settings_camera_target_.source, settings_camera_item_});
+    const auto gamepad = VisualPilotTarget(scene, "org.exosnap.gamepad/controller", visual_registry_,
+                                           {settings_gamepad_target_.source, settings_gamepad_item_});
+    const bool native_scope = !settings_adapter_.recordingActive() || !settings_adapter_.editingNextRecording();
+    const auto address = [&](engine::VisualSourceId source) {
+        engine::VisualAddress target{source, {}};
+        if (native_scope && visual_sources_) {
+            if (const auto current = visual_sources_->CurrentAddress(source))
+                target = *current;
+        }
+        return target;
+    };
+    const auto camera_address = address(camera.first);
+    const auto gamepad_address = address(gamepad.first);
+    if (camera_address != settings_camera_target_ || camera.second != settings_camera_item_ ||
+        gamepad_address != settings_gamepad_target_ || gamepad.second != settings_gamepad_item_) {
+        settings_camera_target_ = camera_address;
+        settings_camera_item_ = camera.second;
+        settings_gamepad_target_ = gamepad_address;
+        settings_gamepad_item_ = gamepad.second;
+        settings_adapter_.setVisualTargets(camera_address, camera.second, gamepad_address, gamepad.second);
+    }
+    settings_adapter_.setWebcamSourceStatus(native_scope && visual_sources_ ? visual_sources_->Status(camera_address)
+                                                                            : std::nullopt);
+}
+engine::Outcome<WebcamSettings> QuickApplication::webcamSettingsForEdit() const {
+    const auto& config = settings_adapter_.recordingActive() ? settings_adapter_.sessionConfig() : live_config_;
+    if (config.visual_read_only)
+        return engine::EngineError{.context = "Visual settings are read-only"};
+    const auto target = VisualPilotTarget(config.visual_scene, "org.exosnap.webcam/camera", visual_registry_,
+                                          {visual_camera_source_, visual_camera_item_});
+    return ProjectSceneWebcam(config.visual_scene, target.first, target.second);
+}
+
+bool QuickApplication::commitRecordWebcamEdit(const WebcamSettings& settings) {
+    const auto& current = settings_adapter_.recordingActive() ? settings_adapter_.sessionConfig() : live_config_;
+    if (current.visual_read_only)
+        return false;
+    const auto target = VisualPilotTarget(current.visual_scene, "org.exosnap.webcam/camera", visual_registry_,
+                                          {visual_camera_source_, visual_camera_item_});
+    auto edited = EditSceneWebcam(current.visual_scene, target.first, target.second, settings, visual_registry_);
+    if (!edited.succeeded())
+        return false;
+    auto candidate = current;
+    candidate.visual_scene = std::move(*edited.value());
+    if (!NormalizedConfigEquals(current, candidate)) {
+        if (settings_adapter_.recordingActive())
+            settings_adapter_.updateActiveWebcam(target.first, target.second, settings);
+        else {
+            live_config_ = std::move(candidate);
+            settings_adapter_.setConfig(live_config_);
+        }
+    }
+    recording_coordinator_->SetWebcamSettings(webcamSettingsForCapture());
+    bindVisualSettingsTargets();
+    return true;
+}
+
 WebcamSettings QuickApplication::webcamSettingsForCapture() const {
-    WebcamSettings resolved = live_config_.webcam;
+    const auto& config = settings_adapter_.recordingActive() ? settings_adapter_.sessionConfig() : live_config_;
+    const auto target = VisualPilotTarget(config.visual_scene, "org.exosnap.webcam/camera", visual_registry_,
+                                          {visual_camera_source_, visual_camera_item_});
+    const auto projected = ProjectSceneWebcam(config.visual_scene, target.first, target.second);
+    return projected.succeeded() ? resolveVisualWebcam(*projected.value()) : WebcamSettings{};
+}
+
+WebcamSettings QuickApplication::resolveVisualWebcam(WebcamSettings resolved) const {
     if (resolved.device_id.empty()) {
         resolved.device_id = default_webcam_device_id_;
     }
+    // Same resolution as the Settings page shows, so the reader asks for a
+    // native mode the camera has instead of falling back to its default one.
+    const auto formats = webcam_formats_.constFind(QString::fromStdString(resolved.device_id));
+    if (formats != webcam_formats_.cend()) {
+        const WebcamCaptureMode mode =
+            ResolveWebcamCaptureMode(*formats, resolved.width, resolved.height, resolved.fps);
+        resolved.width = mode.width;
+        resolved.height = mode.height;
+        resolved.fps = mode.fps;
+    }
+    if (recording_coordinator_->VisualSessionOwnsDevice() && admitted_visual_camera_mode_) {
+        resolved.device_id = admitted_visual_camera_mode_->device_id;
+        resolved.width = admitted_visual_camera_mode_->width;
+        resolved.height = admitted_visual_camera_mode_->height;
+        resolved.fps = admitted_visual_camera_mode_->fps;
+    }
     return resolved;
+}
+
+void QuickApplication::enumerateWebcamFormats(const std::string& device_id) {
+    // Opening a camera to list its modes and controls takes long enough to stall the UI, so
+    // it runs on a pool thread and reports back through the application object;
+    // the adapter is resolved on the GUI thread, where its lifetime is decided.
+    QPointer<SettingsAdapter> adapter(&settings_adapter_);
+    QThreadPool::globalInstance()->start([this, adapter, device_id]() {
+        WebcamDeviceProbe probe = WebcamService::ProbeDevice(device_id);
+        QMetaObject::invokeMethod(
+            QCoreApplication::instance(),
+            [this, adapter, device_id, probe = std::move(probe)]() mutable {
+                if (adapter == nullptr || probe.formats.empty())
+                    return;
+                const QString id = QString::fromStdString(device_id);
+                webcam_formats_.insert(id, probe.formats);
+                settings_adapter_.setWebcamControlRanges(id, std::move(probe.controls));
+                settings_adapter_.setWebcamFormats(id, std::move(probe.formats));
+                recording_coordinator_->SetWebcamSettings(webcamSettingsForCapture());
+            },
+            Qt::QueuedConnection);
+    });
 }
 
 void QuickApplication::refreshPresetState() {
@@ -2934,7 +4014,9 @@ void QuickApplication::publishPresetTransferFailure(const QString& title, const 
     notifications::NotificationEvent event;
     event.type = notifications::NotificationType::PresetTransferFailed;
     event.title = title;
-    event.body = error.isEmpty() ? QStringLiteral("The preset file could not be read or written.") : error;
+    event.body = error.isEmpty()
+                     ? QCoreApplication::translate("QuickApplication", "The preset file could not be read or written.")
+                     : error;
     event.action = notifications::NotificationAction::SendReport;
     event.action_payload = QStringLiteral("%1 · %2").arg(title, event.body);
     notifications_adapter_.manager().Enqueue(std::move(event));
@@ -2949,7 +4031,7 @@ void QuickApplication::exportSelectedPreset(const QString& path) {
     preset.config = StripEnvironmentFields(live_config_);
     QString error;
     if (!RecordingPresetStore::ExportPresetToFile(preset, path, &error))
-        publishPresetTransferFailure(QStringLiteral("Preset export failed"), error);
+        publishPresetTransferFailure(QCoreApplication::translate("QuickApplication", "Preset export failed"), error);
 }
 
 void QuickApplication::importPresetsFromFile(const QString& path) {
@@ -2963,7 +4045,7 @@ void QuickApplication::importPresetsFromFile(const QString& path) {
     QString error;
     const QVector<RecordingPreset> imported = RecordingPresetStore::ImportPresetsFromFile(path, existing_ids, &error);
     if (imported.isEmpty()) {
-        publishPresetTransferFailure(QStringLiteral("Preset import failed"), error);
+        publishPresetTransferFailure(QCoreApplication::translate("QuickApplication", "Preset import failed"), error);
         return;
     }
     for (const RecordingPreset& preset : imported)
@@ -2974,15 +4056,29 @@ void QuickApplication::importPresetsFromFile(const QString& path) {
 
 void QuickApplication::initializeHotkeys() {
     hotkey_service_.LoadFromStrings(settings_.hotkey_bindings);
+    settings_adapter_.setHotkeyModifierNames(GlobalHotkeyService::DisplayParts(QKeySequence(QKeyCombination(
+        Qt::ControlModifier | Qt::AltModifier | Qt::ShiftModifier | Qt::MetaModifier, Qt::Key_unknown))));
     refreshHotkeyRows();
+
+    // While a shortcut field captures, ExoSnap's own shortcuts are released:
+    // a registered combination never reaches the window as a key press, so
+    // pressing one would start that action instead of reporting the conflict.
+    QObject::connect(&settings_adapter_, &SettingsAdapter::hotkeysChanged, &settings_adapter_, [this] {
+        if (settings_adapter_.capturingHotkeyAction() >= 0)
+            hotkey_service_.SuspendRegistrations();
+        else
+            reportResumedHotkeys(hotkey_service_.ResumeRegistrations());
+    });
 
     QObject::connect(&settings_adapter_, &SettingsAdapter::hotkeyRebindRequested, &settings_adapter_,
                      [this](int action, int key, int modifiers) {
+                         reportResumedHotkeys(hotkey_service_.ResumeRegistrations());
                          const auto hotkey_action = static_cast<HotkeyAction>(action);
-                         const RebindResult result =
-                             hotkey_service_.TrySetBinding(hotkey_action, QKeySequence(key | modifiers));
+                         const QKeySequence attempt(QKeyCombination::fromCombined(key | modifiers));
+                         const RebindResult result = hotkey_service_.TrySetBinding(hotkey_action, attempt);
                          if (!result.success) {
-                             settings_adapter_.setHotkeyError(action, result.error_message);
+                             settings_adapter_.setHotkeyError(action, result.error_message,
+                                                              GlobalHotkeyService::DisplayParts(attempt));
                              return;
                          }
                          hotkey_service_.SaveToStrings(settings_.hotkey_bindings);
@@ -3009,6 +4105,23 @@ void QuickApplication::initializeHotkeys() {
                      });
 }
 
+void QuickApplication::reportResumedHotkeys(const std::vector<HotkeyAction>& failed) {
+    if (failed.empty())
+        return;
+    for (const HotkeyAction action : failed) {
+        diagnostics::AppLog::warning(QStringLiteral("hotkeys"),
+                                     QStringLiteral("Hotkey taken by another application during capture: %1")
+                                         .arg(GlobalHotkeyService::ActionDisplayName(action)));
+        hotkey_service_.UnsetBinding(action);
+    }
+    hotkey_service_.SaveToStrings(settings_.hotkey_bindings);
+    saveAndPublishAppSettings(SettingsWriteIntent::UserEdit);
+    refreshHotkeyRows();
+    settings_adapter_.setHotkeyError(
+        static_cast<int>(failed.front()),
+        QCoreApplication::translate("Hotkeys", "This shortcut is already used by Windows or another application."));
+}
+
 void QuickApplication::refreshHotkeyRows() {
     QVariantList rows;
     for (int i = 0; i < kHotkeyActionCount; ++i) {
@@ -3017,6 +4130,7 @@ void QuickApplication::refreshHotkeyRows() {
         row.insert(QStringLiteral("action"), i);
         row.insert(QStringLiteral("label"), GlobalHotkeyService::ActionDisplayName(action));
         row.insert(QStringLiteral("binding"), hotkey_service_.GetBinding(action).toString(QKeySequence::NativeText));
+        row.insert(QStringLiteral("keys"), GlobalHotkeyService::DisplayParts(hotkey_service_.GetBinding(action)));
         row.insert(QStringLiteral("isDefault"), hotkey_service_.IsAtDefault(action));
         rows.append(row);
     }
@@ -3105,8 +4219,10 @@ void QuickApplication::persistLiveConfig() {
     // height for a message that is already on screen.
     notifications::NotificationEvent event;
     event.type = notifications::NotificationType::SettingsSaveFailed;
-    event.title = QStringLiteral("Settings could not be saved");
-    event.body = error.isEmpty() ? QStringLiteral("The change may be lost when ExoSnap restarts.") : error;
+    event.title = QCoreApplication::translate("QuickApplication", "Settings could not be saved");
+    event.body = error.isEmpty()
+                     ? QCoreApplication::translate("QuickApplication", "The change may be lost when ExoSnap restarts.")
+                     : error;
     // A failed write is the store's problem, not a setting the user can correct,
     // so the only action worth offering is the one that tells us about it.
     event.action = notifications::NotificationAction::SendReport;
@@ -3160,39 +4276,51 @@ void QuickApplication::applyShellVisualScenarios() {
         notifications_adapter_.manager().Enqueue(std::move(event));
     };
 
-    enqueue(NotificationType::FramesDropped, QStringLiteral("Frames were dropped"),
-            QStringLiteral("122 frames did not reach the encoder during the last recording."),
+    enqueue(NotificationType::FramesDropped, QCoreApplication::translate("QuickApplication", "Frames were dropped"),
+            QCoreApplication::translate("QuickApplication",
+                                        "122 frames did not reach the encoder during the last recording."),
             NotificationAction::OpenDiagnostics);
-    enqueue(NotificationType::HotkeyConflict, QStringLiteral("A hotkey could not be registered"),
-            QStringLiteral("Ctrl+Shift+R is held by another application, so the shortcut is inactive this "
-                           "session. Rebind it in Settings, or close whatever holds it and restart ExoSnap."),
+    enqueue(NotificationType::HotkeyConflict,
+            QCoreApplication::translate("QuickApplication", "A hotkey could not be registered"),
+            QCoreApplication::translate(
+                "QuickApplication", "Ctrl+Shift+R is held by another application, so the shortcut is inactive this "
+                                    "session. Rebind it in Settings, or close whatever holds it and restart ExoSnap."),
             NotificationAction::OpenHotkeys);
-    enqueue(NotificationType::SettingsSaveFailed, QStringLiteral("Settings could not be saved"),
-            QStringLiteral("The settings file is open in another program and could not be written. The change "
-                           "you just made will be lost when ExoSnap restarts, and every further change will "
-                           "fail the same way until the file is released."));
-    enqueue(NotificationType::RecoveryAvailable, QStringLiteral("A recording can be recovered"),
-            QStringLiteral("An unfinished recording from 09 Aug 2026 was found."), NotificationAction::OpenRecovery,
-            NotificationAction::Discard);
+    enqueue(
+        NotificationType::SettingsSaveFailed,
+        QCoreApplication::translate("QuickApplication", "Settings could not be saved"),
+        QCoreApplication::translate(
+            "QuickApplication",
+            "The settings file is open in another program and could not be written. The change you just made will be "
+            "lost when ExoSnap restarts, and every further change will fail the same way until the file is released."));
+    enqueue(NotificationType::RecoveryAvailable,
+            QCoreApplication::translate("QuickApplication", "A recording can be recovered"),
+            QCoreApplication::translate("QuickApplication", "An unfinished recording from 09 Aug 2026 was found."),
+            NotificationAction::OpenRecovery, NotificationAction::Discard);
 
     // Standing: stack above the timed slot instead of replacing anything.
-    enqueue(NotificationType::LowStorage, QStringLiteral("Storage running low"),
-            QStringLiteral("Recording stopped - output drive is critically low on disk space."),
+    enqueue(NotificationType::LowStorage, QCoreApplication::translate("QuickApplication", "Storage running low"),
+            QCoreApplication::translate("QuickApplication",
+                                        "Recording stopped - output drive is critically low on disk space."),
             NotificationAction::ChangeFolder);
-    enqueue(NotificationType::WindowCaptureStalled, QStringLiteral("Window capture appears to have stalled"),
-            QStringLiteral("No new frame has arrived from the captured window for 12 seconds. The recording is "
-                           "still running, but the captured window may be frozen."),
+    enqueue(NotificationType::WindowCaptureStalled,
+            QCoreApplication::translate("QuickApplication", "Window capture appears to have stalled"),
+            QCoreApplication::translate("QuickApplication",
+                                        "No new frame has arrived from the captured window for 12 seconds. The "
+                                        "recording is still running, but the captured window may be frozen."),
             NotificationAction::OpenDiagnostics);
 
     // Timed: whichever of these runs last is the only one left visible.
     if (scenario == "many-info") {
-        enqueue(NotificationType::UpdateAvailable, QStringLiteral("ExoSnap 0.9.1 is available"),
-                QStringLiteral("You are on 0.9.0. The update installs on the next restart."),
+        enqueue(NotificationType::UpdateAvailable,
+                QCoreApplication::translate("QuickApplication", "ExoSnap 0.9.1 is available"),
+                QCoreApplication::translate("QuickApplication",
+                                            "You are on 0.9.0. The update installs on the next restart."),
                 NotificationAction::OpenUpdate);
     } else {
-        enqueue(NotificationType::Saved, QStringLiteral("Recording saved"),
-                QStringLiteral("2026-08-10 21-14-08.mkv - 2:34, 412 MB"), NotificationAction::Edit,
-                NotificationAction::OpenFolder);
+        enqueue(NotificationType::Saved, QCoreApplication::translate("QuickApplication", "Recording saved"),
+                QCoreApplication::translate("QuickApplication", "2026-08-10 21-14-08.mkv - 2:34, 412 MB"),
+                NotificationAction::Edit, NotificationAction::OpenFolder);
     }
 }
 
@@ -3287,7 +4415,7 @@ void QuickApplication::applyDiagnosticsVisualScenarios() {
         if (log_scenario == "empty") {
             // deliberately left empty
         } else if (log_scenario == "long-message") {
-            entries.push_back(entry(0, diagnostics::LogSeverity::Warning, "Output",
+            entries.push_back(entry(0, diagnostics::LogSeverity::Warning, "CaptureTargetDiscovery",
                                     "Output folder validation returned a long recoverable warning with enough detail "
                                     // A placeholder root rather than a real one: the fixture exists to make the
                                     // surface wrap a long unbroken run, and it must not bake anybody's disk
@@ -3319,7 +4447,7 @@ void QuickApplication::applyDiagnosticsVisualScenarios() {
             live_config_.output, live_config_.video, config.audio,
             std::filesystem::path(settings_store_.SettingsFilePath().toStdWString()),
             preset_registry_.SelectedPreset().name, std::string());
-        config.output_folder = live_config_.output.output_folder.string();
+        config.output_folder = diagnostics::PathAsUtf8(live_config_.output.output_folder);
         config.profile_validation.succeeded = false;
         config.profile_validation.invalidity.push_back(
             {"video_codec", "AV1 encoding is not available on the selected adapter."});
@@ -3358,6 +4486,7 @@ void QuickApplication::applyDiagnosticsVisualScenarios() {
         // photograph neither feature. Each sample is pushed through the same
         // applyLiveDiagnostics() the engine uses; the explicit refresh after it
         // stands in for the 500 ms the live rail would otherwise wait.
+        diagnostics_adapter_.setTrendPlotsVisible(true);
         const int steps = visual::DiagnosticsLiveSampleCount(kind);
         for (int step = 0; step < steps; ++step) {
             diagnostics_adapter_.applyLiveDiagnostics(visual::MakeDiagnosticsLiveSample(kind, step, steps));
@@ -3376,105 +4505,669 @@ void QuickApplication::applyDiagnosticsVisualScenarios() {
     }
 }
 
-// Harness-only, env-configured. A real Edit surface needs a finished recording
+// Harness-only, env-configured. A real Edit surface needs finished recordings
 // on this machine; a --visual-test capture must not depend on one, and must
-// never start a real decode or a real export. The fixture context deliberately
-// leaves mkv_master_path empty: nothing is opened, nothing is remuxed, and the
-// timeline strip comes from the deterministic placeholder fixture.
+// never start a real decode or a real export. The workspace is built from
+// synthetic probe results through the same adapter path an import takes, the
+// timeline edits through the session's own commands, and the pictures and
+// waveforms come from deterministic sources through the thumbnail broker and
+// waveform service. A separate synthetic still supports software scene graphs
+// without implying that the native decoder or GPU presenter ran.
+namespace {
+
+struct EditVisualSource {
+    const char* file = nullptr;
+    int width = 0;
+    int height = 0;
+    int fps = 0;
+    qint64 duration_ms = 0;
+    QStringList audio;
+};
+
+engine::EditMediaMetadata EditVisualProbe(const EditVisualSource& source) {
+    engine::EditMediaMetadata metadata;
+    metadata.duration_us = source.duration_ms * 1000;
+    metadata.width = source.width;
+    metadata.height = source.height;
+    metadata.fps = source.fps;
+    metadata.fps_num = source.fps;
+    metadata.fps_den = 1;
+    metadata.render_color_supported = true;
+    metadata.video_codec = "h264";
+    metadata.has_audio = !source.audio.isEmpty();
+    metadata.file_size = 1;
+    const QByteArray digest = QCryptographicHash::hash(QByteArray(source.file), QCryptographicHash::Sha256);
+    std::copy(digest.begin(), digest.end(), metadata.content_sha256.begin());
+    metadata.content_identity_valid = true;
+    engine::EditSourceStream video;
+    video.kind = engine::TimelineStreamKind::Video;
+    video.width = source.width;
+    video.height = source.height;
+    video.fps_num = source.fps;
+    video.fps_den = 1;
+    metadata.streams.push_back(video);
+    for (qsizetype index = 0; index < source.audio.size(); ++index) {
+        engine::AudioTrackId identity;
+        std::copy_n(digest.begin() + 8, identity.bytes.size(), identity.bytes.begin());
+        identity.bytes[0] = static_cast<std::uint8_t>(index + 1);
+        engine::EditSourceStream audio;
+        audio.kind = engine::TimelineStreamKind::Audio;
+        audio.container_index = static_cast<std::uint32_t>(index + 1);
+        audio.stream_identity = identity;
+        audio.codec.channels = 2;
+        audio.codec.sample_rate = 48000;
+        metadata.streams.push_back(audio);
+        engine::ContainerAudioTrack track;
+        track.track_id = identity;
+        track.stream_index.value = static_cast<std::uint32_t>(index);
+        track.name = source.audio.at(index).toStdString();
+        metadata.audio_metadata.actual_tracks.push_back(track);
+    }
+    return metadata;
+}
+
+// The clip of `track_index` (0 = first video track) that starts at or after
+// `from_ms`, by timeline order.
+qulonglong EditVisualClip(EditSessionAdapter& session, int track_index, qint64 from_ms) {
+    qulonglong best = 0;
+    qint64 best_start = std::numeric_limits<qint64>::max();
+    for (const QVariant& value : session.visibleClips(0, std::numeric_limits<qint64>::max() / 1000)) {
+        const QVariantMap row = value.toMap();
+        const qint64 start = row.value(QStringLiteral("startMs")).toLongLong();
+        if (row.value(QStringLiteral("trackIndex")).toInt() == track_index && start >= from_ms && start < best_start) {
+            best = row.value(QStringLiteral("id")).toULongLong();
+            best_start = start;
+        }
+    }
+    return best;
+}
+
+} // namespace
+
 void QuickApplication::applyEditVisualScenario() {
     const QByteArray raw = qgetenv("EXOSNAP_VISUAL_EDIT_SCENARIO");
-    if (raw.isEmpty())
+    if (raw.isEmpty() || !QCoreApplication::arguments().contains(QStringLiteral("--visual-test")))
         return;
     const QString scenario = QString::fromUtf8(raw).trimmed().toLower();
+    QStringList supported;
+    for (const char* name : visual::edit_state::kAll)
+        supported.append(QString::fromLatin1(name));
+    if (!supported.contains(scenario)) {
+        edit_visual_error_ = QStringLiteral("Unknown Edit visual scenario: %1").arg(scenario);
+        return;
+    }
+    edit_visual_scenario_ = scenario;
 
-    // The fixture's directory is resolved at runtime, never written into the
-    // source. A hard-coded absolute path bakes one machine's disk layout into
-    // the repository and then shows it to every reviewer in a screenshot.
-    const QString fixture_directory =
-        QStandardPaths::writableLocation(QStandardPaths::TempLocation) + QStringLiteral("/exosnap-visual-fixtures");
+    edit_visual_directory_ = std::make_unique<QTemporaryDir>(QDir::tempPath() + QStringLiteral("/exosnap-edit-XXXXXX"));
+    if (!edit_visual_directory_->isValid()) {
+        edit_visual_error_ = QStringLiteral("Cannot create the Edit visual fixture directory");
+        return;
+    }
+    const QString fixture_directory = edit_visual_directory_->path();
 
-    EditContext context;
-    context.output_path = fixture_directory + QStringLiteral("/2026-08-10 21-14-08.mkv");
-    context.duration = QStringLiteral("2:34");
-    context.size = QStringLiteral("412 MB");
-    context.resolution = QStringLiteral("2560x1440");
-    context.fps = QStringLiteral("60 fps CFR");
-    context.video_codec = QStringLiteral("AV1 (NVENC)");
-    context.audio_codec = QStringLiteral("Opus");
-    context.container = QStringLiteral("MKV");
-    context.duration_seconds = 154.0;
-    context.av_drift_available = true;
-    context.peak_av_drift_ms = 3.0;
-    context.completed_snapshot.valid = true;
-    context.completed_snapshot.session_generation = 7;
-    context.completed_snapshot.capture.frames_emitted = 9240;
-    context.completed_snapshot.health = exosnap::engine::PipelineHealth::Good;
-    context.markers = {
-        RecordingMarker{18000, RecordingMarkerType::General, "Intro"},
-        RecordingMarker{47500, RecordingMarkerType::Highlight, "Highlight"},
-        RecordingMarker{96000, RecordingMarkerType::Cut, "Cut here"},
-        RecordingMarker{131000, RecordingMarkerType::General, "Outro"},
-    };
-
-    if (scenario == QStringLiteral("edit-report-warning")) {
-        context.completed_snapshot.health = exosnap::engine::PipelineHealth::Warning;
-        context.completed_snapshot.capture.frames_dropped_backpressure = 122;
-        context.peak_av_drift_ms = 41.0;
-    } else if (scenario == QStringLiteral("edit-long-filename")) {
-        // The header's width budget, exercised. Back on one end and the report
-        // status on the other are fixed; the clip name is the only element that
-        // may give, and at the 860 px minimum window there is very little to
-        // give. A name this long is not hypothetical — a window-capture
-        // recording is named after the window title.
-        context.output_path = fixture_directory + QStringLiteral("/2026-08-10 21-14-08 - Sprint demo, full "
-                                                                 "walkthrough with the diagnostics overlay "
-                                                                 "enabled (take 3).mkv");
+    // Fixture edits must not queue decoder work against synthetic source files.
+    edit_player_adapter_.setSession(nullptr);
+    // The fixture is painted before QML's FontLoader registers the bundled fonts.
+    if (QFontDatabase::addApplicationFont(QStringLiteral(":/fonts/IBMPlexMono-Regular.ttf")) < 0) {
+        edit_visual_error_ = QStringLiteral("Cannot load the Edit visual fixture font");
+        return;
     }
 
-    edit_session_adapter_.setEditContext(context);
-    // Keyframes every two seconds, so a trim snap in the harness lands where a
-    // real cue table would put it.
-    std::vector<int64_t> keyframes;
-    for (int64_t us = 0; us <= 154'000'000; us += 2'000'000)
-        keyframes.push_back(us);
-    edit_session_adapter_.setKeyframeTimestampsForTest(std::move(keyframes));
+    // Synthetic pictures and sound, keyed by the same content identity the
+    // probe above gives each source.
+    edit_timeline_adapter_.useSyntheticMediaForHarness(
+        [](const ThumbnailSourceInfo& source, std::int64_t time_us, int height) {
+            const int width = source.video_height > 0 ? height * source.video_width / source.video_height : height;
+            return visual_tests::PaintEditSourceFrame(
+                visual_tests::EditSourceSeed(source.content_sha256.data(), source.content_sha256.size()), width, height,
+                time_us);
+        },
+        [](const std::filesystem::path&, std::uint32_t container_index, std::string&, const std::atomic<bool>*,
+           const std::array<std::uint8_t, 32>& expected_sha256) {
+            return visual_tests::MakeEditSourceAudio(
+                visual_tests::EditSourceSeed(expected_sha256.data(), expected_sha256.size()) + container_index);
+        },
+        std::filesystem::path(fixture_directory.toStdWString()) / L"waveforms");
 
-    const bool multitrack = scenario == QStringLiteral("edit-timeline-multitrack");
-    const QStringList audio_rows =
-        multitrack ? QStringList{QStringLiteral("Game"), QStringLiteral("System"), QStringLiteral("Microphone")}
-                   : QStringList{QStringLiteral("System")};
-    const bool unavailable_previews = scenario == QStringLiteral("edit-timeline-unavailable");
-    const int tile_count = scenario == QStringLiteral("edit-timeline-loading") ? 4 : unavailable_previews ? 0 : -1;
-    edit_timeline_adapter_.setFixture(audio_rows, tile_count);
-    // QCR-307: the terminal state, which no fixture can reach on its own — the
-    // fixture path never touches the decoder whose failure produces it.
-    if (unavailable_previews)
-        edit_timeline_adapter_.applyUnavailablePreviewsForHarness();
+    if (scenario == QStringLiteral("edit-empty") || scenario == QStringLiteral("edit-media-empty")) {
+        edit_visual_layout_ = {{QStringLiteral("fit"), true},
+                               {QStringLiteral("media"), scenario == QStringLiteral("edit-media-empty")
+                                                             ? QStringLiteral("open")
+                                                             : QStringLiteral("closed")},
+                               {QStringLiteral("details"), QStringLiteral("closed")},
+                               {QStringLiteral("sourceTab"), 0}};
+        return;
+    }
 
-    if (scenario == QStringLiteral("edit-trimmed"))
-        edit_session_adapter_.requestTrim(22000, 118000);
+    if (scenario == QStringLiteral("edit-source-audio-choice") ||
+        scenario == QStringLiteral("edit-source-relink-review") || scenario == QStringLiteral("edit-monitoring")) {
+        const auto original = fixture_directory + QStringLiteral("/Commentary.mkv");
+        std::string error;
+        if (!visual_tests::WriteEditVisualAudioFixture(std::filesystem::path(original.toStdWString()), 17, error)) {
+            edit_visual_error_ = QString::fromStdString(error);
+            return;
+        }
+        if (scenario == QStringLiteral("edit-source-relink-review")) {
+            edit_visual_replacement_ = fixture_directory + QStringLiteral("/Commentary replacement.mkv");
+            if (!visual_tests::WriteEditVisualAudioFixture(
+                    std::filesystem::path(edit_visual_replacement_.toStdWString()), 18, error)) {
+                edit_visual_error_ = QString::fromStdString(error);
+                return;
+            }
+        }
+        edit_session_adapter_.importMedia(QUrl::fromLocalFile(original), true);
+        edit_visual_layout_ = {{QStringLiteral("fit"), true},
+                               {QStringLiteral("media"), QStringLiteral("open")},
+                               {QStringLiteral("sourceTab"), 0},
+                               {QStringLiteral("details"), QStringLiteral("closed")}};
+        if (scenario == QStringLiteral("edit-source-audio-choice"))
+            edit_visual_layout_.insert(QStringLiteral("popup"), QStringLiteral("source-audio"));
+        return;
+    }
 
+    const auto file = [&fixture_directory](const char* name) {
+        return fixture_directory + QLatin1Char('/') + QString::fromUtf8(name);
+    };
+    const auto available_file = [this, &file](const EditVisualSource& source) {
+        const QString path = file(source.file);
+        QFile marker(path);
+        // Availability is checked before the injected waveform decoder runs.
+        if (!marker.open(QIODevice::WriteOnly) || marker.write("x", 1) != 1) {
+            edit_visual_error_ = QStringLiteral("Cannot create an Edit visual source marker");
+            return QString();
+        }
+        return path;
+    };
+    const bool long_name = scenario == QStringLiteral("edit-long-filename");
+    const EditVisualSource ridge{long_name ? "2026-08-10 21-14-08 - Ridge Run, full walkthrough with the diagnostics "
+                                             "overlay enabled (take 3).mkv"
+                                           : "2026-08-10 21-14-08 Ridge Run.mkv",
+                                 2560,
+                                 1440,
+                                 60,
+                                 96'000,
+                                 {QStringLiteral("Game")}};
+    const EditVisualSource boss{"2026-08-10 21-31-52 Boss fight.mkv", 2560, 1440, 60, 64'000, {QStringLiteral("Game")}};
+    const EditVisualSource intro{"Intro card.mp4", 1920, 1080, 30, 8'000, {QStringLiteral("Music")}};
+    auto& session = edit_session_adapter_;
+    const auto add_source = [&session, &available_file](const EditVisualSource& source, bool append) {
+        const auto path = available_file(source);
+        if (path.isEmpty())
+            return false;
+        session.addProbedMediaForHarness(path, EditVisualProbe(source), append);
+        return true;
+    };
+    if (!add_source(ridge, true) || !add_source(boss, true) || !add_source(intro, false))
+        return;
+    // A cut in the first recording, and a crossfade into the second.
+    session.requestSeek(38'000);
+    session.selectClip(EditVisualClip(session, 0, 0));
+    session.splitSelected();
+    session.applyCrossfade(EditVisualClip(session, 0, 38'000), 800);
+    session.setClipFade(EditVisualClip(session, 0, 0), true, 600);
+    session.setClipFade(EditVisualClip(session, 0, 90'000), false, 1'500);
+
+    if (scenario == QStringLiteral("edit-missing-media")) {
+        // The same timeline after the second recording was moved away: what a
+        // workspace looks like whose source is gone.
+        session.addProbedMediaForHarness(
+            file("2026-08-09 22-47-10 Practice.mkv"),
+            EditVisualProbe({"2026-08-09 22-47-10 Practice.mkv", 2560, 1440, 60, 30'000, {QStringLiteral("Game")}}),
+            true);
+    }
+    if (scenario == QStringLiteral("edit-multitrack")) {
+        // The intro as a picture-in-picture on a second video track, dragged
+        // there the way a user drags it.
+        const qint64 end_ms = session.durationMs();
+        session.appendAsset(session.media().constLast().toMap().value(QStringLiteral("id")).toULongLong());
+        session.beginClipDrag(EditVisualClip(session, 0, end_ms));
+        session.updateClipDrag(4'000 - end_ms, 0, 0);
+        session.commitClipDrag();
+    }
+    if (scenario == QStringLiteral("edit-gap") || scenario == QStringLiteral("edit-spacer-selected")) {
+        session.selectClip(EditVisualClip(session, 0, 38'000));
+        session.deleteSelected(false);
+        session.selectGap(session.tracks().constFirst().toMap().value(QStringLiteral("id")).toULongLong(), 50'000);
+        if (scenario == QStringLiteral("edit-gap"))
+            session.previewCloseGap();
+        else {
+            session.copyBlankDuration();
+            session.requestSeek(38'000);
+            session.pasteSpacer();
+            if (session.spacers().isEmpty()) {
+                edit_visual_error_ = QStringLiteral("The Edit spacer visual fixture did not create a spacer");
+                return;
+            }
+            session.selectSpacer(session.spacers().constFirst().toMap().value(QStringLiteral("id")).toULongLong());
+        }
+    }
+
+    const qint64 playhead = 42'500;
+    session.requestSeek(playhead);
+    if (scenario == QStringLiteral("edit-selected-clip"))
+        session.selectClip(EditVisualClip(session, 0, 90'000));
+    else if (scenario == QStringLiteral("edit-transition-selected") ||
+             scenario == QStringLiteral("edit-crossfade-popup"))
+        session.selectTransition(EditVisualClip(session, 0, 38'000));
+    else if (scenario != QStringLiteral("edit-gap") && scenario != QStringLiteral("edit-spacer-selected"))
+        session.selectClip(0);
+
+    if (scenario == QStringLiteral("edit-video-automation")) {
+        session.setLinkedSelection(false);
+        const auto id = EditVisualClip(session, 0, 38'000);
+        session.selectClipWithModifiers(id);
+        session.setProperty("autoKey", true);
+        session.setVideoProperty(id, 0, 0.1);
+        session.setVideoProperty(id, 2, 0.65);
+        session.setVideoProperty(id, 3, 15);
+        session.setVideoProperty(id, 4, 0.7);
+    }
+    const auto first_video = EditVisualClip(session, 0, 0);
+    QVariantList audio_ids;
+    for (const auto& clip : session.workspace().clips())
+        if (clip.stream && clip.stream->kind == engine::TimelineStreamKind::Audio)
+            audio_ids.append(QVariant::fromValue<qulonglong>(clip.id));
+    if (scenario == QStringLiteral("edit-audio-selected") || scenario == QStringLiteral("edit-multiselection")) {
+        if (audio_ids.isEmpty()) {
+            edit_visual_error_ = QStringLiteral("The Edit audio visual fixture has no audio clips");
+            return;
+        }
+        session.setLinkedSelection(false);
+        session.setClipGain(audio_ids.first().toULongLong(), -6.0);
+        session.selectClipWithModifiers(audio_ids.first().toULongLong());
+        if (scenario == QStringLiteral("edit-multiselection")) {
+            if (audio_ids.size() < 2) {
+                edit_visual_error_ = QStringLiteral("The Edit multi-selection visual fixture needs two clips");
+                return;
+            }
+            session.selectClipWithModifiers(audio_ids.last().toULongLong(), true);
+        }
+    }
+    if (scenario == QStringLiteral("edit-range") || scenario == QStringLiteral("edit-loop") ||
+        scenario == QStringLiteral("edit-remove-time-preview")) {
+        QVariantList scope;
+        for (const auto& track : session.workspace().tracks())
+            scope.append(QVariant::fromValue<qulonglong>(track.id));
+        if (!session.setEditRangeUs(18'000'000, 30'000'000, scope)) {
+            edit_visual_error_ = QStringLiteral("The Edit visual fixture range was refused");
+            return;
+        }
+        if (scenario == QStringLiteral("edit-loop")) {
+            session.clearEditRange();
+        } else if (scenario == QStringLiteral("edit-remove-time-preview") && !session.previewRemoveTimeOnAllTracks()) {
+            edit_visual_error_ = QStringLiteral("The Edit removal visual fixture was refused");
+            return;
+        }
+    }
+    if (scenario == QStringLiteral("edit-clip-fades")) {
+        session.setLinkedSelection(false);
+        const auto id = audio_ids.first().toULongLong();
+        session.setClipFade(id, true, 1400);
+        session.setClipFade(id, false, 2200);
+        session.setClipFadeCurve(id, true, 1, 0.35);
+        session.setClipGain(id, -4.0);
+        session.selectClipWithModifiers(id);
+    }
+    if (scenario == QStringLiteral("edit-audio-envelope")) {
+        session.setLinkedSelection(false);
+        const auto id = audio_ids.first().toULongLong();
+        if (!session.setClipGain(id, -3) || !session.addGainKey(id, 5'000'000) ||
+            !session.beginGainKeyDrag(id, 5'000'000)) {
+            edit_visual_error_ = QStringLiteral("The audio envelope visual fixture could not create its point");
+            return;
+        }
+        session.updateGainKeyDrag(5'000'000, -9);
+        if (!session.commitClipDrag()) {
+            edit_visual_error_ = QStringLiteral("The audio envelope visual fixture could not move its point");
+            return;
+        }
+        QVariantList scope;
+        for (const auto& track : session.workspace().tracks()) {
+            scope.push_back(QVariant::fromValue<qulonglong>(track.id));
+            session.trackLayout()->setTrackHeight(track.id, track.type == edit::TrackType::Video ? 48 : 64);
+        }
+        if (!session.setEditRangeUs(10'000'000, 20'000'000, scope) || !session.applyRangeGain(-12)) {
+            edit_visual_error_ = QStringLiteral("The audio envelope visual fixture could not apply its range");
+            return;
+        }
+        session.clearSelection();
+        session.selectClipWithModifiers(id);
+        session.requestSeekUs(16'000'000);
+    }
+    if (scenario == QStringLiteral("edit-hard-cut-selected")) {
+        const auto outgoing = EditVisualClip(session, 0, 38'000);
+        session.selectTransition(outgoing);
+        session.removeTransition();
+        session.selectTransition(outgoing);
+        if (session.selectedJunctionDetails().value(QStringLiteral("kind")).toString() != QStringLiteral("hardCut")) {
+            edit_visual_error_ = QStringLiteral("The Edit hard-cut visual fixture was refused");
+            return;
+        }
+    }
+    if (scenario == QStringLiteral("edit-move-preview") || scenario == QStringLiteral("edit-trim-preview")) {
+        const auto target =
+            scenario == QStringLiteral("edit-move-preview") ? EditVisualClip(session, 0, 90'000) : first_video;
+        session.selectClip(target);
+        session.beginClipDrag(target, scenario == QStringLiteral("edit-trim-preview") ? 1 : -1);
+        session.updateClipDragUs(scenario == QStringLiteral("edit-trim-preview") ? -4'000'000 : 5'000'000);
+        if (!session.dragActive() || !session.dragValid()) {
+            edit_visual_error_ = QStringLiteral("The Edit visual fixture candidate was refused");
+            return;
+        }
+    }
+    if (scenario == QStringLiteral("edit-tracks-collapsed"))
+        for (const auto& track : session.workspace().tracks())
+            if (session.trackLayout()->heightForId(track.id) >= 44)
+                session.trackLayout()->toggleCollapsed(track.id);
+    if (scenario == QStringLiteral("edit-track-locked")) {
+        session.selectClip(first_video);
+        if (!session.setTrackLocked(session.workspace().clips().front().track, true)) {
+            edit_visual_error_ = QStringLiteral("The Edit visual fixture could not lock its track");
+            return;
+        }
+    }
+    if (scenario == QStringLiteral("edit-track-solo"))
+        for (const auto& track : session.workspace().tracks())
+            if (track.type == edit::TrackType::Audio) {
+                session.setTrackSolo(track.id, true);
+                break;
+            }
+
+    for (const auto* source : {&ridge, &boss, &intro}) {
+        const auto metadata = EditVisualProbe(*source);
+        const auto identity =
+            QString::fromLatin1(QByteArray(reinterpret_cast<const char*>(metadata.content_sha256.data()), 32).toHex());
+        const auto path = file(source->file);
+        if (QFileInfo::exists(path) && !edit_timeline_adapter_.registerThumbnailSource(
+                                           identity, path, source->width, source->height, source->fps, 1)) {
+            edit_visual_error_ = QStringLiteral("The Edit visual thumbnail source was refused");
+            return;
+        }
+    }
+    if (scenario == QStringLiteral("edit-folders-expanded")) {
+        const auto folder = fixture_directory + QStringLiteral("/Recordings");
+        if (!QDir().mkpath(folder + QStringLiteral("/Highlights")) ||
+            !QFile::copy(file(ridge.file), folder + QStringLiteral("/Ridge Run.mkv")) ||
+            !QFile::copy(file(boss.file), folder + QStringLiteral("/Boss fight.mkv"))) {
+            edit_visual_error_ = QStringLiteral("Cannot create the Edit folder visual fixture");
+            return;
+        }
+        session.folderModel()->addRoot(QUrl::fromLocalFile(folder));
+        const auto row =
+            session.folderModel()->data(session.folderModel()->index(0), EditTimelineClipModel::RowRole).toMap();
+        session.folderModel()->toggle(row.value(QStringLiteral("id")).toULongLong());
+    }
+    if (scenario == QStringLiteral("edit-recordings")) {
+        record_view_model_.recent_recordings.clear();
+        for (const auto* source : {&ridge, &boss}) {
+            CompletedRecording recording;
+            recording.file_path = file(source->file);
+            recording.duration_seconds = source->duration_ms / 1000.0;
+            recording.output_width = source->width;
+            recording.output_height = source->height;
+            recording.frame_rate_num = source->fps;
+            recording.succeeded = true;
+            recording.completed_at = QDateTime(QDate(2026, 8, 10), QTime(21, 14));
+            record_view_model_.AddToRecentRecordings(recording);
+        }
+        record_view_model_adapter_.synchronize();
+    }
+
+    const auto probe = EditVisualProbe(ridge);
+    QImage still = visual_tests::PaintEditSourceFrame(
+        visual_tests::EditSourceSeed(probe.content_sha256.data(), probe.content_sha256.size()), 1280, 720,
+        playhead * 1000);
+    if (scenario == QStringLiteral("edit-gap"))
+        still.fill(Qt::black);
+    const QString still_path = fixture_directory + QStringLiteral("/viewer.png");
+    if (!still.save(still_path)) {
+        edit_visual_error_ = QStringLiteral("Cannot save the Edit visual still");
+        return;
+    }
+    edit_player_adapter_.showStillForHarness(QUrl::fromLocalFile(still_path), playhead * 1000, session.durationMs());
+    if (scenario == QStringLiteral("edit-loop"))
+        edit_player_adapter_.setLoopRangeForHarness(18'000'000, 30'000'000);
+    if (scenario == QStringLiteral("edit-preview-opening"))
+        edit_player_adapter_.applyPreviewStateForHarness(EditPlayerAdapter::Opening);
+    else if (scenario == QStringLiteral("edit-preview-buffering"))
+        edit_player_adapter_.applyPreviewStateForHarness(EditPlayerAdapter::Buffering);
+    else if (scenario == QStringLiteral("edit-preview-degraded"))
+        edit_player_adapter_.applyPreviewStateForHarness(EditPlayerAdapter::Degraded);
+    else if (scenario == QStringLiteral("edit-preview-failed"))
+        edit_player_adapter_.applyPreviewStateForHarness(EditPlayerAdapter::Failed);
     if (scenario == QStringLiteral("edit-export-running")) {
         edit_export_adapter_.applyVisualState(EditExportAdapter::Running, 42, QString(), QString());
     } else if (scenario == QStringLiteral("edit-export-done")) {
         edit_export_adapter_.applyVisualState(EditExportAdapter::Done, 100,
-                                              fixture_directory + QStringLiteral("/2026-08-10 21-14-08_edit.mkv"),
+                                              fixture_directory + QStringLiteral("/2026-08-10 Ridge Run_edit.mkv"),
                                               QString());
     } else if (scenario == QStringLiteral("edit-export-failed")) {
         edit_export_adapter_.applyVisualState(EditExportAdapter::Failed, 63, QString(),
                                               QStringLiteral("Failed to save output file: disk full"));
+    } else if (scenario == QStringLiteral("edit-export-review")) {
+        edit_export_adapter_.applyVisualReview(
+            QVariantMap{{QStringLiteral("path"), QStringLiteral("Render")},
+                        {QStringLiteral("container"), QStringLiteral("MKV")},
+                        {QStringLiteral("videoCodec"), QStringLiteral("H.264")},
+                        {QStringLiteral("outputFile"), QStringLiteral("ExoSnap-20260810-221402.mkv")},
+                        {QStringLiteral("audioSummary"), QStringLiteral("Stereo")},
+                        {QStringLiteral("selectedTracks"),
+                         QVariantList{QVariantMap{{QStringLiteral("name"), QStringLiteral("Ridge Run, Game")}},
+                                      QVariantMap{{QStringLiteral("name"), QStringLiteral("Boss fight, Game")}}}},
+                        {QStringLiteral("excludedTracks"), QVariantList{}},
+                        {QStringLiteral("outputAudioTracks"),
+                         QVariantList{QVariantMap{{QStringLiteral("name"), QStringLiteral("Rendered mix")},
+                                                  {QStringLiteral("role"), QStringLiteral("mix")},
+                                                  {QStringLiteral("codec"), QStringLiteral("PCM24")}}}},
+                        {QStringLiteral("replaceExisting"), false},
+                        {QStringLiteral("videoOnly"), false}});
     }
+
+    // What the page shows around the workspace.
+    QVariantMap layout{{QStringLiteral("fit"), true},
+                       {QStringLiteral("media"), QStringLiteral("closed")},
+                       {QStringLiteral("details"), QStringLiteral("closed")},
+                       {QStringLiteral("sourceTab"), 0}};
+    if (scenario == QStringLiteral("edit-media-panel"))
+        layout.insert({{QStringLiteral("media"), QStringLiteral("open")}, {QStringLiteral("sourceTab"), 0}});
+    else if (scenario == QStringLiteral("edit-recordings"))
+        layout.insert({{QStringLiteral("media"), QStringLiteral("open")}, {QStringLiteral("sourceTab"), 2}});
+    else if (scenario == QStringLiteral("edit-folders-empty") || scenario == QStringLiteral("edit-folders-expanded"))
+        layout.insert({{QStringLiteral("media"), QStringLiteral("open")}, {QStringLiteral("sourceTab"), 1}});
+    else if (scenario == QStringLiteral("edit-panels-pinned"))
+        layout.insert({{QStringLiteral("media"), QStringLiteral("pinned")},
+                       {QStringLiteral("details"), QStringLiteral("pinned")},
+                       {QStringLiteral("sourceTab"), 0}});
+    else if (scenario == QStringLiteral("edit-selected-clip") || scenario == QStringLiteral("edit-video-automation") ||
+             scenario == QStringLiteral("edit-transition-selected") || scenario == QStringLiteral("edit-monitoring") ||
+             scenario == QStringLiteral("edit-gap") || scenario == QStringLiteral("edit-spacer-selected") ||
+             scenario == QStringLiteral("edit-audio-selected") || scenario == QStringLiteral("edit-multiselection") ||
+             scenario == QStringLiteral("edit-range") || scenario == QStringLiteral("edit-clip-fades") ||
+             scenario == QStringLiteral("edit-hard-cut-selected") || scenario == QStringLiteral("edit-track-locked"))
+        layout.insert(QStringLiteral("details"), QStringLiteral("open"));
+    if (scenario == QStringLiteral("edit-crossfade-popup"))
+        layout.insert(QStringLiteral("popup"), QStringLiteral("crossfade"));
+    else if (scenario == QStringLiteral("edit-volume-popup"))
+        layout.insert(QStringLiteral("popup"), QStringLiteral("volume"));
+    else if (scenario == QStringLiteral("edit-project-menu"))
+        layout.insert(QStringLiteral("popup"), QStringLiteral("project"));
+    else if (scenario == QStringLiteral("edit-project-discard"))
+        layout.insert(QStringLiteral("popup"), QStringLiteral("project-discard"));
+    if (scenario == QStringLiteral("edit-video-automation"))
+        layout.insert(QStringLiteral("inspectorField"), QStringLiteral("animation"));
+    if (scenario == QStringLiteral("edit-clip-fades")) {
+        layout.insert(QStringLiteral("inspectorField"), QStringLiteral("fadeIn"));
+        layout.insert(QStringLiteral("viewFromUs"), 0);
+        layout.insert(QStringLiteral("viewToUs"), 42'000'000);
+    }
+    if (scenario == QStringLiteral("edit-audio-envelope")) {
+        layout.insert(QStringLiteral("viewFromUs"), 0);
+        layout.insert(QStringLiteral("viewToUs"), 30'000'000);
+    }
+    edit_visual_layout_ = layout;
 }
 
-// The Edit surface is a leaf of the session adapter: the timeline, the player
-// and the export panel all hang off it and never talk to each other. Nothing
-// here touches RecordingCoordinator or a service registry -- the surface is
-// handed a finished recording's context, not a live pipeline.
+bool QuickApplication::applyEditVisualLayout() {
+    if (!edit_visual_error_.isEmpty())
+        return false;
+    if (edit_visual_scenario_.isEmpty())
+        return true;
+    if (root_window_ == nullptr)
+        return false;
+    QObject* page = root_window_->findChild<QObject*>(QStringLiteral("quickEditPage"));
+    if (page == nullptr)
+        return false;
+    auto& session = edit_session_adapter_;
+    const bool choice = edit_visual_scenario_ == QStringLiteral("edit-source-audio-choice");
+    const bool relink = edit_visual_scenario_ == QStringLiteral("edit-source-relink-review");
+    const bool monitoring = edit_visual_scenario_ == QStringLiteral("edit-monitoring");
+    if (choice || relink || monitoring) {
+        if (session.importPending())
+            return false;
+        if (session.workspace().assets().size() != 1) {
+            edit_visual_error_ = QStringLiteral("The visual source import did not produce exactly one asset.");
+            return false;
+        }
+        const auto asset = session.workspace().assets().front().id;
+        if (session.sourceVerificationFailed(asset)) {
+            edit_visual_error_ = session.sourceVerificationReason(asset);
+            return false;
+        }
+        const auto metadata = session.sourceMetadata(asset);
+        const auto proof = session.sourceProof(asset);
+        if (!metadata || !proof)
+            return false;
+        if (metadata->audio_metadata.actual_tracks.size() != 2 || proof->Source() != session.sourceAccess(asset)) {
+            edit_visual_error_ = QStringLiteral("The visual source does not retain two proof-bound audio tracks.");
+            return false;
+        }
+        if (!edit_visual_source_started_) {
+            edit_visual_source_started_ = true;
+            session.requestSeek(500);
+            edit_player_adapter_.showStillForHarness({}, 500'000, session.durationMs());
+            if (choice) {
+                if (!session.beginSourceAudioChoice(asset))
+                    edit_visual_error_ = QStringLiteral("The visual source-audio decision was refused.");
+            } else if (relink)
+                session.beginSourceReplacement(asset, QUrl::fromLocalFile(edit_visual_replacement_), true);
+        }
+        if (!monitoring) {
+            const auto draft = choice ? session.sourceAudioChoice() : session.sourceReplacement();
+            if (!draft.value(QStringLiteral("active")).toBool()) {
+                edit_visual_error_ = QStringLiteral("The requested visual source decision is not active.");
+                return false;
+            }
+            if (draft.value(QStringLiteral("busy")).toBool())
+                return false;
+            if (draft.value(QStringLiteral("tracks")).toList().size() != 2) {
+                edit_visual_error_ = QStringLiteral("The requested visual source decision has no named track rows.");
+                return false;
+            }
+        } else if (session.sourceAudioChoices().isEmpty()) {
+            edit_visual_error_ = QStringLiteral("The visual source has no unresolved audio choice.");
+            return false;
+        }
+    }
+    if (edit_visual_scenario_ == QStringLiteral("edit-folders-expanded")) {
+        const auto model = session.folderModel();
+        const auto root = model->data(model->index(0), EditTimelineClipModel::RowRole).toMap();
+        if (root.value(QStringLiteral("loading")).toBool())
+            return false;
+        if (model->rowCount() < 4 || !root.value(QStringLiteral("expanded")).toBool()) {
+            edit_visual_error_ = QStringLiteral("The visual folder did not enumerate its expected children.");
+            return false;
+        }
+    }
+    if (!edit_visual_layout_applied_) {
+        // Panels through the shell's request edge, like the control channel's.
+        const auto panel = [this](const QString& key, ShellAdapter::EditPanel which) {
+            const QString wanted = edit_visual_layout_.value(key).toString();
+            if (!wanted.isEmpty())
+                emit shell_adapter_.editPanelRequested(which, wanted != QLatin1String("closed"),
+                                                       wanted == QLatin1String("pinned"));
+        };
+        if (edit_visual_layout_.contains(QStringLiteral("sourceTab")))
+            emit shell_adapter_.editSourceTabRequested(static_cast<ShellAdapter::EditSourceTab>(
+                edit_visual_layout_.value(QStringLiteral("sourceTab")).toInt()));
+        panel(QStringLiteral("media"), ShellAdapter::EditMediaPanel);
+        panel(QStringLiteral("details"), ShellAdapter::EditDetailsPanel);
+        bool applied = false;
+        if (!QMetaObject::invokeMethod(page, "applyHarnessView", Q_RETURN_ARG(bool, applied),
+                                       Q_ARG(QVariant, QVariant(edit_visual_layout_))) ||
+            !applied)
+            return false;
+        edit_visual_layout_applied_ = true;
+    }
+    if (choice || relink) {
+        const auto dialog = page->findChild<QObject*>(choice ? QStringLiteral("editSourceAudioChoice")
+                                                             : QStringLiteral("editSourceReplacement"));
+        if (!dialog || !dialog->property("opened").toBool())
+            return false;
+    }
+    qInfo("Edit visual scenario ready: %s; clips=%zu; candidate=%d; sourceDecision=%d",
+          qPrintable(edit_visual_scenario_), session.workspace().clips().size(), session.dragActive(),
+          choice || relink);
+    return true;
+}
+
 void QuickApplication::initializeEditArea() {
     edit_timeline_adapter_.setTileProvider(edit_tile_provider_);
     edit_timeline_adapter_.setSession(&edit_session_adapter_);
     edit_player_adapter_.setSession(&edit_session_adapter_);
+    recording_review_adapter_.session()->setBackgroundIoAdmission(recording_coordinator_->backgroundIoAdmission());
+    QObject::connect(&recording_review_adapter_, &RecordingReviewAdapter::editRequested, &record_view_model_adapter_,
+                     [this](const QString& identity) {
+                         recording_review_adapter_.suspend();
+                         if (!record_view_model_adapter_.requestRecordingReveal(identity)) {
+                             recording_review_adapter_.completeEditRequest(identity, false);
+                             return;
+                         }
+                         emit shell_adapter_.navigateToPageRequested(ShellAdapter::EditPage);
+                     });
+    QObject::connect(&record_view_model_adapter_, &RecordViewModelAdapter::recordingRevealFinished,
+                     &recording_review_adapter_, &RecordingReviewAdapter::completeEditRequest);
     edit_export_adapter_.setSession(&edit_session_adapter_);
+    edit_session_adapter_.setBackgroundIoAdmission(recording_coordinator_->backgroundIoAdmission());
+    QObject::connect(&settings_adapter_, &SettingsAdapter::clearMediaCachesRequested, &edit_timeline_adapter_, [this] {
+        edit_timeline_adapter_.clearMediaCaches();
+        settings_adapter_.completeMediaCacheClear();
+    });
+    const auto update_cache_admission = [this]() {
+        const bool exclusive = edit_export_adapter_.running() || record_view_model_adapter_.recording();
+        edit_timeline_adapter_.setAnalysisPressure(edit_player_adapter_.playing() || edit_player_adapter_.seekPending(),
+                                                   exclusive);
+        edit_session_adapter_.setBackgroundAnalysisSuspended(exclusive);
+    };
+    QObject::connect(&edit_player_adapter_, &EditPlayerAdapter::playingChanged, &edit_timeline_adapter_,
+                     update_cache_admission);
+    QObject::connect(&edit_player_adapter_, &EditPlayerAdapter::previewChanged, &edit_timeline_adapter_,
+                     update_cache_admission);
+    QObject::connect(&edit_export_adapter_, &EditExportAdapter::stateChanged, &edit_timeline_adapter_,
+                     update_cache_admission);
+    QObject::connect(&record_view_model_adapter_, &RecordViewModelAdapter::changed, &edit_timeline_adapter_,
+                     update_cache_admission);
+    update_cache_admission();
+    // The folder recordings land in, including its isolation override: an
+    // export that read the configured folder directly would write into the
+    // user's real library from an isolated harness or verification run.
+    edit_export_adapter_.setOutputDirectoryProvider([this]() {
+        return QString::fromStdWString(RecordingCoordinator::EffectiveOutputFolderFor(live_config_.output).wstring());
+    });
+    edit_export_adapter_.setRenderConfigProvider([this]() {
+        const auto device =
+            ResolveEditEncoderDevice(device_adapter_.adapterInfos(), device_adapter_.adapterCapabilities(),
+                                     live_config_.output.video_codec, live_config_.video.encoder_device);
+        return BuildEditRenderConfig(live_config_.output, live_config_.video, encoderCapabilitiesFor(device), device);
+    });
+    QObject::connect(&edit_session_adapter_, &EditSessionAdapter::historyRequestedUs, &edit_session_adapter_,
+                     [this](const QString& path, qint64 at_us) {
+                         const auto* recording = FindRecordingByPath(
+                             path, record_view_model_.current_completed_recording, record_view_model_.last_succeeded,
+                             record_view_model_.recent_recordings);
+                         if (recording) {
+                             edit_session_adapter_.setEditContextUs(MakeEditContext(*recording), at_us);
+                         }
+                     });
 }
 
 // ---------------------------------------------------------------------------
@@ -3487,7 +5180,8 @@ void QuickApplication::initializeEditArea() {
 // saw a blank, clickable control that did nothing.
 
 void QuickApplication::initializeUpdates() {
-    update_service_ = std::make_unique<UpdateService>(recording_coordinator_.get());
+    update_service_ = std::make_unique<UpdateService>(recording_coordinator_.get(), distribution_);
+    settings_adapter_.setDistributionContext(distribution_);
     update_service_->SetChannel(UpdateChannelFromString(settings_.update_channel));
 
     // Handoff truth belongs to the process that accepted the updater's marked
@@ -3559,6 +5253,7 @@ void QuickApplication::initializeUpdates() {
 void QuickApplication::applyUpdateChannel() {
     if (!update_service_)
         return;
+    settings_adapter_.setDistributionContext(distribution_);
     update_service_->SetChannel(UpdateChannelFromString(settings_.update_channel));
     last_available_version_.clear();
     update_handoff_phase_ = UpdateHandoffPhase::Idle;
@@ -3640,6 +5335,11 @@ QuickApplication::EffectiveRecordingConfig QuickApplication::resolveEffectiveCon
     effective.config.video.frame_rate_num = resolved.frame_rate_num;
     effective.config.video.frame_rate_den = resolved.frame_rate_den;
     effective.config.video.frame_pacing = resolved.frame_pacing;
+    const auto encoder_caps = encoderCapabilitiesFor(resolveEncoderDeviceFor(selectedCaptureTarget()));
+    effective.config.output.nvenc_tuning =
+        ResolveOutputNvencTuning(effective.config.output, encoder_caps, effective.config.output.video_codec,
+                                 effective.config.video.rate_control)
+            .tuning;
     return effective;
 }
 
@@ -3666,10 +5366,15 @@ void QuickApplication::triggerUpdateCheck(bool manual) {
         // "updaterRunning" deliberately writes nothing: the card is already
         // showing "Updater running…" / "Restart pending", and replacing that
         // with an error would describe the handoff as a fault.
-        if (blocker != QLatin1String("updaterRunning")) {
+        if (!manual && blocker != QLatin1String("updaterRunning")) {
+            // Not an error and not news: the startup check simply waits for
+            // the recording to end.
+            update_check_deferred_ = true;
+        } else if (blocker != QLatin1String("updaterRunning")) {
             settings_adapter_.setUpdateStatus(
                 QStringLiteral("error"), QString(), QString(),
-                QStringLiteral("Update checks are paused while a recording is in progress."));
+                QCoreApplication::translate("QuickApplication",
+                                            "Update checks are paused while a recording is in progress."));
         }
         return;
     }
@@ -3691,8 +5396,9 @@ void QuickApplication::onUpdateCheckComplete(const exosnap::update::UpdateCheckR
     const QString last_checked = QDateTime::currentDateTime().toString(QStringLiteral("MMM d, h:mm AP"));
 
     if (result.check_failed || result.error_message) {
-        const QString error_message = result.error_message ? QString::fromStdString(*result.error_message)
-                                                           : QStringLiteral("Couldn't reach the update server.");
+        const QString error_message =
+            result.error_message ? QString::fromStdString(*result.error_message)
+                                 : QCoreApplication::translate("QuickApplication", "Couldn't reach the update server.");
         settings_adapter_.setUpdateStatus(QStringLiteral("error"), QString(), QString(), error_message);
         // "disabled (unofficial build)" is an expected condition, not a failure.
         if (error_message.contains(QStringLiteral("disabled"), Qt::CaseInsensitive))
@@ -3716,10 +5422,10 @@ void QuickApplication::onUpdateCheckComplete(const exosnap::update::UpdateCheckR
     // last successful check rather than resolved a second time.
     last_releases_page_url_ = result.releases_page_url ? QString::fromStdString(*result.releases_page_url) : QString();
 
-    const bool is_scoop = UpdateService::IsScoopManagedInstall(QCoreApplication::applicationDirPath());
+    const auto update_policy = exosnap::update::ResolveUpdatePolicy(distribution_);
     const QString card_state = exosnap::ResolveUpdateCardState(
-        result.update_available, is_scoop, settings_.applied_version, last_available_version_, verify_update_reinstall_,
-        current_version, update_handoff_phase_);
+        result.update_available, distribution_, settings_.applied_version, last_available_version_,
+        verify_update_reinstall_, current_version, update_handoff_phase_);
     settings_adapter_.setUpdateStatus(card_state, last_available_version_, last_checked);
 
     diagnostics::AppLog::info(
@@ -3732,11 +5438,15 @@ void QuickApplication::onUpdateCheckComplete(const exosnap::update::UpdateCheckR
 
     // Notify-on-available. A verification reinstall is not an available update
     // and must not be advertised as one -- the user asked for it explicitly.
-    if (result.update_available && !result.verification_reinstall && !is_scoop) {
+    if (result.update_available && !result.verification_reinstall) {
         notifications::NotificationEvent event;
         event.type = notifications::NotificationType::UpdateAvailable;
-        event.title = QStringLiteral("Update available");
-        event.body = QStringLiteral("Version %1 is ready to install.").arg(last_available_version_);
+        event.title = QCoreApplication::translate("QuickApplication", "Update available");
+        event.body = update_policy.CanSelfUpdate()
+                         ? QCoreApplication::translate("QuickApplication", "Version %1 is ready to install.")
+                               .arg(last_available_version_)
+                         : QCoreApplication::translate("QuickApplication", "Version %1 is available. %2")
+                               .arg(last_available_version_, settings_adapter_.updateManagerText());
         event.action = notifications::NotificationAction::OpenUpdate;
         notifications_adapter_.manager().Enqueue(std::move(event));
     }
@@ -3746,14 +5456,9 @@ void QuickApplication::runUpdatePrimaryAction() {
     if (!update_service_)
         return;
     const QString state = settings_adapter_.updateState();
-    if (state == QLatin1String("available") || state == QLatin1String("verify-reinstall")) {
+    if (exosnap::update::ResolveUpdatePolicy(distribution_).CanSelfUpdate() &&
+        (state == QLatin1String("available") || state == QLatin1String("verify-reinstall"))) {
         update_service_->LaunchUpdater();
-        return;
-    }
-    if (state == QLatin1String("scoop")) {
-        // Notify-only: a Scoop tree is never touched by the staged swap.
-        RaiseCaptureActionFailed(QStringLiteral("Update is managed by Scoop"),
-                                 QStringLiteral("Run `scoop update exosnap` to update this install."));
         return;
     }
     // Every other state's action is "check again".
@@ -3843,56 +5548,6 @@ void QuickApplication::presentPostUpdateWhatsNew(const QVector<WhatsNewNote>& no
     whats_new_adapter_.present(notes, /*post_update_mode=*/true, last_releases_page_url_);
 }
 
-namespace {
-
-// The nav labels the elevated relaunch hands across, in both
-// directions. One table, so the page a relaunch is asked for and the page it
-// lands on cannot drift apart.
-constexpr std::array<std::pair<const char*, ShellAdapter::Page>, 5> kRelaunchNavLabels{{
-    {"Record", ShellAdapter::RecordPage},
-    {"Settings", ShellAdapter::SettingsPage},
-    {"Diagnostics", ShellAdapter::DiagnosticsPage},
-    {"Logs", ShellAdapter::LogsPage},
-    {"About", ShellAdapter::AboutPage},
-}};
-
-QString RelaunchNavLabel(ShellAdapter::Page page) {
-    for (const auto& [label, value] : kRelaunchNavLabels) {
-        if (value == page)
-            return QString::fromLatin1(label);
-    }
-    return {};
-}
-
-} // namespace
-
-void QuickApplication::setElevatedRelaunchHandler(std::function<void(const QStringList&)> handler) {
-    elevated_relaunch_handler_ = std::move(handler);
-}
-
-void QuickApplication::applyStartupRelaunchHandoff(const QString& page_name, bool arm_in_depth_diagnostics) {
-    // Land on the page the pre-elevation instance was showing.
-    for (const auto& [label, page] : kRelaunchNavLabels) {
-        if (page_name.compare(QLatin1StringView(label), Qt::CaseInsensitive) == 0) {
-            pending_landing_page_ = page;
-            break;
-        }
-    }
-
-    // The opt-in is session state and nothing on disk carries it across the
-    // relaunch, so this argument IS the handoff: without it an accepted UAC
-    // prompt would produce an elevated process with the feature off, which reads
-    // as the restart having done nothing at all. Applied through the ordinary
-    // setter, which is what opens the two traces -- the diagnostics area was
-    // constructed with the flag off, before this argument was parsed.
-    if (arm_in_depth_diagnostics && !in_depth_diagnostics_) {
-        setInDepthDiagnostics(true);
-        diagnostics::AppLog::info(QStringLiteral("diagnostics"),
-                                  QStringLiteral("In-depth diagnostics armed for this session by the "
-                                                 "elevated relaunch handoff."));
-    }
-}
-
 void QuickApplication::setInDepthDiagnostics(bool enabled) {
     if (in_depth_diagnostics_ == enabled) {
         // Still pushed back: the switch's own binding is the adapter's copy, and
@@ -3900,34 +5555,36 @@ void QuickApplication::setInDepthDiagnostics(bool enabled) {
         diagnostics_adapter_.setInDepthEnabled(in_depth_diagnostics_);
         return;
     }
-    const bool was_enabled = in_depth_diagnostics_;
     in_depth_diagnostics_ = enabled;
     diagnostics_adapter_.setInDepthEnabled(in_depth_diagnostics_);
 
-    // Both traces follow the one flag. Turning it off stops them and the readings
-    // go back to unavailable in the same step -- a peak measured a moment ago is
-    // not a measurement of this machine now. The present provider opens on the
-    // request and reports what the OS actually answered; the kernel DPC trace has
-    // its own privilege boundary (see applyDpcLatencyGate()).
+    if (!enabled)
+        setPrivilegedDiagnostics(false);
     if (present_provider_)
-        present_provider_->SetOptIn(in_depth_diagnostics_);
+        present_provider_->SetOptIn(enabled);
     diagnostics_adapter_.setPresentProviderState(present_provider_ ? present_provider_->state()
                                                                    : diagnostics::PresentProviderState::NotBuilt);
-    applyDpcLatencyGate();
-
-    // Not a prompt: the toast has to be pressed, and declining the UAC prompt
-    // behind it leaves the switch on and this process running, which is the
-    // "not measuring, needs an admin relaunch" state the sub-text then reports.
-    if (!record_view_model_adapter_.recording() && !record_view_model_adapter_.paused() &&
-        notifications::ShouldOfferElevatedRelaunch(in_depth_diagnostics_, was_enabled,
-                                                   elevation_provider_.IsElevated())) {
-        notifications::NotificationEvent event = notifications::MakeElevatedRelaunchOfferEvent();
-        notifications_adapter_.manager().Enqueue(std::move(event));
-    }
 }
 
 void QuickApplication::applyTraySuppression(bool suppressed) {
     tray_suppressed_ = suppressed;
+}
+
+void QuickApplication::applyIsolatedEditHarness() {
+    isolated_edit_harness_ = true;
+    tray_suppressed_ = true;
+    record_preview_adapter_.setHarnessTestCard(true);
+    record_preview_adapter_.setPreviewFrameRate(0);
+    edit_player_adapter_.setVolume(0);
+    const QDir root(qEnvironmentVariable("EXOSNAP_CONFIG_DIR"));
+    ThumbnailRequestBroker::Config thumbnails;
+    thumbnails.disk_root =
+        std::filesystem::path(root.filePath(QStringLiteral("editor-cache/thumbnails")).toStdWString());
+    edit_timeline_adapter_.configureThumbnailCache(thumbnails);
+    WaveformCacheService::Config waveforms;
+    waveforms.root = std::filesystem::path(root.filePath(QStringLiteral("editor-cache/waveforms")).toStdWString());
+    edit_timeline_adapter_.configureWaveformCache(waveforms);
+    updateMeterServices();
 }
 
 void QuickApplication::applyUpdateFeedOverride(const QString& base_url) {
@@ -3983,10 +5640,11 @@ void QuickApplication::initializeNotifications() {
                 .arg(settings_store_.SettingsFilePath()));
         notifications::NotificationEvent event;
         event.type = notifications::NotificationType::SettingsLoadFailed;
-        event.title = QStringLiteral("Settings could not be read");
-        event.body = QStringLiteral("ExoSnap is running with default settings. Your settings file is left "
-                                    "untouched — changing any setting starts a fresh one and keeps the old "
-                                    "file as settings.ini.corrupt.");
+        event.title = QCoreApplication::translate("QuickApplication", "Settings could not be read");
+        event.body = QCoreApplication::translate(
+            "QuickApplication", "ExoSnap is running with default settings. Your settings file is left "
+                                "untouched — changing any setting starts a fresh one and keeps the old "
+                                "file as settings.ini.corrupt.");
         notifications_adapter_.manager().Enqueue(std::move(event));
     }
 
@@ -3996,8 +5654,9 @@ void QuickApplication::initializeNotifications() {
                                      QStringLiteral("Preset store repaired field-wise on load"));
         notifications::NotificationEvent event;
         event.type = notifications::NotificationType::SettingsRepaired;
-        event.title = QStringLiteral("Settings repaired");
-        event.body = QStringLiteral("Some saved settings were invalid and have been repaired.");
+        event.title = QCoreApplication::translate("QuickApplication", "Settings repaired");
+        event.body =
+            QCoreApplication::translate("QuickApplication", "Some saved settings were invalid and have been repaired.");
         notifications_adapter_.manager().Enqueue(std::move(event));
     }
 }
@@ -4083,7 +5742,7 @@ void QuickApplication::initializeRecovery() {
     // The stored destination folder may be gone by the time a recovery runs (an
     // unplugged drive, a folder the user has since moved). The service falls
     // back to the currently configured output folder rather than failing.
-    recovery_service_.SetFallbackOutputFolder(QString::fromStdString(live_config_.output.output_folder.string()));
+    recovery_service_.SetFallbackOutputFolder(QString::fromStdWString(live_config_.output.output_folder.wstring()));
     recovery_adapter_.setService(&recovery_service_);
 
     // "Continue" is the coordinator's business, not the adapter's — same
@@ -4124,10 +5783,9 @@ void QuickApplication::initializeRecovery() {
     // without restarting the application.
     notifications::NotificationEvent event;
     event.type = notifications::NotificationType::RecoveryAvailable;
-    event.title = QStringLiteral("Recover last session?");
-    event.body = (candidates == 1)
-                     ? QStringLiteral("A recording from the last session wasn’t finalized.")
-                     : QStringLiteral("%1 recordings from the last session weren’t finalized.").arg(candidates);
+    event.title = QCoreApplication::translate("QuickApplication", "Recover last session?");
+    event.body = QCoreApplication::translate("QuickApplication", "Unfinalized recordings from the last session: %n",
+                                             nullptr, candidates);
     event.action = notifications::NotificationAction::OpenRecovery;
     event.secondary_action = notifications::NotificationAction::Discard;
     notifications_adapter_.manager().Enqueue(std::move(event));
@@ -4165,6 +5823,14 @@ void QuickApplication::initializeRecordingError() {
 
 bool QuickApplication::applyOverlayVisualScenario(const QString& scenario) {
     pending_overlay_visual_state_ = scenario;
+    if (scenario == QLatin1String("region-selection-empty") || scenario == QLatin1String("region-selection-drawn")) {
+        if (!CaptureExclusion::RenderOnlyPreviewAllowed(QGuiApplication::platformName(), QCoreApplication::arguments()))
+            return false;
+        record_view_model_.SetState(UiRecordingState::RegionSelecting);
+        record_view_model_adapter_.synchronize();
+        record_view_model_adapter_.setRegionState(QRectF(0, 0, 1, 1), true);
+        return true;
+    }
     if (scenario == QLatin1String("recovery") || scenario == QLatin1String("recovery-multi")) {
         QVector<RecoveryCandidate> candidates;
         RecoveryCandidate crashed;
@@ -4270,23 +5936,26 @@ bool QuickApplication::applyOverlayVisualScenario(const QString& scenario) {
         notifications::NotificationEvent event;
         if (status == u"success") {
             event.type = notifications::NotificationType::Saved;
-            event.title = QStringLiteral("Recording saved");
-            event.body = QStringLiteral("2026-08-10_22-31-22_Desktop_Display 1.mkv · 1.4 GB");
+            event.title = QCoreApplication::translate("QuickApplication", "Recording saved");
+            event.body =
+                QCoreApplication::translate("QuickApplication", "2026-08-10_22-31-22_Desktop_Display 1.mkv · 1.4 GB");
             event.action = notifications::NotificationAction::Edit;
             event.secondary_action = notifications::NotificationAction::OpenFolder;
         } else if (status == u"caution") {
             event.type = notifications::NotificationType::FramesDropped;
-            event.title = QStringLiteral("Frames were dropped");
-            event.body = QStringLiteral("122 frames did not reach the encoder during the last recording.");
+            event.title = QCoreApplication::translate("QuickApplication", "Frames were dropped");
+            event.body = QCoreApplication::translate("QuickApplication",
+                                                     "122 frames did not reach the encoder during the last recording.");
         } else if (status == u"error") {
             event.type = notifications::NotificationType::UnexpectedStop;
-            event.title = QStringLiteral("Recording stopped unexpectedly");
-            event.body = QStringLiteral("The encoder reported an error. The partial file was kept.");
+            event.title = QCoreApplication::translate("QuickApplication", "Recording stopped unexpectedly");
+            event.body = QCoreApplication::translate("QuickApplication",
+                                                     "The encoder reported an error. The partial file was kept.");
             event.action = notifications::NotificationAction::ShowFile;
         } else if (status == u"info") {
             event.type = notifications::NotificationType::UpdateAvailable;
-            event.title = QStringLiteral("Update available");
-            event.body = QStringLiteral("ExoSnap 0.9.1 is ready to install.");
+            event.title = QCoreApplication::translate("QuickApplication", "Update available");
+            event.body = QCoreApplication::translate("QuickApplication", "ExoSnap 0.9.1 is ready to install.");
             event.action = notifications::NotificationAction::OpenUpdate;
         } else {
             return false;
@@ -4381,13 +6050,15 @@ bool QuickApplication::applyOverlayVisualScenario(const QString& scenario) {
             // stays the variant for it.
             notifications::NotificationEvent toast;
             toast.type = notifications::NotificationType::WindowCaptureStalled;
-            toast.title = QStringLiteral("Window capture appears to have stalled");
-            toast.body = QStringLiteral("No new frame has arrived for 10 seconds. The recording is still running.");
+            toast.title = QCoreApplication::translate("QuickApplication", "Window capture appears to have stalled");
+            toast.body = QCoreApplication::translate(
+                "QuickApplication", "No new frame has arrived for 10 seconds. The recording is still running.");
             toast.action = notifications::NotificationAction::OpenDiagnostics;
             toast.synthetic = true;
             notifications_adapter_.manager().Enqueue(std::move(toast));
         }
         overlay_adapter_.synchronize();
+        synchronizeOverlayTelemetry();
         return true;
     }
 
@@ -4619,7 +6290,11 @@ void QuickApplication::dispatchNotificationAction(notifications::NotificationAct
         if (record_view_model_.last_succeeded && record_view_model_.current_completed_recording.file_path == path) {
             openEditorForCurrentRecording();
         } else if (!path.isEmpty()) {
-            edit_session_adapter_.setEditContext(MakeMinimalEditContext(path));
+            const auto* recording =
+                FindRecordingByPath(path, record_view_model_.current_completed_recording,
+                                    record_view_model_.last_succeeded, record_view_model_.recent_recordings);
+            edit_session_adapter_.setEditContext(recording ? MakeEditContext(*recording)
+                                                           : MakeMinimalEditContext(path));
         }
         break;
     case NotificationAction::OpenFolder: {
@@ -4673,9 +6348,6 @@ void QuickApplication::dispatchNotificationAction(notifications::NotificationAct
         // was not looking at when they pressed the button.
         sendNonFatalReport(QStringLiteral("notification"), payload);
         break;
-    case NotificationAction::RelaunchElevated:
-        requestElevatedRelaunch();
-        break;
     case NotificationAction::None:
     case NotificationAction::Discard:
     case NotificationAction::UndoPresetSwitch:
@@ -4688,51 +6360,15 @@ void QuickApplication::dispatchNotificationAction(notifications::NotificationAct
     }
 }
 
-void QuickApplication::requestElevatedRelaunch() {
-    if (!elevated_relaunch_handler_) {
-        diagnostics::AppLog::warning(QStringLiteral("shell"),
-                                     QStringLiteral("Elevated relaunch requested but no handler is installed."));
-        return;
-    }
-
-    // The guard first, and the arming only afterwards. Asking the shell to close
-    // is what makes a recording refuse the restart -- the same chain the window
-    // close and the tray Quit pass through -- and doing it before anything is
-    // armed means a refused close leaves no pending relaunch behind to fire on
-    // some later, unrelated exit.
-    if (!shell_adapter_.requestClose()) {
-        diagnostics::AppLog::info(
-            QStringLiteral("shell"),
-            QStringLiteral("Elevated relaunch refused by a close guard; staying in this process."));
-        return;
-    }
-
-    services::RelaunchHandoff handoff;
-    // The page the user is on, so the elevated instance comes back where they
-    // left it rather than on Record.
-    handoff.page_name = RelaunchNavLabel(static_cast<ShellAdapter::Page>(shell_adapter_.currentPage()));
-    handoff.reenable_present_diag = in_depth_diagnostics_;
-    elevated_relaunch_handler_(services::BuildRelaunchArgs(handoff));
-
-    // requestClose() answering "allow" quits through closeDecided rather than
-    // closeApproved, so the debounced writes have to be flushed here -- the same
-    // reason the tray Quit does it.
-    flushPendingPersists();
-    diagnostics::AppLog::info(QStringLiteral("shell"),
-                              QStringLiteral("Elevated relaunch armed (page=%1); restarting after shutdown.")
-                                  .arg(handoff.page_name.isEmpty() ? QStringLiteral("none") : handoff.page_name));
-}
-
 void QuickApplication::publishRecordingResultNotification(const UiRecordingResult& result) {
     notifications::NotificationEvent event;
     if (result.succeeded) {
-        // "Open editor when finished" makes the editor opening itself the
-        // post-recording feedback; a toast whose Edit action leads to the very
-        // surface already on screen would be a redundant second path there.
-        if (settings_.open_editor_when_finished)
-            return;
+        recording_review_adapter_.open(
+            MakeEditContextForCurrentSession(record_view_model_.current_completed_recording,
+                                             QString::fromStdWString(record_view_model_.result_mkv_master_path),
+                                             peak_av_drift_ms_, av_drift_ever_available_, last_completed_snapshot_));
         event.type = notifications::NotificationType::Saved;
-        event.title = QStringLiteral("Recording saved");
+        event.title = QCoreApplication::translate("QuickApplication", "Recording saved");
         // The name, not the path. A full path is a single unbreakable token --
         // no spaces to wrap at -- so it overran the toast instead of eliding,
         // and it told the user the one thing they already know (where their
@@ -4754,8 +6390,9 @@ void QuickApplication::publishRecordingResultNotification(const UiRecordingResul
         // threshold — an independent one would eventually disagree with the
         // guard that actually acts.
         event.type = notifications::NotificationType::LowStorage;
-        event.title = QStringLiteral("Storage running low");
-        event.body = QStringLiteral("Recording stopped — output drive is critically low on disk space.");
+        event.title = QCoreApplication::translate("QuickApplication", "Storage running low");
+        event.body = QCoreApplication::translate("QuickApplication",
+                                                 "Recording stopped — output drive is critically low on disk space.");
         // Primary action lands on Settings → Output. Dismiss is the hub's own
         // affordance, so no secondary action is set.
         event.action = notifications::NotificationAction::ChangeFolder;
@@ -4771,7 +6408,7 @@ void QuickApplication::publishRecordingResultNotification(const UiRecordingResul
         // that died would otherwise stay silent until they next open the window.
         // The toast carries no detail the modal has; it exists to say "go look".
         event.type = notifications::NotificationType::UnexpectedStop;
-        event.title = QStringLiteral("Recording stopped unexpectedly");
+        event.title = QCoreApplication::translate("QuickApplication", "Recording stopped unexpectedly");
         event.body = result.error_detail.empty() ? QStringLiteral("The recording ended before it was finished.")
                                                  : QString::fromStdWString(result.error_detail);
         // Reveals the partial file when one survived; the modal keeps the full
@@ -4785,7 +6422,32 @@ void QuickApplication::publishRecordingResultNotification(const UiRecordingResul
 }
 
 void QuickApplication::initializeShell() {
-    shell_adapter_.setStateProvider([this]() { return sampleCloseGuardState(); });
+    auto operations = std::make_shared<CloseGuardState>();
+    const auto observe_operations = [this, operations] {
+        const auto recording = record_view_model_.state;
+        const auto observe = [](bool active, bool& previous, quint64& generation) {
+            if (active && !previous)
+                ++generation;
+            previous = active;
+        };
+        observe(recording == UiRecordingState::Saving, operations->remuxing, operations->remux_generation);
+        observe(edit_export_adapter_.running(), operations->exporting, operations->export_generation);
+        observe(recording == UiRecordingState::Recording || recording == UiRecordingState::Paused ||
+                    recording == UiRecordingState::Countdown,
+                operations->recording, operations->recording_generation);
+    };
+    QObject::connect(&record_view_model_adapter_, &RecordViewModelAdapter::changed, &shell_adapter_,
+                     observe_operations);
+    QObject::connect(&edit_export_adapter_, &EditExportAdapter::stateChanged, &shell_adapter_, observe_operations);
+    observe_operations();
+    shell_adapter_.setStateProvider([this, operations, observe_operations]() {
+        observe_operations();
+        auto state = sampleCloseGuardState();
+        state.remux_generation = operations->remux_generation;
+        state.export_generation = operations->export_generation;
+        state.recording_generation = operations->recording_generation;
+        return state;
+    });
     QObject::connect(&shell_adapter_, &ShellAdapter::cancelRemuxRequested, &shell_adapter_,
                      [this]() { recording_coordinator_->CancelRemux(); });
     QObject::connect(&shell_adapter_, &ShellAdapter::cancelExportRequested, &shell_adapter_,
@@ -4794,15 +6456,17 @@ void QuickApplication::initializeShell() {
                      [this]() { recording_coordinator_->StopRecording(); });
     // The close is approved only after every guard cleared, so this is the last
     // moment anything can still be written to disk.
-    QObject::connect(&shell_adapter_, &ShellAdapter::closeApproved, &shell_adapter_,
-                     [this]() { flushPendingPersists(); });
+    QObject::connect(&shell_adapter_, &ShellAdapter::closeApproved, &shell_adapter_, [this]() {
+        edit_session_adapter_.discardProjectRecoveryOnQuit();
+        flushPendingPersists();
+    });
     // The other half of the tray-Quit story. Together the two lines say what was
     // asked for and what answered it, which is the difference between "the product
     // refused, correctly" and "the product hung" — indistinguishable to a user, and
     // until now indistinguishable in a support bundle too.
     QObject::connect(
         &shell_adapter_, &ShellAdapter::closeDecided, &shell_adapter_,
-        [this](const QString& kind, bool recording, bool exporting, bool remuxing, bool finalizing) {
+        [this](const QString& kind, bool recording, bool exporting, bool remuxing, bool finalizing, bool editor_dirty) {
             // Every flag the decision could have been made from, including the one
             // that decides silently: a finalize blocks the close with no prompt and
             // no visible change, so a line that named only the other three reported
@@ -4810,12 +6474,14 @@ void QuickApplication::initializeShell() {
             // reason.
             diagnostics::AppLog::info(
                 QStringLiteral("shell"),
-                QStringLiteral("close requested -> %1 (recording=%2 exporting=%3 remuxing=%4 finalizing=%5)")
+                QStringLiteral(
+                    "close requested -> %1 (recording=%2 exporting=%3 remuxing=%4 finalizing=%5 editorDirty=%6)")
                     .arg(kind)
                     .arg(recording ? 1 : 0)
                     .arg(exporting ? 1 : 0)
                     .arg(remuxing ? 1 : 0)
-                    .arg(finalizing ? 1 : 0));
+                    .arg(finalizing ? 1 : 0)
+                    .arg(editor_dirty ? 1 : 0));
             // An APPROVED close ends the process, and does so explicitly rather than
             // leaving it to quitOnLastWindowClosed. Qt quits when the last visible
             // "primary window (i.e. top level window with no transient parent)"
@@ -5134,6 +6800,8 @@ void QuickApplication::wireTaskbarProgress() {
             export_progress_lease_ = {};
             break;
         case EditExportAdapter::Options:
+        case EditExportAdapter::Preparing:
+        case EditExportAdapter::Review:
             // Reached from Cancelling once the thread has been joined, and from
             // reset(). Either way the run is over and owes the bar nothing.
             taskbar_presence_.cancelProgress(export_progress_lease_);
@@ -5149,11 +6817,9 @@ void QuickApplication::wireTaskbarProgress() {
     });
     QObject::connect(&edit_export_adapter_, &EditExportAdapter::exportCompleted, &edit_export_adapter_,
                      [this](const QString& output_path) {
-                         if (shell_adapter_.editSurfaceVisible())
-                             return;
                          notifications::NotificationEvent event;
                          event.type = notifications::NotificationType::Saved;
-                         event.title = QStringLiteral("Export complete");
+                         event.title = QCoreApplication::translate("QuickApplication", "Export complete");
                          event.body = QFileInfo(output_path).fileName();
                          event.action = notifications::NotificationAction::OpenFolder;
                          event.action_payload = output_path;
@@ -5161,11 +6827,9 @@ void QuickApplication::wireTaskbarProgress() {
                      });
     QObject::connect(&edit_export_adapter_, &EditExportAdapter::exportFailed, &edit_export_adapter_,
                      [this](const QString& error) {
-                         if (shell_adapter_.editSurfaceVisible())
-                             return;
                          notifications::NotificationEvent event;
                          event.type = notifications::NotificationType::UnexpectedStop;
-                         event.title = QStringLiteral("Export failed");
+                         event.title = QCoreApplication::translate("QuickApplication", "Export failed");
                          event.body = error;
                          notifications_adapter_.manager().Enqueue(std::move(event));
                      });
@@ -5254,6 +6918,8 @@ CloseGuardState QuickApplication::sampleCloseGuardState() const {
     state.finalizing = recording_state == UiRecordingState::Stopping;
     state.remuxing = recording_state == UiRecordingState::Saving;
     state.exporting = edit_export_adapter_.running();
+    state.editor_dirty = edit_session_adapter_.hasUnsavedEdits();
+    state.editor_revision = edit_session_adapter_.closeGuardRevision();
     // Countdown counts as recording: the capture is already committed from the
     // user's point of view, and closing mid-countdown would strand the armed
     // pipeline.
@@ -5273,51 +6939,48 @@ void QuickApplication::flushPendingPersists() {
         window_geometry_->flush();
 }
 
-// The single production entry point from Record into the Edit surface. Both
-// triggers -- the user pressing Edit on the result row, and the automatic open
-// when "Open editor when finished" is on -- route through here, so the gates
-// below are stated once instead of at each call site.
-//
-// Handing the session adapter a context IS the request to show the overlay
-// (AppShell binds editOverlayOpen to it), so every reason NOT to show it has to
-// be decided before setEditContext, not after.
 void QuickApplication::openEditorForCurrentRecording() {
     if (!canOpenEditorForCurrentRecording())
         return;
-    edit_session_adapter_.setEditContext(
+    if (record_view_model_.state == UiRecordingState::Saving && pending_edit_master_) {
+        auto lease = recording_coordinator_->AcquireEditMasterLease(
+            std::filesystem::path(pending_edit_master_->mkv_master_path.toStdWString()));
+        if (!lease)
+            return;
+        auto context = *pending_edit_master_;
+        context.mkv_master_path = QString::fromStdWString(lease->path().wstring());
+        pending_master_editor_lease_ = std::move(lease);
+        edit_session_adapter_.setEditContext(context);
+        return;
+    }
+    edit_session_adapter_.setEditContextUs(
         MakeEditContextForCurrentSession(record_view_model_.current_completed_recording,
                                          QString::fromStdWString(record_view_model_.result_mkv_master_path),
-                                         peak_av_drift_ms_, av_drift_ever_available_, last_completed_snapshot_));
+                                         peak_av_drift_ms_, av_drift_ever_available_, last_completed_snapshot_),
+        -1, recording_review_adapter_.active() ? recording_review_adapter_.session()->positionMs() * 1000 : 0);
 }
 
 bool QuickApplication::canOpenEditorForCurrentRecording() const {
+    if (record_view_model_.state == UiRecordingState::Saving && pending_edit_master_)
+        return QFileInfo::exists(pending_edit_master_->mkv_master_path);
     if (!record_view_model_.last_succeeded)
         return false;
-    // A live capture owns the Record surface; opening the editor over a running
-    // recording or a countdown makes no sense, and the automatic open would
-    // otherwise fire on a segment boundary of a still-running split session.
+    // A live capture owns the Record surface until the entire session ends.
     if (!AllowsEditorEntry(record_view_model_.state))
         return false;
-    // A running export must never be clobbered by a new clip: the panel state,
-    // the trim range and the remux thread all belong to the clip currently open.
-    if (edit_export_adapter_.running())
-        return false;
-    // Split recordings have no single MKV edit master (CanOpenInEditor), and a
-    // file that no longer exists would open an empty player.
+    // A recording needs at least one surviving segment.
     return CanOpenInEditor(record_view_model_.current_completed_recording);
 }
 
 bool QuickApplication::load(bool no_activate) {
-    if (!webcam_provider_registered_) {
-        engine_.addImageProvider(QStringLiteral("record-webcam"), webcam_frame_provider_);
-        webcam_provider_registered_ = true;
-    }
     if (!target_still_provider_registered_) {
         engine_.addImageProvider(CaptureTargetStillProvider::providerId(), target_still_provider_);
         target_still_provider_registered_ = true;
     }
     if (!edit_tile_provider_registered_) {
         engine_.addImageProvider(QLatin1String(kEditTileProviderId), edit_tile_provider_);
+        engine_.addImageProvider(QLatin1String(kEditThumbnailProviderId),
+                                 edit_timeline_adapter_.createThumbnailImageProvider());
         edit_tile_provider_registered_ = true;
     }
     if (!shell_icon_provider_registered_) {
@@ -5343,6 +7006,8 @@ bool QuickApplication::load(bool no_activate) {
         {QStringLiteral("minimumWindowSize"), QVariant::fromValue(QSizeF(minimum_size))},
         {QStringLiteral("aboutViewModel"), QVariant::fromValue(&about_view_model_)},
         {QStringLiteral("recordViewModel"), QVariant::fromValue(&record_view_model_adapter_)},
+        {QStringLiteral("gamepadOverlay"), QVariant::fromValue(&gamepad_overlay_)},
+        {QStringLiteral("clipAdapter"), QVariant::fromValue(&recording_clip_adapter_)},
         {QStringLiteral("previewAdapter"), QVariant::fromValue(&record_preview_adapter_)},
         {QStringLiteral("settingsAdapter"), QVariant::fromValue(&settings_adapter_)},
         {QStringLiteral("deviceAdapter"), QVariant::fromValue(&device_adapter_)},
@@ -5350,6 +7015,7 @@ bool QuickApplication::load(bool no_activate) {
         {QStringLiteral("logsAdapter"), QVariant::fromValue(&logs_adapter_)},
         {QStringLiteral("editSession"), QVariant::fromValue(&edit_session_adapter_)},
         {QStringLiteral("editTimeline"), QVariant::fromValue(&edit_timeline_adapter_)},
+        {QStringLiteral("recordingReview"), QVariant::fromValue(&recording_review_adapter_)},
         {QStringLiteral("editPlayer"), QVariant::fromValue(&edit_player_adapter_)},
         {QStringLiteral("editExport"), QVariant::fromValue(&edit_export_adapter_)},
         {QStringLiteral("shell"), QVariant::fromValue(&shell_adapter_)},
@@ -5359,6 +7025,7 @@ bool QuickApplication::load(bool no_activate) {
         {QStringLiteral("crashReport"), QVariant::fromValue(&crash_report_adapter_)},
         {QStringLiteral("whatsNew"), QVariant::fromValue(&whats_new_adapter_)},
         {QStringLiteral("overlays"), QVariant::fromValue(&overlay_adapter_)},
+        {QStringLiteral("overlayTelemetry"), QVariant::fromValue(&overlay_telemetry_adapter_)},
         {QStringLiteral("shellPresence"), QVariant::fromValue(&shell_presence_)},
         {QStringLiteral("trayAdapter"), QVariant::fromValue(&tray_adapter_)},
         {QStringLiteral("noActivate"), no_activate},
@@ -5368,12 +7035,14 @@ bool QuickApplication::load(bool no_activate) {
         // up, and the single navigation edge (QCR-001) refuses a navigation
         // behind a blocking surface -- which would silently drop a restore that
         // is not a navigation at all.
-        {QStringLiteral("landingPage"),
-         QVariant::fromValue(static_cast<int>(pending_landing_page_.value_or(ShellAdapter::RecordPage)))},
+        {QStringLiteral("landingPage"), QVariant::fromValue(static_cast<int>(ShellAdapter::RecordPage))},
     });
     applyThemeFromSettings();
     applyDiagnosticsVisualScenarios();
     applyShellVisualScenarios();
+    if (QCoreApplication::arguments().contains(QStringLiteral("--visual-test")) &&
+        qgetenv("EXOSNAP_VISUAL_PROFILE_SECTION") == "microphone")
+        audio_routing_adapter_.refresh(engine::LegacyRows25Intent{});
     applyEditVisualScenario();
     engine_.loadFromModule("ExoSnap.Quick", "Main");
     if (engine_.rootObjects().isEmpty()) {
@@ -5382,7 +7051,6 @@ bool QuickApplication::load(bool no_activate) {
 
     // Consumed by the initial property above; cleared so a second load() in the
     // same process cannot re-apply it.
-    pending_landing_page_.reset();
 
     if (auto* root_window = qobject_cast<QQuickWindow*>(engine_.rootObjects().constFirst())) {
         root_window_ = root_window;
@@ -5495,15 +7163,14 @@ bool QuickApplication::load(bool no_activate) {
     if (!tray_suppressed_)
         initializeTray();
 
-    // Unconditional, unlike the tray: a session with the notification area
-    // disabled still has a taskbar button, and the harness modes that suppress
-    // the tray are exactly the ones that would otherwise never exercise this.
-    initializeShellPresence();
+    // The isolated editor harness has no native window for shell integration.
+    if (!isolated_edit_harness_)
+        initializeShellPresence();
 
 #if defined(Q_OS_WIN)
     // Registration needs a live HWND, which only exists once the window has been
     // created -- same ordering constraint the Widgets frontend has in showEvent.
-    if (auto* window = qobject_cast<QWindow*>(engine_.rootObjects().constFirst())) {
+    if (auto* window = qobject_cast<QWindow*>(engine_.rootObjects().constFirst()); window && !isolated_edit_harness_) {
         const auto hwnd = reinterpret_cast<HWND>(window->winId());
         hotkey_registrar_ = std::make_unique<Win32HotkeyRegistrar>(hwnd);
         hotkey_event_filter_ = std::make_unique<QuickHotkeyEventFilter>(
@@ -5555,7 +7222,7 @@ bool QuickApplication::load(bool no_activate) {
                     custom_names << GlobalHotkeyService::ActionDisplayName(action);
                 notifications::NotificationEvent event;
                 event.type = notifications::NotificationType::HotkeyConflict;
-                event.title = QStringLiteral("Hotkey unavailable");
+                event.title = QCoreApplication::translate("QuickApplication", "Hotkey unavailable");
                 event.body = models::HotkeyConflictNotificationBody(custom_names);
                 event.action = notifications::NotificationAction::OpenHotkeys;
                 notifications_adapter_.manager().Enqueue(std::move(event));
@@ -5579,8 +7246,22 @@ const RecordViewModel& QuickApplication::recordViewModel() const noexcept {
 RecordViewModelAdapter* QuickApplication::recordViewModelAdapter() noexcept {
     return &record_view_model_adapter_;
 }
+
+OverlayTelemetryAdapter* QuickApplication::overlayTelemetryAdapter() noexcept {
+    return &overlay_telemetry_adapter_;
+}
 SettingsAdapter* QuickApplication::settingsAdapter() noexcept {
     return &settings_adapter_;
+}
+
+const GamepadOverlay* QuickApplication::gamepadOverlay() const noexcept {
+    return &gamepad_overlay_;
+}
+AudioRoutingAdapter* QuickApplication::audioRoutingAdapter() noexcept {
+    return &audio_routing_adapter_;
+}
+RecordingClipAdapter* QuickApplication::recordingClipAdapter() noexcept {
+    return &recording_clip_adapter_;
 }
 DeviceAdapter* QuickApplication::deviceAdapter() noexcept {
     return &device_adapter_;
@@ -5593,6 +7274,9 @@ LogsAdapter* QuickApplication::logsAdapter() noexcept {
 }
 EditSessionAdapter* QuickApplication::editSessionAdapter() noexcept {
     return &edit_session_adapter_;
+}
+RecordingReviewAdapter* QuickApplication::recordingReviewAdapter() noexcept {
+    return &recording_review_adapter_;
 }
 EditTimelineAdapter* QuickApplication::editTimelineAdapter() noexcept {
     return &edit_timeline_adapter_;
@@ -5703,11 +7387,18 @@ QuickApplication::resolveEncoderDeviceFor(const std::optional<exosnap::engine::C
     return device;
 }
 
+capability::CapabilitySet
+QuickApplication::encoderCapabilitiesFor(const exosnap::engine::ResolvedEncoderDevice& device) const {
+    const auto& adapters = device_adapter_.adapterInfos();
+    const auto& adapter_capabilities = device_adapter_.adapterCapabilities();
+    for (size_t i = 0; i < std::min(adapters.size(), adapter_capabilities.size()); ++i) {
+        if (adapters[i].luid == device.adapter_luid)
+            return capability::CapabilitySetForAdapter(capabilities_, adapters[i], adapter_capabilities[i]);
+    }
+    return {};
+}
+
 unsigned long QuickApplication::presentTargetPidForSelection() const {
-    // Window capture attributes presents to the captured window's process. Display
-    // and Region capture have no owning process -- their presenter is whichever
-    // process dominates the screen -- so they stay on pid 0, which is the same
-    // filter the idle desktop uses.
     if (!pushed_selected_target_.has_value())
         return 0;
     if (pushed_selected_target_->kind != exosnap::engine::CaptureTarget::Kind::Window) {
@@ -5744,6 +7435,7 @@ void QuickApplication::updatePresentAttribution(unsigned long pid, bool force) {
     present_target_pid_ = pid;
     present_provider_->SetTargetProcessId(pid);
     diagnostics_adapter_.setPresentAttributionPid(pid);
+    diagnostics_adapter_.setPresentProviderState(present_provider_->state());
     diagnostics::AppLog::info(QStringLiteral("present"),
                               QStringLiteral("attribution boundary: target pid=%1 force=%2 (accumulators reset)")
                                   .arg(pid)
@@ -5786,10 +7478,14 @@ bool QuickApplication::capturedDisplayMissing() const {
 }
 
 bool QuickApplication::selectCaptureTargetForAutomation(exosnap::engine::CaptureTarget::Kind kind,
-                                                        const QString& title_filter) {
+                                                        const QString& title_filter, quintptr hwnd) {
+    if (hwnd != 0 && !IsWindow(reinterpret_cast<HWND>(hwnd)))
+        return false;
+
+    const auto filter = title_filter.toStdString();
     for (std::size_t index = 0; index < record_view_model_.targets.size(); ++index) {
         const exosnap::engine::CaptureTarget& target = record_view_model_.targets[index];
-        if (!CaptureTargetMatchesFilter(target, kind, title_filter.toStdString()))
+        if (!CaptureTargetMatchesFilter(target, kind, filter, hwnd))
             continue;
         const CaptureMode mode =
             kind == exosnap::engine::CaptureTarget::Kind::Window ? CaptureMode::Window : CaptureMode::Monitor;
@@ -5875,7 +7571,7 @@ bool QuickApplication::openEditorForAutomation() {
     if (!canOpenEditorForCurrentRecording())
         return false;
     openEditorForCurrentRecording();
-    return edit_session_adapter_.open();
+    return edit_session_adapter_.open() || edit_session_adapter_.importPending();
 }
 
 bool QuickApplication::canOpenEditor() const {
@@ -5979,9 +7675,10 @@ bool QuickApplication::applyRecordVisualScenario(const QString& scenario) {
         // The Edit affordance is gated on the recording actually existing on
         // disk, so the scenario writes a placeholder rather than pretending. It
         // goes to a scratch directory, never to the user's output folder.
-        const QString fixture_directory =
-            QStandardPaths::writableLocation(QStandardPaths::TempLocation) + QStringLiteral("/exosnap-visual-fixtures");
-        QDir().mkpath(fixture_directory);
+        record_review_visual_directory_ = std::make_unique<QTemporaryDir>();
+        if (!record_review_visual_directory_->isValid())
+            return false;
+        const QString fixture_directory = record_review_visual_directory_->path();
         const QString fixture_path = fixture_directory + QStringLiteral("/2026-08-12_06-21-07_Desktop_Display 1.mkv");
         if (QFile fixture(fixture_path); fixture.open(QIODevice::WriteOnly))
             fixture.write("visual scenario placeholder");
@@ -5992,6 +7689,8 @@ bool QuickApplication::applyRecordVisualScenario(const QString& scenario) {
         record_view_model_.result_output_file_bytes = 462'000'000;
         record_view_model_.current_completed_recording.succeeded = true;
         record_view_model_.current_completed_recording.file_path = fixture_path;
+        record_view_model_.current_completed_recording.duration_seconds = 754.0;
+        record_view_model_.AddToRecentRecordings(record_view_model_.current_completed_recording);
         record_view_model_.elapsed_text = L"12:34";
         record_view_model_.elapsed_seconds = 754.0;
         record_view_model_.output_size_text = L"440.6 MB";
@@ -6027,8 +7726,8 @@ bool QuickApplication::applyRecordVisualScenario(const QString& scenario) {
         {
             notifications::NotificationEvent event;
             event.type = notifications::NotificationType::CaptureActionFailed;
-            event.title = QStringLiteral("Output folder is not writable");
-            event.body = QStringLiteral("Choose another folder before recording.");
+            event.title = QCoreApplication::translate("QuickApplication", "Output folder is not writable");
+            event.body = QCoreApplication::translate("QuickApplication", "Choose another folder before recording.");
             // Lands on Settings with the Output card revealed, which is the action
             // the sentence asks for.
             event.action = notifications::NotificationAction::ChangeFolder;
@@ -6046,6 +7745,32 @@ bool QuickApplication::applyRecordVisualScenario(const QString& scenario) {
     // under a scenario that called itself `recording`. A scenario that names a
     // state has to produce it everywhere the state is visible.
     synchronizeRecordState();
+    if (normalized == QLatin1String(visual::record_state::kCompleted)) {
+        const auto still_path = record_review_visual_directory_->filePath(QStringLiteral("review.png"));
+        const auto image = visual_tests::PaintEditSourceFrame(0, 1280, 720, 12'000'000);
+        if (!record_review_visual_directory_->isValid() || !image.save(still_path))
+            return false;
+        auto context = MakeEditContext(record_view_model_.current_completed_recording);
+        context.mkv_master_path = record_review_visual_directory_->filePath(QStringLiteral("Synthetic review.mkv"));
+        context.duration_seconds = 754.0;
+        context.resolution = QStringLiteral("1920x1080");
+        recording_review_adapter_.player()->setSession(nullptr);
+        recording_review_adapter_.open(context);
+        recording_review_adapter_.player()->showStillForHarness(QUrl::fromLocalFile(still_path), 12'000'000, 754'000);
+        recording_review_adapter_.session()->requestSeek(12'000);
+        recording_review_adapter_.setVolume(0.72);
+        recording_review_adapter_.player()->setMonitoringState({QVariantMap{{"id", "first"},
+                                                                            {"name", "Audio 1"},
+                                                                            {"sources", "Synthetic system audio"},
+                                                                            {"selected", true},
+                                                                            {"available", true}},
+                                                                QVariantMap{{"id", "second"},
+                                                                            {"name", "Audio 2"},
+                                                                            {"sources", "Synthetic microphone"},
+                                                                            {"selected", false},
+                                                                            {"available", true}}},
+                                                               false);
+    }
     return true;
 }
 

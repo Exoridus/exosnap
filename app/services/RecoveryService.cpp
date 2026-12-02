@@ -1,6 +1,7 @@
 #include "RecoveryService.h"
 
 #include "services/AtomicFileOps.h"
+#include "services/MediaMetadataPublication.h"
 
 #include <exosnap/engine/mp4_remuxer.h>
 
@@ -71,6 +72,8 @@ std::filesystem::path RecoveryService::ResolveDestinationFolder(const RecoveryMa
 }
 
 QVector<RecoveryCandidate> RecoveryService::Scan() {
+    if (const auto error = RecoverInterruptedMediaPublications(); !error.empty())
+        diagnostics::AppLog::warning(QStringLiteral("recovery.publication"), QString::fromStdString(error));
     auto entries = store_.Load();
     QVector<RecoveryManifestEntry> surviving;
     surviving.reserve(entries.size());
@@ -122,19 +125,14 @@ RecoveryActionResult RecoveryService::Finish(const RecoveryManifestEntry& entry,
 
     const bool is_mp4 = (entry.intended_container.toLower() == QStringLiteral("mp4"));
 
-    // Decide the destination for a remux-produced file. Recovery owns exactly
-    // entry.final_output_path: a file already sitting there is this recording's own
-    // half-written remux (a crash/powerloss mid-remux) and is replaced in place. A
-    // collision at any *other* derived path is a stranger's file and is side-stepped
-    // to "(N)". Combined with the temp+atomic-rename below, this guarantees the user
-    // never finds a corrupt half-file where their recording should be.
+    // A generated segment name is a preference, so recovery must choose an unused path.
     auto resolve_remux_target = [&](const std::filesystem::path& preferred) -> std::filesystem::path {
-        if (!entry.final_output_path.isEmpty()) {
+        if (!entry.final_output_is_preferred && !entry.final_output_path.isEmpty()) {
             const std::filesystem::path own(entry.final_output_path.toStdWString());
             if (PathsEqual(preferred, own))
                 return preferred;
         }
-        return ResolveUniqueOutputPath(preferred);
+        return ResolveUniqueOutputPath(preferred, entry.final_output_is_preferred);
     };
 
     if (!is_mp4) {
@@ -142,17 +140,23 @@ RecoveryActionResult RecoveryService::Finish(const RecoveryManifestEntry& entry,
         const std::filesystem::path preferred = dest_folder / (stem + L".mkv");
 
         if (entry.finalized) {
-            // Artefact is cleanly finalized — simple rename, no remux needed. A pure
-            // rename is already atomic and cannot leave a torn file, so it keeps the
-            // collision-safe (never-clobber) behaviour rather than replacing in place.
             const auto target = ResolveUniqueOutputPath(preferred);
-            std::error_code ec;
-            std::filesystem::rename(artefact, target, ec);
-            if (ec) {
-                const std::string msg = "Rename failed: " + ec.message();
-                diagnostics::AppLog::warning(QStringLiteral("recovery"), QString::fromStdString(msg));
-                return {false, msg};
+            const auto staging = MakeSiblingTempPath(target);
+            if (const auto error = StageCompletedMediaForPublication(artefact, staging))
+                return {false, "Cannot stage completed recovery media (Win32 error " + std::to_string(error) + ")"};
+            std::string metadata_error;
+            if (!StageMarkerSidecarForPublication(staging, target, ReadMarkerSidecar(DeriveMarkerSidecarPath(artefact)),
+                                                  metadata_error, std::nullopt,
+                                                  [&] { return !progress_cb || progress_cb(0.99f); })) {
+                (void)DescribeFailedStagingRemoval(staging);
+                return {false, metadata_error};
             }
+            if (const auto error = PublishMediaAndIdentitySidecar(staging, target, false)) {
+                (void)DescribeFailedStagingRemoval(staging);
+                return {false, "Cannot publish completed recovery media (Win32 error " + std::to_string(error) + ")"};
+            }
+            std::error_code ec;
+            std::filesystem::remove(artefact, ec);
             store_.Remove(entry.id);
             diagnostics::AppLog::info(QStringLiteral("recovery"),
                                       QStringLiteral("Finish(mkv/rename) id=%1 → %2")
@@ -166,7 +170,8 @@ RecoveryActionResult RecoveryService::Finish(const RecoveryManifestEntry& entry,
         // half-written MKV.
         const std::filesystem::path repair_target = resolve_remux_target(preferred);
         const std::filesystem::path temp = MakeSiblingTempPath(repair_target);
-        const auto result = exosnap::engine::RemuxToMkv(artefact, temp, WrapProgress(std::move(progress_cb)));
+        const auto result = exosnap::engine::RemuxToMkv(artefact, temp, WrapProgress(progress_cb));
+        MetadataCompanionPublicationGuard companion_guard(result.created_metadata_companions);
         if (!result.success) {
             // The repair did not complete cleanly — the artefact (the original,
             // possibly-unfinalized MKV) is the only trustworthy recording and
@@ -177,7 +182,14 @@ RecoveryActionResult RecoveryService::Finish(const RecoveryManifestEntry& entry,
             return {false, result.message};
         }
 
-        if (const unsigned long move_err = AtomicReplaceInPlace(temp, repair_target); move_err != 0) {
+        std::string metadata_error;
+        if (!StageMarkerSidecarForPublication(temp, repair_target, ReadMarkerSidecar(DeriveMarkerSidecarPath(artefact)),
+                                              metadata_error, std::nullopt,
+                                              [&] { return !progress_cb || progress_cb(0.99f); })) {
+            (void)DescribeFailedStagingRemoval(temp);
+            return {false, metadata_error};
+        }
+        if (const unsigned long move_err = PublishMediaAndIdentitySidecar(temp, repair_target); move_err != 0) {
             if (const std::string left = DescribeFailedStagingRemoval(temp); !left.empty())
                 diagnostics::AppLog::warning(QStringLiteral("recovery"), QString::fromStdString(left));
             const std::string msg = "Atomic move to final output failed (Win32 error " + std::to_string(move_err) + ")";
@@ -185,6 +197,7 @@ RecoveryActionResult RecoveryService::Finish(const RecoveryManifestEntry& entry,
             return {false, msg};
         }
 
+        companion_guard.Commit();
         std::error_code rm_ec;
         std::filesystem::remove(artefact, rm_ec);
         if (rm_ec) {
@@ -203,14 +216,13 @@ RecoveryActionResult RecoveryService::Finish(const RecoveryManifestEntry& entry,
     //
     // Remux to a sibling temp on the target's own volume, then atomically rename it
     // onto the target. A kill/powerloss mid-remux leaves only the ".tmp" staging file - the
-    // user-visible target path never holds a half-written MP4. When a corrupt partial
-    // from an earlier interrupted remux already sits at the target, the atomic replace
-    // overwrites it in place instead of side-stepping to a fresh name and stranding it.
+    // user-visible target path never holds a half-written MP4.
     const std::filesystem::path preferred = dest_folder / (stem + L".mp4");
     const std::filesystem::path target = resolve_remux_target(preferred);
     const std::filesystem::path temp = MakeSiblingTempPath(target);
 
-    const auto result = exosnap::engine::RemuxToProgressiveMp4(artefact, temp, WrapProgress(std::move(progress_cb)));
+    const auto result = exosnap::engine::RemuxToProgressiveMp4(artefact, temp, WrapProgress(progress_cb));
+    MetadataCompanionPublicationGuard companion_guard(result.created_metadata_companions);
     if (!result.success) {
         // The remux did not complete cleanly — the artefact (playable MKV) is the
         // only trustworthy recording and must be kept. Remove the abandoned temp; the
@@ -220,7 +232,15 @@ RecoveryActionResult RecoveryService::Finish(const RecoveryManifestEntry& entry,
         return {false, result.message};
     }
 
-    if (const unsigned long move_err = AtomicReplaceInPlace(temp, target); move_err != 0) {
+    std::string metadata_error;
+    if (!StageMarkerSidecarForPublication(temp, target, ReadMarkerSidecar(DeriveMarkerSidecarPath(artefact)),
+                                          metadata_error, std::nullopt,
+                                          [&] { return !progress_cb || progress_cb(0.99f); })) {
+        (void)DescribeFailedStagingRemoval(temp);
+        return {false, metadata_error};
+    }
+    if (const unsigned long move_err = PublishMediaAndIdentitySidecar(temp, target, !entry.final_output_is_preferred);
+        move_err != 0) {
         if (const std::string left = DescribeFailedStagingRemoval(temp); !left.empty())
             diagnostics::AppLog::warning(QStringLiteral("recovery"), QString::fromStdString(left));
         const std::string msg = "Atomic move to final output failed (Win32 error " + std::to_string(move_err) + ")";
@@ -228,6 +248,7 @@ RecoveryActionResult RecoveryService::Finish(const RecoveryManifestEntry& entry,
         return {false, msg};
     }
 
+    companion_guard.Commit();
     std::error_code rm_ec;
     std::filesystem::remove(artefact, rm_ec);
     if (rm_ec) {
@@ -280,8 +301,15 @@ RecoveryActionResult RecoveryService::Discard(const RecoveryManifestEntry& entry
 }
 
 // static
-std::filesystem::path RecoveryService::ResolveUniqueOutputPath(const std::filesystem::path& preferred) {
-    if (!std::filesystem::exists(preferred))
+std::filesystem::path RecoveryService::ResolveUniqueOutputPath(const std::filesystem::path& preferred,
+                                                               bool include_companions) {
+    const auto occupied = [include_companions](const std::filesystem::path& path) {
+        if (!include_companions)
+            return std::filesystem::exists(path);
+        std::error_code error;
+        return MediaPublicationPathOccupied(path, error) || error;
+    };
+    if (!occupied(preferred))
         return preferred;
 
     const auto parent = preferred.parent_path();
@@ -290,7 +318,7 @@ std::filesystem::path RecoveryService::ResolveUniqueOutputPath(const std::filesy
 
     for (int n = 2; n < 1000; ++n) {
         const auto candidate = parent / (stem + L" (" + std::to_wstring(n) + L")" + ext);
-        if (!std::filesystem::exists(candidate))
+        if (!occupied(candidate))
             return candidate;
     }
 

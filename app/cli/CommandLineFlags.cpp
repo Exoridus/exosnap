@@ -46,7 +46,9 @@ constexpr std::array kFlags = {
 
     // --- app/quick/ExoSnap/Quick/QuickAutoEditHarness.cpp ---
     KnownFlag{"--auto-edit", FlagArity::None},
+    KnownFlag{"--auto-edit-qualify", FlagArity::None},
     KnownFlag{"--auto-edit-media", FlagArity::Value},
+    KnownFlag{"--auto-edit-add-media", FlagArity::Value},
     KnownFlag{"--auto-edit-report", FlagArity::Value},
     KnownFlag{"--auto-edit-duration", FlagArity::Value},
     KnownFlag{"--auto-edit-no-export", FlagArity::None},
@@ -59,8 +61,10 @@ constexpr std::array kFlags = {
     KnownFlag{"--window-trace", FlagArity::None},
     KnownFlag{"--hwnd-audit", FlagArity::None},
     KnownFlag{"--pseudo-localize", FlagArity::None},
+    KnownFlag{"--ui-language", FlagArity::Value},
     KnownFlag{"--desktop-pattern", FlagArity::None},
     KnownFlag{"--navigation-lifecycle-test", FlagArity::None},
+    KnownFlag{"--diagnostics-prewarm-test", FlagArity::None},
     KnownFlag{"--preview-smoke-test", FlagArity::None},
     KnownFlag{"--preview-lifecycle-test", FlagArity::None},
     KnownFlag{"--preview-visual-test", FlagArity::None},
@@ -85,6 +89,7 @@ constexpr std::array kFlags = {
     KnownFlag{"--visual-live-preview", FlagArity::None},
     KnownFlag{"--visual-full-page", FlagArity::None},
     KnownFlag{"--visual-expand-all", FlagArity::None},
+    KnownFlag{"--visual-collapse-all", FlagArity::None},
     KnownFlag{"--record-visual-state", FlagArity::Value},
     KnownFlag{"--record-visual-menu", FlagArity::None},
     KnownFlag{"--overlay-visual-state", FlagArity::Value},
@@ -94,8 +99,6 @@ constexpr std::array kFlags = {
     KnownFlag{"--live-verify-static-webcam", FlagArity::None},
     KnownFlag{"--update-base-url", FlagArity::Value},
     KnownFlag{"--verify-update-reinstall", FlagArity::None},
-    KnownFlag{"--relaunch-page", FlagArity::Value},
-    KnownFlag{"--reenable-present-diag", FlagArity::None},
 };
 
 const KnownFlag* Find(const QString& name) noexcept {

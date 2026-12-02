@@ -17,9 +17,13 @@
 #include <chrono>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <optional>
 #include <string>
 #include <vector>
+
+#include <QCoreApplication>
+#include <QEvent>
 
 #include <update/package_verifier.h>
 
@@ -116,6 +120,82 @@ TEST_F(ResolveStagedRootTest, TopLevelExeWinsOverSingleDir) {
     EXPECT_EQ(fs::path(*resolved), root_);
 }
 
+TEST_F(ResolveStagedRootTest, NestedInstallSwapsOnlyRuntimeAndPreservesPortableRoot) {
+    using namespace exosnap::update;
+    const fs::path portable = root_ / "installed";
+    const fs::path runtime = portable / "runtime";
+    const SwapPlan plan = MakeSwapPlan(runtime.wstring(), SemVer{});
+    Touch(portable / "exosnap.exe");
+    Touch(portable / "portable.toml");
+    Touch(portable / "data" / "settings.ini");
+    Touch(runtime / "exosnap.exe");
+    Touch(runtime / "old-runtime.txt");
+
+    const fs::path extracted = root_ / "extracted";
+    const fs::path package = extracted / "ExoSnap-0.11.0-windows-x64-portable";
+    Touch(package / "exosnap.exe");
+    Touch(package / "portable.toml");
+    Touch(package / "runtime" / "exosnap.exe");
+    Touch(package / "runtime" / "new-runtime.txt");
+
+    const auto resolved = ResolveStagedRoot(extracted.wstring(), plan);
+    ASSERT_TRUE(resolved.has_value());
+    ASSERT_EQ(fs::path(*resolved), package / "runtime");
+    fs::rename(*resolved, plan.staging_dir);
+    ASSERT_EQ(StageRename(plan), SwapError::None);
+    EXPECT_TRUE(fs::exists(runtime / "new-runtime.txt"));
+    EXPECT_FALSE(fs::exists(runtime / "runtime"));
+    EXPECT_FALSE(fs::exists(runtime / "portable.toml"));
+    EXPECT_TRUE(fs::exists(portable / "exosnap.exe"));
+    EXPECT_TRUE(fs::exists(portable / "data" / "settings.ini"));
+    EXPECT_TRUE(fs::exists(portable / "portable.toml"));
+
+    ASSERT_EQ(RestoreBackup(plan), SwapError::None);
+    EXPECT_TRUE(fs::exists(runtime / "old-runtime.txt"));
+    EXPECT_FALSE(fs::exists(runtime / "new-runtime.txt"));
+    EXPECT_TRUE(fs::exists(portable / "exosnap.exe"));
+    EXPECT_TRUE(fs::exists(portable / "portable.toml"));
+    EXPECT_TRUE(fs::exists(portable / "data" / "settings.ini"));
+}
+
+TEST_F(ResolveStagedRootTest, LegacyInstallNamedRuntimeUsesTheWholePackage) {
+    const fs::path install = root_ / "runtime";
+    Touch(install / "exosnap.exe");
+    const fs::path extracted = root_ / "extracted";
+    const fs::path package = extracted / "ExoSnap-0.11.0-windows-x64-portable";
+    Touch(package / "exosnap.exe");
+    Touch(package / "portable.toml");
+    Touch(package / "runtime" / "exosnap.exe");
+
+    const auto resolved = ResolveStagedRoot(extracted.wstring());
+    ASSERT_TRUE(resolved.has_value());
+    ASSERT_EQ(fs::path(*resolved), package);
+
+    using namespace exosnap::update;
+    const auto plan = MakeSwapPlan(install.wstring(), SemVer{});
+    fs::rename(*resolved, plan.staging_dir);
+    ASSERT_EQ(StageRename(plan), SwapError::None);
+    EXPECT_TRUE(fs::exists(install / "portable.toml"));
+    EXPECT_TRUE(fs::exists(install / "runtime" / "exosnap.exe"));
+}
+
+TEST_F(ResolveStagedRootTest, InterruptedNestedInstallStillRequiresNestedPayload) {
+    const fs::path portable = root_ / "installed";
+    const fs::path runtime = portable / "runtime";
+    const auto plan = exosnap::update::MakeSwapPlan(runtime.wstring(), exosnap::update::SemVer{});
+    Touch(portable / "exosnap.exe");
+    Touch(fs::path(plan.backup_dir) / "exosnap.exe");
+
+    const fs::path extracted = root_ / "extracted";
+    Touch(extracted / "exosnap.exe");
+    EXPECT_FALSE(ResolveStagedRoot(extracted.wstring(), plan).has_value());
+
+    Touch(extracted / "runtime" / "exosnap.exe");
+    const auto resolved = ResolveStagedRoot(extracted.wstring(), plan);
+    ASSERT_TRUE(resolved.has_value());
+    EXPECT_EQ(fs::path(*resolved), extracted / "runtime");
+}
+
 // ---------------------------------------------------------------------------
 // RetryEntryStep -- FailureCase -> pipeline re-entry mapping
 // ---------------------------------------------------------------------------
@@ -208,13 +288,13 @@ TEST(RetryEntryStep, AppWontCloseReentersCloseApp) {
 }
 
 TEST(RetryEntryStep, InstallFailuresReenterInstall) {
-    EXPECT_EQ(RetryEntryStep(FailureCase::InstallFailed), UpStep::Install);          // B2
-    EXPECT_EQ(RetryEntryStep(FailureCase::VerifyInstallFailed), UpStep::Install);    // B3
-    EXPECT_EQ(RetryEntryStep(FailureCase::RestoreFailed), UpStep::Install);          // B3-R
-    EXPECT_EQ(RetryEntryStep(FailureCase::VerifyInstallFailedMsi), UpStep::Install); // B3-MSI
-    EXPECT_EQ(RetryEntryStep(FailureCase::UacDeclined), UpStep::Install);            // C1 re-handoff
-    EXPECT_EQ(RetryEntryStep(FailureCase::MsiFailed), UpStep::Install);              // C2
-    EXPECT_EQ(RetryEntryStep(FailureCase::MsiRebootRequired), UpStep::Install);      // C3
+    EXPECT_EQ(RetryEntryStep(FailureCase::InstallFailed), UpStep::Install);           // B2
+    EXPECT_EQ(RetryEntryStep(FailureCase::VerifyInstallFailed), UpStep::Install);     // B3
+    EXPECT_EQ(RetryEntryStep(FailureCase::RestoreFailed), UpStep::Install);           // B3-R
+    EXPECT_EQ(RetryEntryStep(FailureCase::VerifyInstallFailedMsi), UpStep::CloseApp); // B3-MSI
+    EXPECT_EQ(RetryEntryStep(FailureCase::UacDeclined), UpStep::Install);             // C1 re-handoff
+    EXPECT_EQ(RetryEntryStep(FailureCase::MsiFailed), UpStep::Install);               // C2
+    EXPECT_EQ(RetryEntryStep(FailureCase::MsiRebootRequired), UpStep::Install);       // C3
 }
 
 TEST(RetryEntryStep, LaunchFailedReentersLaunch) {
@@ -251,18 +331,46 @@ TEST(ClassifyMsiExit, RealErrorCodesAreFailed) {
 // ---------------------------------------------------------------------------
 
 TEST(BuildMsiexecParams, QuotesPathAndAppendsSilentFlags) {
-    EXPECT_EQ(BuildMsiexecParams(L"C:\\Temp\\pkg.msi", false), L"/i \"C:\\Temp\\pkg.msi\" /qn /norestart");
+    EXPECT_EQ(BuildMsiexecParams(L"C:\\Temp\\pkg.msi", false),
+              L"/i \"C:\\Temp\\pkg.msi\" /qn /norestart /L*V \"C:\\Temp\\msiexec.log\"");
 }
 
 TEST(BuildMsiexecParams, PathWithSpacesStaysOneArgument) {
     EXPECT_EQ(
         BuildMsiexecParams(L"C:\\Users\\Some User\\AppData\\Local\\Temp\\ExoSnapUpdate\\0.9.0\\package.msi", false),
-        L"/i \"C:\\Users\\Some User\\AppData\\Local\\Temp\\ExoSnapUpdate\\0.9.0\\package.msi\" /qn /norestart");
+        L"/i \"C:\\Users\\Some User\\AppData\\Local\\Temp\\ExoSnapUpdate\\0.9.0\\package.msi\" /qn /norestart"
+        L" /L*V \"C:\\Users\\Some User\\AppData\\Local\\Temp\\ExoSnapUpdate\\0.9.0\\msiexec.log\"");
 }
 
 TEST(BuildMsiexecParams, VerificationReinstallForcesIdenticalPackageReapplication) {
     EXPECT_EQ(BuildMsiexecParams(L"C:\\Temp\\pkg.msi", true),
-              L"/i \"C:\\Temp\\pkg.msi\" /qn /norestart REINSTALL=ALL REINSTALLMODE=vomus");
+              L"/i \"C:\\Temp\\pkg.msi\" /qn /norestart REINSTALL=ALL REINSTALLMODE=vomus"
+              L" /L*V \"C:\\Temp\\msiexec.log\"");
+}
+
+TEST(BuildMsiexecParams, RepairForcesAllFilesAndRecachesTheVerifiedPackage) {
+    for (bool verification_reinstall : {false, true})
+        EXPECT_EQ(BuildMsiexecParams(L"C:\\Temp\\pkg.msi", verification_reinstall, true),
+                  L"/i \"C:\\Temp\\pkg.msi\" /qn /norestart REINSTALL=ALL REINSTALLMODE=vamus"
+                  L" /L*V \"C:\\Temp\\msiexec.log\"");
+}
+
+TEST(UpdaterWorker, RepairRefusesMissingVerifiedPackageWithoutStartingAnyStep) {
+    for (auto mode : {exosnap::update::InstallMode::Installed, exosnap::update::InstallMode::Portable}) {
+        UpdaterArgs args;
+        args.install_mode = mode;
+        UpdaterWorker worker(args);
+        int failures = 0;
+        int steps = 0;
+        QObject::connect(&worker, &UpdaterWorker::failed, [&](FailureCase failure, const QString&) {
+            ++failures;
+            EXPECT_EQ(failure, FailureCase::VerifyInstallFailedMsi);
+        });
+        QObject::connect(&worker, &UpdaterWorker::stepStarted, [&](UpStep) { ++steps; });
+        worker.repair();
+        EXPECT_EQ(failures, 1);
+        EXPECT_EQ(steps, 0);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -458,6 +566,213 @@ TEST(VerifyPackageHandle, NullOrInvalidHandleIsPackageNotFound) {
 // failure. The base URL is rejected by FetchReleasesJson before any network
 // I/O, so this exercises the emission contract only.
 // ---------------------------------------------------------------------------
+
+TEST(SelfUpdateRefusalReason, UnknownManagedOwnerHasGenericPackageManagerGuidance) {
+    EXPECT_EQ(
+        SelfUpdateRefusalReason(
+            {exosnap::update::InstallMode::Portable, exosnap::update::DistributionOwner::UnknownManaged}),
+        QStringLiteral(
+            "This installation is managed externally. Update it with the package manager that installed ExoSnap."));
+}
+
+TEST(SelfUpdateRefusalReason, DirectTargetsHaveNoRefusalReason) {
+    for (const auto mode : {exosnap::update::InstallMode::Portable, exosnap::update::InstallMode::Installed}) {
+        EXPECT_TRUE(SelfUpdateRefusalReason({mode, exosnap::update::DistributionOwner::Direct}).isEmpty());
+    }
+}
+
+class ManagedTargetWorkerTest : public ResolveStagedRootTest {
+  protected:
+    void TearDown() override {
+        std::error_code ec;
+        fs::remove_all(DownloadDirectory(), ec);
+        ResolveStagedRootTest::TearDown();
+    }
+
+    fs::path DownloadDirectory() const {
+        return fs::temp_directory_path() / L"ExoSnapUpdate" / root_.filename();
+    }
+
+    UpdaterArgs Args(exosnap::update::UpdaterMode mode, exosnap::update::InstallMode install_mode) const {
+        UpdaterArgs args;
+        args.mode = mode;
+        args.install_mode = install_mode;
+        args.install_dir = QString::fromStdWString(root_.wstring());
+        args.current_version = QStringLiteral("0.8.1");
+        args.target_version = QString::fromStdWString(root_.filename().wstring());
+        args.app_pid = ::GetCurrentProcessId();
+        args.base_url = QStringLiteral("http://127.0.0.1/releases");
+        return args;
+    }
+
+    void ExpectRefused(UpdaterArgs args, std::optional<UpStep> entry) {
+        UpdaterWorker worker(std::move(args));
+        std::vector<UpStep> started;
+        std::vector<UpStep> done;
+        int failures = 0;
+        int blocked = 0;
+        QString detail;
+        bool reached_result = false;
+        QObject::connect(&worker, &UpdaterWorker::stepStarted, [&](UpStep s) { started.push_back(s); });
+        QObject::connect(&worker, &UpdaterWorker::stepDone, [&](UpStep s) { done.push_back(s); });
+        QObject::connect(&worker, &UpdaterWorker::failed, [&](FailureCase, const QString&) { ++failures; });
+        QObject::connect(&worker, &UpdaterWorker::selfUpdateBlocked, [&](const QString& text) {
+            ++blocked;
+            detail = text;
+        });
+        QObject::connect(&worker, &UpdaterWorker::downloadProgress, [&](quint64, quint64) { reached_result = true; });
+        QObject::connect(&worker, &UpdaterWorker::readyToApply, [&] { reached_result = true; });
+        QObject::connect(&worker, &UpdaterWorker::allDone, [&] { reached_result = true; });
+        if (entry.has_value()) {
+            worker.run(*entry);
+        } else {
+            worker.download();
+        }
+        EXPECT_EQ(failures, 0);
+        EXPECT_EQ(blocked, 1);
+        EXPECT_EQ(detail,
+                  QStringLiteral("This installation is managed by Scoop. Update it with scoop update exosnap."));
+        EXPECT_TRUE(started.empty());
+        EXPECT_TRUE(done.empty());
+        EXPECT_FALSE(reached_result);
+        EXPECT_TRUE(fs::exists(root_ / "exosnap.exe"));
+        EXPECT_TRUE(fs::exists(root_ / "scoop-install.json"));
+        EXPECT_EQ(fs::file_size(root_ / "exosnap.exe"), 1u);
+        EXPECT_EQ(fs::file_size(root_ / "scoop-install.json"), 1u);
+        EXPECT_FALSE(fs::exists(root_.wstring() + L".new"));
+        EXPECT_FALSE(fs::exists(root_.wstring() + L".old"));
+        EXPECT_FALSE(fs::exists(DownloadDirectory()));
+        EXPECT_EQ(std::distance(fs::directory_iterator(root_), fs::directory_iterator{}), 2);
+    }
+};
+
+TEST_F(ManagedTargetWorkerTest, ManualDownloadIsRefusedBeforeAnyWorkerStep) {
+    Touch(root_ / "exosnap.exe");
+    Touch(root_ / "scoop-install.json");
+    ExpectRefused(Args(exosnap::update::UpdaterMode::Manual, exosnap::update::InstallMode::Portable), std::nullopt);
+}
+
+TEST_F(ManagedTargetWorkerTest, TargetOwnershipIsReadAtOperationEntry) {
+    Touch(root_ / "exosnap.exe");
+    UpdaterWorker worker(Args(exosnap::update::UpdaterMode::Manual, exosnap::update::InstallMode::Portable));
+    Touch(root_ / "scoop-install.json");
+    int started = 0;
+    int blocked = 0;
+    QObject::connect(&worker, &UpdaterWorker::stepStarted, [&](UpStep) { ++started; });
+    QObject::connect(&worker, &UpdaterWorker::selfUpdateBlocked, [&](const QString&) { ++blocked; });
+    worker.download();
+    EXPECT_EQ(started, 0);
+    EXPECT_EQ(blocked, 1);
+    EXPECT_FALSE(fs::exists(DownloadDirectory()));
+}
+
+TEST_F(ManagedTargetWorkerTest, HandoffAndRetryEntriesCannotBypassTargetOwnership) {
+    Touch(root_ / "exosnap.exe");
+    Touch(root_ / "scoop-install.json");
+    for (const auto mode : {exosnap::update::UpdaterMode::Manual, exosnap::update::UpdaterMode::AppHandoff}) {
+        for (const auto install_mode :
+             {exosnap::update::InstallMode::Portable, exosnap::update::InstallMode::Installed}) {
+            for (const auto entry :
+                 {UpStep::Download, UpStep::CloseApp, UpStep::Install, UpStep::Verify, UpStep::Launch}) {
+                SCOPED_TRACE(static_cast<int>(mode));
+                SCOPED_TRACE(static_cast<int>(install_mode));
+                SCOPED_TRACE(static_cast<int>(entry));
+                ExpectRefused(Args(mode, install_mode), entry);
+            }
+        }
+    }
+}
+
+TEST_F(ManagedTargetWorkerTest, ApplyIsRefusedBeforeAppClose) {
+    Touch(root_ / "exosnap.exe");
+    Touch(root_ / "scoop-install.json");
+    UpdaterWorker worker(Args(exosnap::update::UpdaterMode::Manual, exosnap::update::InstallMode::Portable));
+    int started = 0;
+    int failures = 0;
+    QString detail;
+    QObject::connect(&worker, &UpdaterWorker::stepStarted, [&](UpStep) { ++started; });
+    QObject::connect(&worker, &UpdaterWorker::selfUpdateBlocked, [&](const QString& text) {
+        ++failures;
+        detail = text;
+    });
+    worker.apply();
+    EXPECT_EQ(started, 0);
+    EXPECT_EQ(failures, 1);
+    EXPECT_TRUE(detail.contains(QStringLiteral("scoop update exosnap")));
+    EXPECT_TRUE(fs::exists(root_ / "exosnap.exe"));
+}
+
+TEST_F(ManagedTargetWorkerTest, CheckStillReachesFeedValidation) {
+    Touch(root_ / "exosnap.exe");
+    Touch(root_ / "scoop-install.json");
+    UpdaterWorker worker(Args(exosnap::update::UpdaterMode::Manual, exosnap::update::InstallMode::Portable));
+    bool checking = false;
+    QString detail;
+    QObject::connect(&worker, &UpdaterWorker::checkStarted, [&] { checking = true; });
+    QObject::connect(&worker, &UpdaterWorker::failed, [&](FailureCase, const QString& text) { detail = text; });
+    worker.check();
+    EXPECT_TRUE(checking);
+    EXPECT_EQ(detail, QStringLiteral("base URL must be https://"));
+}
+
+TEST_F(ResolveStagedRootTest, DirectPortableTargetRetainsDownloadPlan) {
+    Touch(root_ / "exosnap.exe");
+    UpdaterArgs args;
+    args.install_mode = exosnap::update::InstallMode::Portable;
+    args.install_dir = QString::fromStdWString(root_.wstring());
+    args.base_url = QStringLiteral("http://127.0.0.1/releases");
+    UpdaterWorker worker(args);
+    std::vector<UpStep> started;
+    QString detail;
+    QObject::connect(&worker, &UpdaterWorker::stepStarted, [&](UpStep s) { started.push_back(s); });
+    QObject::connect(&worker, &UpdaterWorker::failed, [&](FailureCase, const QString& text) { detail = text; });
+    worker.run(UpStep::Download);
+    EXPECT_EQ(started, std::vector<UpStep>{UpStep::Download});
+    EXPECT_EQ(detail, QStringLiteral("base URL must be https://"));
+    EXPECT_TRUE(fs::exists(root_ / "exosnap.exe"));
+}
+
+TEST_F(ManagedTargetWorkerTest, CancellationBeforeQueuedDispatchSkipsUpdaterWork) {
+    int argc = 1;
+    char program[] = "test_updater_worker_plan";
+    char* argv[] = {program, nullptr};
+    const QCoreApplication app(argc, argv);
+    Touch(root_ / "exosnap.exe");
+
+    using exosnap::update::InstallMode;
+    using exosnap::update::UpdaterMode;
+    const auto expect_cancelled = [&](const char* name, UpdaterMode mode, auto invoke) {
+        SCOPED_TRACE(name);
+        UpdaterWorker worker(Args(mode, InstallMode::Portable));
+        int cancellations = 0;
+        int steps = 0;
+        int failures = 0;
+        QObject::connect(&worker, &UpdaterWorker::cancelled, [&] { ++cancellations; });
+        QObject::connect(&worker, &UpdaterWorker::stepStarted, [&](UpStep) { ++steps; });
+        QObject::connect(&worker, &UpdaterWorker::checkStarted, [&] { ++steps; });
+        QObject::connect(&worker, &UpdaterWorker::failed, [&](FailureCase, const QString&) { ++failures; });
+
+        bool dispatched = false;
+        ASSERT_TRUE(QMetaObject::invokeMethod(
+            &worker,
+            [&] {
+                dispatched = true;
+                invoke(worker);
+            },
+            Qt::QueuedConnection));
+        ASSERT_FALSE(dispatched);
+        worker.requestCancel();
+        QCoreApplication::sendPostedEvents(&worker, QEvent::MetaCall);
+        ASSERT_TRUE(dispatched);
+        EXPECT_EQ(cancellations, 1);
+        EXPECT_EQ(steps, 0);
+        EXPECT_EQ(failures, 0);
+    };
+
+    expect_cancelled("handoff", UpdaterMode::AppHandoff, [](UpdaterWorker& worker) { worker.run(UpStep::Download); });
+    expect_cancelled("download", UpdaterMode::Manual, [](UpdaterWorker& worker) { worker.download(); });
+    expect_cancelled("check", UpdaterMode::Manual, [](UpdaterWorker& worker) { worker.check(); });
+}
 
 TEST(UpdaterWorkerSmoke, InvalidBaseUrlEmitsDownloadFailed) {
     UpdaterArgs args;

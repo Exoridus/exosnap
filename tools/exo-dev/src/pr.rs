@@ -1,9 +1,8 @@
 //! Opens and merges a pull request with the title grammar `commit_policy` owns.
 //!
 //! `open` creates the pull request as a draft, reads its stored metadata back
-//! and re-validates it before marking it ready. A draft does not start the
-//! heavy Windows legs, so a title this module somehow got wrong costs
-//! nothing but the draft.
+//! and re-validates it before marking it ready. Draft status protects this
+//! metadata transition; the CI workflow can still build draft pull requests.
 //!
 //! `merge` never merges without `confirm`: without it, the constructed
 //! subject is only previewed. Nothing checks or refuses anything less than
@@ -30,10 +29,21 @@ use crate::commit_policy;
 use crate::git::Git;
 use crate::process;
 
+mod stack;
+mod update;
+pub use stack::{MergeStackOutcome, MergeStackRequest, merge_stack, render_merge_stack};
+pub use update::{UpdateOutcome, UpdateRequest, render_update, update_branch};
+
 /// The repository every `gh pr` call targets. Matches the remote this tree is
 /// developed against; a fork would need its own value here, same as the
 /// scripts this module replaces.
 const REPO: &str = "Exoridus/exosnap";
+
+fn valid_sha(sha: &str) -> bool {
+    sha.len() == 40
+        && sha.bytes().all(|byte| byte.is_ascii_hexdigit())
+        && sha.bytes().any(|byte| byte != b'0')
+}
 
 static TRAILING_CITATION: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\(#[0-9]+\)$").unwrap());
 
@@ -330,6 +340,8 @@ pub fn render_open(outcome: &OpenOutcome) -> String {
 pub struct MergeRequest {
     /// The pull request to merge. Defaults to the one for the current branch.
     pub number: Option<u32>,
+    /// Reviewed head to bind to confirmation. Required when `confirm` is set.
+    pub expected_head: Option<String>,
     /// Required to actually merge. Without it, `merge` only previews.
     pub confirm: bool,
     /// Delete the head branch after the merge.
@@ -341,6 +353,7 @@ pub struct MergeRequest {
 #[derive(Debug)]
 pub struct MergePreview {
     pub number: u32,
+    pub head: String,
     pub subject: String,
     pub section: Option<&'static str>,
     pub merge_state: String,
@@ -352,6 +365,7 @@ pub struct Merged {
     pub subject: String,
     pub section: Option<&'static str>,
     pub auto: bool,
+    pub head: String,
     pub merge_state: String,
     /// `gh pr merge`'s own stdout, for the caller to show the way the
     /// script's `| Write-Host` showed it.
@@ -373,6 +387,23 @@ pub fn merge(
     gh: &dyn GhRunner,
     request: &MergeRequest,
 ) -> anyhow::Result<MergeOutcome> {
+    merge_with_strategy(repo_root, gh, request, false)
+}
+
+pub fn merge_preserving_ancestry(
+    repo_root: &Path,
+    gh: &dyn GhRunner,
+    request: &MergeRequest,
+) -> anyhow::Result<MergeOutcome> {
+    merge_with_strategy(repo_root, gh, request, true)
+}
+
+fn merge_with_strategy(
+    repo_root: &Path,
+    gh: &dyn GhRunner,
+    request: &MergeRequest,
+    preserve_ancestry: bool,
+) -> anyhow::Result<MergeOutcome> {
     let selector = match request.number {
         Some(number) if number > 0 => number.to_string(),
         _ => {
@@ -381,13 +412,17 @@ pub fn merge(
         }
     };
 
-    let view = view_json(gh, &selector, "number,title,state,isDraft,mergeStateStatus")?;
+    const FIELDS: &str =
+        "number,title,state,isDraft,mergeStateStatus,headRefName,headRefOid,baseRefName,baseRefOid";
+    let view = view_json(gh, &selector, FIELDS)?;
     let number = view["number"]
         .as_u64()
         .context("gh pr view returned no number")? as u32;
     let title = view["title"].as_str().unwrap_or_default().to_string();
     let state = view["state"].as_str().unwrap_or_default().to_string();
-    let is_draft = view["isDraft"].as_bool().unwrap_or(false);
+    let is_draft = view["isDraft"]
+        .as_bool()
+        .context("pull request draft state is missing")?;
     let merge_state = view["mergeStateStatus"]
         .as_str()
         .unwrap_or_default()
@@ -399,12 +434,26 @@ pub fn merge(
     if is_draft {
         bail!("pull request #{number} is a draft");
     }
+    anyhow::ensure!(
+        request.number.is_none_or(|expected| expected == number),
+        "pull request identity differs from the requested number"
+    );
 
     let parsed_title = commit_policy::parse(&title, false, Some(number));
     if !parsed_title.valid {
         bail!(
             "pull request #{number} title '{title}' is invalid: {}. CONTRIBUTING.md has the rules.",
             parsed_title.problem.clone().unwrap_or_default()
+        );
+    }
+    if preserve_ancestry {
+        anyhow::ensure!(
+            view["baseRefName"] == "next"
+                && view["headRefName"]
+                    .as_str()
+                    .is_some_and(|branch| branch.starts_with("release/v"))
+                && parsed_title.scope.as_deref() == Some("release"),
+            "preserving ancestry is reserved for release preparation pull requests into next"
         );
     }
 
@@ -437,24 +486,70 @@ pub fn merge(
     if !request.confirm {
         return Ok(MergeOutcome::Preview(MergePreview {
             number,
+            head: view["headRefOid"].as_str().unwrap_or_default().to_string(),
             subject,
             section: merged.section,
             merge_state,
         }));
     }
 
+    let head = view["headRefOid"]
+        .as_str()
+        .filter(|sha| valid_sha(sha))
+        .context("pull request has no valid head SHA")?;
+    anyhow::ensure!(
+        request
+            .expected_head
+            .as_deref()
+            .filter(|sha| valid_sha(sha))
+            == Some(head),
+        "confirmation requires --expected-head matching the reviewed current head"
+    );
+    anyhow::ensure!(
+        view["baseRefOid"].as_str().is_some_and(valid_sha)
+            && ["headRefName", "baseRefName"].iter().all(|field| {
+                view[field]
+                    .as_str()
+                    .is_some_and(|reference| !reference.is_empty())
+            }),
+        "pull request has no valid base SHA or branch identity"
+    );
+    let current = view_json(gh, &number.to_string(), FIELDS)?;
+    anyhow::ensure!(
+        [
+            "number",
+            "title",
+            "state",
+            "isDraft",
+            "headRefName",
+            "headRefOid",
+            "baseRefName",
+            "baseRefOid"
+        ]
+        .iter()
+        .all(|field| current[field] == view[field]),
+        "pull request identity changed before merge; nothing submitted"
+    );
+
     let number_str = number.to_string();
+    let strategy = if preserve_ancestry {
+        "--merge"
+    } else {
+        "--squash"
+    };
     let mut merge_args: Vec<String> = vec![
         "pr".into(),
         "merge".into(),
         number_str,
         "--repo".into(),
         REPO.into(),
-        "--squash".into(),
+        strategy.into(),
         "--subject".into(),
         subject.clone(),
         "--body".into(),
         String::new(),
+        "--match-head-commit".into(),
+        head.to_string(),
     ];
     if request.auto {
         merge_args.push("--auto".into());
@@ -470,6 +565,7 @@ pub fn merge(
         subject,
         section: merged.section,
         auto: request.auto,
+        head: head.to_string(),
         merge_state,
         merge_output,
     }))
@@ -478,9 +574,10 @@ pub fn merge(
 pub fn render_merge(outcome: &MergeOutcome) -> String {
     match outcome {
         MergeOutcome::Preview(preview) => format!(
-            "  #{}  merge state {}\n  subject  {}\n  files under {}\n\nNothing merged: --confirm was not given.\n",
+            "  #{}  merge state {}\n  head {}\n  subject  {}\n  files under {}\n\nNothing merged: --confirm was not given.\n",
             preview.number,
             preview.merge_state,
+            preview.head,
             preview.subject,
             preview.section.unwrap_or("no changelog section")
         ),
@@ -493,15 +590,17 @@ pub fn render_merge(outcome: &MergeOutcome) -> String {
                 merged.section.unwrap_or("no changelog section")
             );
             push_gh_output(&mut out, &merged.merge_output);
-            out.push_str(&format!(
-                "pull request #{} {}\n",
-                merged.number,
-                if merged.auto {
-                    "queued for auto-merge"
-                } else {
-                    "merged"
-                }
-            ));
+            if merged.auto {
+                out.push_str(&format!(
+                    "pull request #{} auto-merge enabled for head {}; completion is not verified\n",
+                    merged.number, merged.head
+                ));
+            } else {
+                out.push_str(&format!(
+                    "pull request #{} merged from head {}\n",
+                    merged.number, merged.head
+                ));
+            }
             out
         }
     }
@@ -516,11 +615,11 @@ mod tests {
     use super::*;
     use crate::test_support::fixture_repo_committed;
     use std::cell::RefCell;
-    use std::collections::HashMap;
+    use std::collections::{HashMap, VecDeque};
 
     struct FakeGh {
         calls: RefCell<Vec<Vec<String>>>,
-        view_json: String,
+        views: RefCell<VecDeque<String>>,
         /// Canned stdout for calls other than `pr view`, keyed by `"<verb>
         /// <noun>"` (e.g. `"pr create"`). Unset combinations return "".
         outputs: RefCell<HashMap<String, String>>,
@@ -530,7 +629,7 @@ mod tests {
         fn new(view_json: &str) -> FakeGh {
             FakeGh {
                 calls: RefCell::new(Vec::new()),
-                view_json: view_json.to_string(),
+                views: RefCell::new(VecDeque::from([view_json.to_string()])),
                 outputs: RefCell::new(HashMap::new()),
             }
         }
@@ -558,7 +657,12 @@ mod tests {
                 .borrow_mut()
                 .push(args.iter().map(|s| s.to_string()).collect());
             if args.first() == Some(&"pr") && args.get(1) == Some(&"view") {
-                return Ok(self.view_json.clone());
+                let mut views = self.views.borrow_mut();
+                return Ok(if views.len() > 1 {
+                    views.pop_front().unwrap()
+                } else {
+                    views.front().unwrap().clone()
+                });
             }
             if let (Some(verb), Some(noun)) = (args.first(), args.get(1)) {
                 let key = format!("{verb} {noun}");
@@ -838,9 +942,10 @@ mod tests {
     // -- merge ----------------------------------------------------------------
 
     fn merge_view(title: &str, state: &str, is_draft: bool, merge_state: &str) -> String {
-        format!(
-            r#"{{"number":400,"title":"{title}","state":"{state}","isDraft":{is_draft},"mergeStateStatus":"{merge_state}"}}"#
-        )
+        serde_json::json!({"number":400,"title":title,"state":state,"isDraft":is_draft,
+            "mergeStateStatus":merge_state,"headRefName":"topic","headRefOid":"a".repeat(40),
+            "baseRefName":"next","baseRefOid":"b".repeat(40)})
+        .to_string()
     }
 
     #[test]
@@ -855,6 +960,7 @@ mod tests {
         let request = MergeRequest {
             number: Some(400),
             confirm: false,
+            expected_head: None,
             delete_branch: false,
             auto: false,
         };
@@ -888,6 +994,7 @@ mod tests {
         let request = MergeRequest {
             number: Some(400),
             confirm: true,
+            expected_head: Some("a".repeat(40)),
             delete_branch: false,
             auto: false,
         };
@@ -912,6 +1019,7 @@ mod tests {
         let request = MergeRequest {
             number: Some(400),
             confirm: true,
+            expected_head: Some("a".repeat(40)),
             delete_branch: false,
             auto: false,
         };
@@ -931,6 +1039,7 @@ mod tests {
         let request = MergeRequest {
             number: Some(400),
             confirm: true,
+            expected_head: Some("a".repeat(40)),
             delete_branch: false,
             auto: false,
         };
@@ -947,7 +1056,7 @@ mod tests {
     }
 
     #[test]
-    fn merge_confirm_merges_and_passes_delete_branch_and_auto_through() {
+    fn merge_confirm_pins_the_head_and_rereads_identity() {
         let dir = tempfile::tempdir().unwrap();
         let gh = FakeGh::new(&merge_view(
             "feat(engine): add device enumeration",
@@ -958,8 +1067,9 @@ mod tests {
         let request = MergeRequest {
             number: Some(400),
             confirm: true,
+            expected_head: Some("a".repeat(40)),
             delete_branch: true,
-            auto: true,
+            auto: false,
         };
         let outcome = merge(dir.path(), &gh, &request).unwrap();
         match outcome {
@@ -968,7 +1078,7 @@ mod tests {
                     merged.subject,
                     "feat(engine): add device enumeration (#400)"
                 );
-                assert!(merged.auto);
+                assert!(!merged.auto);
             }
             MergeOutcome::Preview(_) => panic!("must merge when --confirm is set"),
         }
@@ -983,9 +1093,195 @@ mod tests {
             "feat(engine): add device enumeration (#400)",
             "--body",
             "",
-            "--auto",
+            "--match-head-commit",
+            &"a".repeat(40),
             "--delete-branch",
         ]));
+        assert_eq!(
+            gh.calls().iter().filter(|call| call[1] == "view").count(),
+            2
+        );
+    }
+
+    #[test]
+    fn release_merge_preserves_commit_ancestry_and_pins_the_head() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut view: serde_json::Value = serde_json::from_str(&merge_view(
+            "chore(release): prepare ExoSnap 0.11.0",
+            "OPEN",
+            false,
+            "CLEAN",
+        ))
+        .unwrap();
+        view["headRefName"] = serde_json::json!("release/v0.11.0");
+        let gh = FakeGh::new(&view.to_string());
+        let head = "a".repeat(40);
+        let request = MergeRequest {
+            number: Some(400),
+            confirm: true,
+            expected_head: Some(head.clone()),
+            delete_branch: false,
+            auto: false,
+        };
+
+        merge_preserving_ancestry(dir.path(), &gh, &request).unwrap();
+
+        assert!(gh.called(&[
+            "pr",
+            "merge",
+            "400",
+            "--repo",
+            REPO,
+            "--merge",
+            "--subject",
+            "chore(release): prepare ExoSnap 0.11.0 (#400)",
+            "--body",
+            "",
+            "--match-head-commit",
+            &head,
+        ]));
+    }
+
+    #[test]
+    fn merge_refuses_identity_drift_before_action() {
+        for field in [
+            "title",
+            "headRefOid",
+            "baseRefOid",
+            "headRefName",
+            "baseRefName",
+            "state",
+            "isDraft",
+        ] {
+            let original = merge_view(
+                "feat(engine): add device enumeration",
+                "OPEN",
+                false,
+                "CLEAN",
+            );
+            let gh = FakeGh::new(&original);
+            let mut changed: Value = serde_json::from_str(&original).unwrap();
+            changed[field] = if field == "isDraft" {
+                true.into()
+            } else {
+                "changed".into()
+            };
+            gh.views.borrow_mut().push_back(changed.to_string());
+            let request = MergeRequest {
+                number: Some(400),
+                confirm: true,
+                expected_head: Some("a".repeat(40)),
+                delete_branch: false,
+                auto: false,
+            };
+            let error = merge(Path::new("."), &gh, &request).unwrap_err();
+            assert!(
+                error.to_string().contains("identity changed"),
+                "{field}: {error}"
+            );
+            assert!(!gh.calls().iter().any(|call| call[1] == "merge"));
+        }
+    }
+
+    #[test]
+    fn merge_refuses_missing_or_invalid_head_and_base_shas() {
+        for field in ["headRefOid", "baseRefOid"] {
+            for invalid in [Value::Null, "".into(), "0".repeat(40).into(), "bad".into()] {
+                let mut view: Value = serde_json::from_str(&merge_view(
+                    "fix(engine): bound capture",
+                    "OPEN",
+                    false,
+                    "CLEAN",
+                ))
+                .unwrap();
+                view[field] = invalid;
+                let gh = FakeGh::new(&view.to_string());
+                let request = MergeRequest {
+                    number: Some(400),
+                    confirm: true,
+                    expected_head: Some("a".repeat(40)),
+                    delete_branch: false,
+                    auto: false,
+                };
+                assert!(merge(Path::new("."), &gh, &request).is_err(), "{field}");
+                assert!(!gh.calls().iter().any(|call| call[1] == "merge"));
+            }
+        }
+    }
+
+    #[test]
+    fn merge_refuses_an_unknown_draft_state() {
+        let mut view: Value = serde_json::from_str(&merge_view(
+            "fix(engine): bound capture",
+            "OPEN",
+            false,
+            "CLEAN",
+        ))
+        .unwrap();
+        view["isDraft"] = Value::Null;
+        let gh = FakeGh::new(&view.to_string());
+        let request = MergeRequest {
+            number: Some(400),
+            confirm: true,
+            expected_head: Some("a".repeat(40)),
+            delete_branch: false,
+            auto: false,
+        };
+        assert!(merge(Path::new("."), &gh, &request).is_err());
+        assert!(!gh.calls().iter().any(|call| call[1] == "merge"));
+    }
+
+    #[test]
+    fn merge_confirmation_requires_the_caller_review_head() {
+        for expected_head in [None, Some("c".repeat(40))] {
+            let gh = FakeGh::new(&merge_view(
+                "fix(engine): bound capture",
+                "OPEN",
+                false,
+                "BLOCKED",
+            ));
+            let request = MergeRequest {
+                number: Some(400),
+                expected_head,
+                confirm: true,
+                delete_branch: false,
+                auto: true,
+            };
+            assert!(merge(Path::new("."), &gh, &request).is_err());
+            assert!(!gh.calls().iter().any(|call| call[1] == "merge"));
+        }
+    }
+
+    #[test]
+    fn pending_auto_merge_reports_the_exact_head_without_claiming_completion() {
+        let gh = FakeGh::new(&merge_view(
+            "fix(engine): bound capture",
+            "OPEN",
+            false,
+            "BLOCKED",
+        ));
+        let request = MergeRequest {
+            number: Some(400),
+            confirm: true,
+            expected_head: Some("a".repeat(40)),
+            delete_branch: false,
+            auto: true,
+        };
+        let outcome = merge(Path::new("."), &gh, &request).unwrap();
+        let rendered = render_merge(&outcome);
+        assert!(
+            rendered.contains(&format!("auto-merge enabled for head {}", "a".repeat(40))),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("completion is not verified"),
+            "{rendered}"
+        );
+        assert!(
+            gh.calls()
+                .iter()
+                .any(|args| args.iter().any(|arg| arg == "--auto"))
+        );
     }
 
     #[test]
@@ -1009,6 +1305,7 @@ mod tests {
             &MergeRequest {
                 number: Some(400),
                 confirm: false,
+                expected_head: None,
                 delete_branch: false,
                 auto: false,
             },
@@ -1022,6 +1319,7 @@ mod tests {
             &MergeRequest {
                 number: Some(400),
                 confirm: true,
+                expected_head: Some("a".repeat(40)),
                 delete_branch: false,
                 auto: false,
             },
@@ -1052,6 +1350,7 @@ mod tests {
         let request = MergeRequest {
             number: None,
             confirm: false,
+            expected_head: None,
             delete_branch: false,
             auto: false,
         };
@@ -1091,9 +1390,7 @@ mod tests {
 
     // -- the workflow cost contract ----------------------------------------
     //
-    // Ported from the homegrown test harness the PowerShell script tests used,
-    // read as text rather than as YAML for the same reason that harness gave:
-    // asserting the absence of one word does not justify a YAML dependency.
+    // These token checks do not need to interpret the workflow's YAML structure.
 
     fn workflow(name: &str) -> String {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -1207,6 +1504,155 @@ mod tests {
                 .is_match(&pr_policy),
             "pr-policy.yml reports into ci-required"
         );
+    }
+
+    #[test]
+    fn documentation_only_pull_requests_skip_both_product_builds() {
+        let ci = workflow("ci.yml");
+        for job in ["build-test-debug", "build-test-release"] {
+            let body = job_body(&ci, job);
+            assert!(body.contains("needs: [changes, guardrails]"), "{job}");
+            assert!(
+                body.contains("(github.event_name == 'pull_request' && needs.changes.outputs.build == 'true') ||"),
+                "{job} must use the build filter for pull requests"
+            );
+            for forced in [
+                "github.event_name == 'workflow_dispatch' ||",
+                "startsWith(github.ref, 'refs/tags/v')",
+            ] {
+                assert!(body.contains(forced), "{job}: {forced}");
+            }
+        }
+        let required = job_body(&ci, "ci-required");
+        for leg in ["debug", "release"] {
+            assert!(required.contains(&format!("{leg}_skip=not-allowed")));
+            assert_eq!(required.matches(&format!("{leg}_skip=skip-ok")).count(), 2);
+            assert!(
+                required.contains(&format!(
+                    "if [ \"$EVENT\" = \"pull_request\" ] && [ \"$BUILD_FILTER\" = \"false\" ]; then {leg}_skip=skip-ok; fi"
+                )),
+                "the required verdict must allow the filtered {leg} skip"
+            );
+        }
+        assert!(required.contains("require \"build-test (debug)\" \"$R_DEBUG\" \"$debug_skip\""));
+        assert!(
+            required.contains("require \"build-test (release)\" \"$R_RELEASE\" \"$release_skip\"")
+        );
+    }
+
+    #[test]
+    fn missing_or_unknown_build_filter_output_does_not_authorize_a_product_skip() {
+        let required = job_body(&workflow("ci.yml"), "ci-required");
+        let condition = Regex::new(
+            r#"if \[ "\$EVENT" = "pull_request" \] && \[ "\$BUILD_FILTER" (!?=) "([^"]+)" \]; then (debug|release)_skip=skip-ok; fi"#,
+        )
+        .unwrap();
+        let conditions: Vec<_> = condition.captures_iter(&required).collect();
+        assert_eq!(conditions.len(), 2);
+        for condition in conditions {
+            for output in ["false", "true", "", "unknown"] {
+                let allowed = match &condition[1] {
+                    "=" => output == &condition[2],
+                    "!=" => output != &condition[2],
+                    _ => unreachable!(),
+                };
+                assert_eq!(allowed, output == "false", "{}: {output:?}", &condition[3]);
+            }
+        }
+    }
+
+    #[test]
+    fn cache_warming_ignores_only_known_uncompiled_documentation() {
+        let warm = workflow("cache-warm.yml").replace("\r\n", "\n");
+        let push = warm.split_once("\n  push:\n").unwrap().1;
+        let (push, _) = push.split_once("\n  workflow_dispatch:").unwrap();
+        let ignored = push
+            .split_once("    paths-ignore:\n")
+            .expect("docs-only pushes must not warm builds")
+            .1;
+        let patterns: Vec<_> = ignored
+            .lines()
+            .map(str::trim)
+            .filter_map(|line| {
+                line.strip_prefix("- '")
+                    .and_then(|line| line.strip_suffix('\''))
+            })
+            .collect();
+        assert_eq!(
+            patterns,
+            [
+                "docs/**/*.md",
+                "docs/assets/readme-hero.png",
+                "README.md",
+                "AGENTS.md",
+                "CLAUDE.md",
+                "PRIVACY.md",
+                "CHANGELOG.md",
+            ]
+        );
+        let changes = job_body(&workflow("ci.yml"), "changes");
+        let build_filter = changes
+            .split_once("        id: build-filter\n")
+            .expect("unknown build inputs must remain eligible")
+            .1;
+        assert!(build_filter.contains("predicate-quantifier: every"));
+        assert!(changes.contains("build: ${{ steps.build-filter.outputs.build }}"));
+        let rules = build_filter.split_once("            build:\n").unwrap().1;
+        let build_patterns: Vec<_> = rules
+            .lines()
+            .map(str::trim)
+            .filter_map(|line| {
+                line.strip_prefix("- '")
+                    .and_then(|line| line.strip_suffix('\''))
+            })
+            .collect();
+        assert_eq!(build_patterns.first(), Some(&"**"));
+        let exclusions: Vec<_> = build_patterns[1..]
+            .iter()
+            .map(|pattern| {
+                pattern
+                    .strip_prefix('!')
+                    .expect("only documentation is excluded")
+            })
+            .collect();
+        assert_eq!(exclusions, patterns);
+        let ignored_path = |path: &str| {
+            patterns.iter().any(|pattern| {
+                *pattern == path
+                    || (*pattern == "docs/**/*.md"
+                        && path.starts_with("docs/")
+                        && path.ends_with(".md"))
+            })
+        };
+        for paths in [
+            &["docs/product-spec.md", "docs/dev/build-and-test.md"][..],
+            &["README.md", "docs/assets/readme-hero.png"][..],
+        ] {
+            assert!(paths.iter().all(|path| ignored_path(path)));
+        }
+        for path in [
+            "app/runtime.md",
+            "libs/engine/tests/fixtures/README.md",
+            "README-PORTABLE.md",
+            "KNOWN_LIMITATIONS.md",
+            "THIRD_PARTY_NOTICES.md",
+            "LICENSE",
+            "CMakeLists.txt",
+            ".clang-tidy",
+            ".qt-version",
+            ".github/actions/setup-qt/action.yml",
+            "third_party/vendor.cpp",
+            "app/main.cpp",
+            ".github/workflows/cache-warm.yml",
+            "unknown.input",
+        ] {
+            assert!(
+                !["docs/product-spec.md", path]
+                    .iter()
+                    .all(|path| ignored_path(path)),
+                "{path}"
+            );
+        }
     }
 
     #[test]

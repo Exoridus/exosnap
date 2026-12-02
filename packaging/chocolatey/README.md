@@ -4,9 +4,12 @@ Source-of-truth Chocolatey package for ExoSnap, submitted to the [community repo
 
 - `exosnap.nuspec` - package metadata and the `vcredist140` dependency
 - `tools/chocolateyinstall.ps1` - downloads and installs the official MSI
-- `tools/chocolateyuninstall.ps1` - hands the ProductCode back to `msiexec`
 
 This is a thin download-at-install package. It embeds no binaries, which is why it needs neither `tools/LICENSE.txt` nor `tools/VERIFICATION.txt`: those are required only when a package ships the software itself. `url64bit` always points at the immutable public GitHub Release MSI asset, never at a mutable or pre-release URL, and `checksum64` is the SHA-256 published beside it.
+
+## External package adapter
+
+Chocolatey's [MSI package contract](https://docs.chocolatey.org/en-us/guides/create/create-msi-package/) uses `chocolateyinstall.ps1` to pass the remote URL, SHA-256, architecture and silent arguments to `Install-ChocolateyPackage`. The nuspec has no equivalent remote-MSI installation fields. This one file is the exact external-format exception in `exo-dev check automation-policy`; it contains only package metadata and Chocolatey helper calls. Rust owns package generation, version/checksum validation and distribution policy. The same documented contract supports automatic MSI uninstall without `chocolateyuninstall.ps1`.
 
 ## The checksum placeholder
 
@@ -34,7 +37,7 @@ A submission is reviewed by a human moderator after two automated services have 
 
 ## Uninstall
 
-The MSI owns the ExoSnap installation, Add/Remove Programs entry and Start Menu shortcut. Empty shared parent directories/registry keys are not necessarily owned or removed by that product. `tools/chocolateyuninstall.ps1` therefore only resolves the ProductCode and delegates. It deletes nothing itself. User configuration under `%LOCALAPPDATA%\ExoSnap` is not installed by the MSI and deliberately survives an uninstall.
+The MSI owns the ExoSnap installation, Add/Remove Programs entry and Start Menu shortcut. Empty shared parent directories/registry keys are not necessarily owned or removed by that product. Chocolatey records the MSI installation and its automatic uninstaller delegates to Windows Installer. No repository uninstall hook is needed. User configuration under `%LOCALAPPDATA%\ExoSnap` is not installed by the MSI and deliberately survives an uninstall.
 
 ## Runtime dependency
 
@@ -43,3 +46,9 @@ ExoSnap (`exosnap.exe` and the shipped Qt6 DLLs) links the dynamic MSVC runtime 
 Its version is a floor, not a preference: the redistributable must be at least as new as the MSVC toolset that built the release binaries, because a newer toolset may emit calls to runtime exports an older redistributable does not export. Release MSIs are built by the GitHub Actions `windows-2022` image, so the floor tracks that image's MSVC toolset and has to be re-checked whenever the image moves.
 
 Publication follows the current [publication policy](../publication-policy.json) and [release checklist](../../docs/release-checklist.md#8-package-manager-publication). A package source file is not evidence that the community feed has published it.
+
+## Installation ownership
+
+The adapter passes `/qn /norestart EXOSNAP_DISTRIBUTION_OWNER=chocolatey`. The MSI stores this owner with `installed` and `InstallPath` in the 64-bit `HKLM\Software\ExoSnap` product record. Repair or a major upgrade without an explicit caller property preserves a nonempty marker. An explicit `direct`, `winget` or `chocolatey` caller takes precedence, and other explicit values fail MSI launch validation.
+
+An installation created before this marker defaults to Direct until a Chocolatey upgrade passes the property. ExoSnap does not inspect Chocolatey's package database to infer ownership. Direct Setup and a raw MSI preserve an existing manager marker unless a recognized explicit property replaces it.

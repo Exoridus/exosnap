@@ -26,6 +26,7 @@ Run visible/audio-producing probes only with desktop coordination, and run them 
 | `probe_gpup_nvenc`, `probe_idd_duplication` | Is NVENC/duplication usable in the declared guest and output configuration? |
 | `probe_encode_file`, `probe_edit_playback` | Exercise real encoder or editor code with controlled media |
 | `probe_luminance_cost` | GPU query cost of luminance analysis and tone-mapping |
+| `probe_gamepad` | SDL3 identity, timestamp age and normalized controls through the production input owner. The build stages the application-local SDL3 runtime. `--seconds N` bounds the run; `--cycles N` repeats initialization and teardown. |
 
 ## Interpreting evidence
 

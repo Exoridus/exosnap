@@ -20,12 +20,46 @@
 # part of the application.
 set(EXOSNAP_QUICK_TESTS_DIR "${PROJECT_SOURCE_DIR}/app/quick/tests")
 
+exosnap_add_gtest(
+    NAME gamepad_sprite_tests
+    TEST_PREFIX gamepad.sprites.
+    SOURCES "${EXOSNAP_QUICK_TESTS_DIR}/test_gamepad_sprites.cpp" GamepadSprites.cpp GamepadArtwork.cpp GamepadOverlay.cpp GamepadOverlay.h
+        ../Controller3D/Controller3DPluginImport.cpp
+        ${PROJECT_SOURCE_DIR}/libs/engine/src/device_generation.cpp
+        ${PROJECT_SOURCE_DIR}/libs/engine/src/gamepad_frame_sampler.cpp
+        ${PROJECT_SOURCE_DIR}/libs/engine/src/visual_scene_runtime.cpp
+        ${PROJECT_SOURCE_DIR}/libs/engine/src/visual_gpu_lane.cpp
+        ${PROJECT_SOURCE_DIR}/libs/engine/src/gpu_timestamp_profiler.cpp
+        ${PROJECT_SOURCE_DIR}/libs/engine/src/preview_shared_texture.cpp
+    LIBRARIES Qt6::Gui Qt6::Svg Qt6::Xml Qt6::Qml exosnap::gamepad tomlplusplus::tomlplusplus
+)
+target_link_libraries(gamepad_sprite_tests PRIVATE exosnap_controller3d_sceneplugin d3d11.lib dxgi.lib runtimeobject.lib)
+target_include_directories(gamepad_sprite_tests PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR} ${PROJECT_SOURCE_DIR}/app ${PROJECT_SOURCE_DIR}/libs/engine/include)
+target_compile_definitions(gamepad_sprite_tests PRIVATE
+    EXOSNAP_GAMEPAD_ASSET_DIR="${PROJECT_SOURCE_DIR}/app/assets/gamepad")
+# The sprite tests share the app runtime directory. Stage SDL once before
+# windeployqt scans the app, even when both targets build in parallel.
+add_custom_target(exosnap_stage_app_sdl
+    COMMAND ${CMAKE_COMMAND} -E make_directory
+        "$<TARGET_FILE_DIR:gamepad_sprite_tests>" "$<TARGET_FILE_DIR:exosnap>"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        "$<TARGET_FILE:SDL3::SDL3>" "$<TARGET_FILE_DIR:gamepad_sprite_tests>"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        "$<TARGET_FILE:SDL3::SDL3>" "$<TARGET_FILE_DIR:exosnap>"
+    DEPENDS SDL3::SDL3
+    COMMENT "Staging the shared app SDL3 runtime"
+    VERBATIM
+)
+add_dependencies(gamepad_sprite_tests exosnap_stage_app_sdl)
+
 set_source_files_properties(ExoTheme.qml PROPERTIES
     QT_QML_SINGLETON_TYPE TRUE
 )
 
 qt_add_executable(exosnap WIN32
     main.cpp
+    ../Controller3D/Controller3DPluginImport.cpp
     ${PROJECT_SOURCE_DIR}/app/assets/brand/exosnap_brand.qrc
     # The mark suite, loaded by the runtime renderer rather than by QML: it is
     # recoloured for the running theme before anything rasterizes it.
@@ -33,9 +67,53 @@ qt_add_executable(exosnap WIN32
     ${PROJECT_SOURCE_DIR}/app/assets/fonts/exosnap_fonts.qrc
 )
 
+set(EXOSNAP_GAMEPAD_MAPPED_ASSETS)
+foreach(controller IN ITEMS
+    dualsense
+    dualshock4
+    xbox_series
+    xbox_one
+    generic
+    switch_pro
+    joycon_grip
+    joycon_pair
+    joycon_left
+    joycon_right
+    joycon_left_horizontal
+    joycon_right_horizontal
+    steam_controller
+    steam_deck_full
+    steam_deck_compact
+    steam_controller_2026
+    xbox_360
+    gamecube
+    dualsense_edge
+    xbox_elite
+)
+    list(APPEND EXOSNAP_GAMEPAD_MAPPED_ASSETS
+        "${PROJECT_SOURCE_DIR}/app/assets/gamepad/controllers/${controller}/source.svg"
+        "${PROJECT_SOURCE_DIR}/app/assets/gamepad/controllers/${controller}/mapping.json")
+endforeach()
+
+qt_add_resources(exosnap "gamepad_artwork"
+    PREFIX "/gamepad"
+    BASE "${PROJECT_SOURCE_DIR}/app/assets/gamepad"
+    FILES ${EXOSNAP_GAMEPAD_MAPPED_ASSETS}
+)
+
+qt_add_resources(gamepad_sprite_tests "gamepad_test_artwork"
+    PREFIX "/gamepad"
+    BASE "${PROJECT_SOURCE_DIR}/app/assets/gamepad"
+    FILES ${EXOSNAP_GAMEPAD_MAPPED_ASSETS}
+        "${PROJECT_SOURCE_DIR}/app/assets/gamepad/dualsense.svg"
+        "${PROJECT_SOURCE_DIR}/app/assets/gamepad/xbox_series.svg"
+        "${PROJECT_SOURCE_DIR}/app/assets/gamepad/generic.svg"
+)
+
 qt_add_qml_module(exosnap
     URI ExoSnap.Quick
     DEPENDENCIES
+        TARGET exosnap_controller3d_scene
         QtQuick
         QtQuick.Dialogs
         # OverlayCountdown's circle carries a MultiEffect drop shadow.
@@ -56,14 +134,28 @@ qt_add_qml_module(exosnap
         DeviceCapabilityRow.qml
         DeviceCodecChip.qml
         DiagnosticsPage.qml
+        DiagnosticsResourcesCard.qml
         DiagnosticsWorkspace.qml
         DiagnosticsSectionHeader.qml
         DiagnosticsSelfTestRow.qml
-        EditDetailsRail.qml
+        EditPage.qml
+        EditProjectActions.qml
+        EditActionButton.qml
+        EditTimelineRuler.qml
+        EditSourceBrowser.qml
+        EditSidePanel.qml
+        EditMixPanel.qml
         EditExportPanel.qml
-        EditOverlay.qml
         EditPlayer.qml
+        RecordingReview.qml
         EditTimeline.qml
+        EditTimeField.qml
+        EditDraftField.qml
+        EditGainField.qml
+        EditInspector.qml
+        EditOverview.qml
+        EditSourceChoice.qml
+        EditSourceReplacement.qml
         ExoBadge.qml
         ExoBrandMark.qml
         ExoBrandWordmark.qml
@@ -73,16 +165,20 @@ qt_add_qml_module(exosnap
         ExoChevron.qml
         ExoConfirmDialog.qml
         ExoDisclosure.qml
+        ExoFieldErrorMark.qml
         ExoGlyph.qml
         RecordPreviewChrome.qml
+        RecordWebcamOverlay.qml
         SourceConfidence.qml
         ExoIssueCard.qml
         ExoKeyValueTable.qml
         ExoLastSessionCard.qml
         ExoLedgerCard.qml
+        ExoLinkButton.qml
         ExoLogView.qml
         ExoMenu.qml
         ExoMenuItem.qml
+        SceneItemContextMenu.qml
         ExoNavTab.qml
         ExoInfoButton.qml
         ExoNotice.qml
@@ -122,25 +218,32 @@ qt_add_qml_module(exosnap
         PreviewTestCard.qml
         RecordActionButton.qml
         RecordPage.qml
+        GamepadOverlayControls.qml
         RecordingErrorOverlay.qml
         RecordSourcePicker.qml
         RecordSourceToggle.qml
         RecordSplitButton.qml
         RecordTransportDock.qml
+        RecordingWorkspaceSurface.qml
+        RecordingClipPanel.qml
         RecoveryOverlay.qml
         RegionSelectionOverlay.qml
         RegionSelectionWindow.qml
         SettingsAppearanceSection.qml
         SettingsAudioEncodingSection.qml
         SettingsAudioSourcesSection.qml
+        AudioTrackCard.qml
+        AudioSourceDetailsPopup.qml
+        AudioRoutingPanel.qml
         SettingsAudioSourceRow.qml
         SettingsAudioTrackLedger.qml
         SettingsMicrophoneSection.qml
         SettingsChromaSlider.qml
-        SettingsDestinationChip.qml
         SettingsDeveloperSection.qml
+        SettingsStorageSection.qml
         SettingsFormatSection.qml
         SettingsHotkeysSection.qml
+        SettingsGroupToggle.qml
         SettingsMicDspGroup.qml
         SettingsOutputFolderDialog.qml
         SettingsOutputSection.qml
@@ -154,6 +257,7 @@ qt_add_qml_module(exosnap
         SettingsQualitySection.qml
         SettingsUpdatesSection.qml
         SettingsWebcamSection.qml
+        VisualSettingsForm.qml
         WhatsNewOverlay.qml
         WindowChromeButton.qml
     SOURCES
@@ -179,16 +283,31 @@ qt_add_qml_module(exosnap
         EditExportAdapter.h
         EditPlayerAdapter.cpp
         EditPlayerAdapter.h
+        RecordingReviewAdapter.cpp
+        RecordingReviewAdapter.h
         EditPlayerWorker.cpp
         EditPlayerWorker.h
+        ${PROJECT_SOURCE_DIR}/app/services/EditProjectStore.cpp
+        EditProjectSession.cpp
+        EditWorkspaceSession.cpp
         EditSessionAdapter.cpp
         EditSessionAdapter.h
+        EditThumbnailImageProvider.cpp
+        EditThumbnailImageProvider.h
         EditTimelineAdapter.cpp
         EditTimelineAdapter.h
         EditTimelineModels.cpp
         EditTimelineModels.h
+        EditViewportAdapter.cpp
+        EditViewportAdapter.h
+        EditInteractionController.cpp
+        EditInteractionController.h
+        EditTrackLayoutModel.cpp
+        EditTrackLayoutModel.h
         ExoEditPlayerItem.cpp
         ExoEditPlayerItem.h
+        ExoWaveformItem.cpp
+        ExoWaveformItem.h
         LogEntryModel.cpp
         LogEntryModel.h
         LogsAdapter.cpp
@@ -202,6 +321,16 @@ qt_add_qml_module(exosnap
         NotificationsAdapter.h
         ExoPreviewItem.cpp
         ExoPreviewItem.h
+        ExoWebcamPreviewItem.cpp
+        ExoWebcamPreviewItem.h
+        WebcamPreviewFeed.cpp
+        WebcamPreviewFeed.h
+        GamepadOverlay.cpp
+        GamepadOverlay.h
+        GamepadSprites.cpp
+        GamepadSprites.h
+        GamepadArtwork.cpp
+        GamepadArtwork.h
         QuickPreviewRgbaConverter.cpp
         QuickPreviewRgbaConverter.h
         RoundedRectClipGeometry.h
@@ -210,14 +339,18 @@ qt_add_qml_module(exosnap
         RecordPreviewAdapter.h
         ReadyFrameCaptureService.cpp
         ReadyFrameCaptureService.h
-        RecordWebcamFrameProvider.cpp
-        RecordWebcamFrameProvider.h
         CaptureTargetStillProvider.cpp
         CaptureTargetStillProvider.h
         OverlayAdapter.cpp
         OverlayAdapter.h
+        OverlayTelemetryAdapter.cpp
+        OverlayTelemetryAdapter.h
         RecordViewModelAdapter.cpp
         RecordViewModelAdapter.h
+        RecordingClipAdapter.cpp
+        RecordingClipAdapter.h
+        RecordingWorkspaceState.cpp
+        RecordingWorkspaceState.h
         RecordingErrorAdapter.cpp
         RecordingErrorAdapter.h
         RecoveryAdapter.cpp
@@ -229,6 +362,8 @@ qt_add_qml_module(exosnap
         QuickWheelMetrics.h
         SettingsAdapter.cpp
         SettingsAdapter.h
+        AudioRoutingAdapter.cpp
+        AudioRoutingAdapter.h
         ShellAdapter.cpp
         ShellAdapter.h
         WhatsNewAdapter.cpp
@@ -251,6 +386,19 @@ qt_add_qml_module(exosnap
         Brand.h
 )
 
+# A compiled lookup can reference another local QML type's property layout.
+# Qt's per-file cache rules do not track these dependencies, so an incremental
+# build must invalidate the module's compiled lookups together.
+get_target_property(exosnap_qml_files exosnap QT_QML_MODULE_QML_FILES)
+get_target_property(exosnap_qml_sources exosnap SOURCES)
+foreach(exosnap_qml_source IN LISTS exosnap_qml_sources)
+    if(exosnap_qml_source MATCHES "/qmlcache/.*_(qml|js|mjs)\\.cpp$")
+        add_custom_command(OUTPUT "${exosnap_qml_source}" APPEND
+            DEPENDS ${exosnap_qml_files}
+        )
+    endif()
+endforeach()
+
 target_sources(exosnap
     PRIVATE
         QuickApplication.cpp
@@ -261,15 +409,13 @@ target_sources(exosnap
         PseudoLocalization.h
         # Process-level startup/shutdown contract, shared with the Widgets entry
         # point: DLL-search hardening, interrupted-swap self-heal, startup clock,
-        # log sink, crash capture, single-instance guard, elevated relaunch.
+        # Log sink, crash capture and single-instance guard.
         ${PROJECT_SOURCE_DIR}/app/bootstrap/ProductionBootstrap.cpp
         ${PROJECT_SOURCE_DIR}/app/bootstrap/ProductionBootstrap.h
         ${PROJECT_SOURCE_DIR}/app/diagnostics/EngineLogBridge.cpp
         ${PROJECT_SOURCE_DIR}/app/diagnostics/EngineLogBridge.h
         ${PROJECT_SOURCE_DIR}/app/diagnostics/StartupClock.h
         ${PROJECT_SOURCE_DIR}/app/diagnostics/StartupTrace.h
-        ${PROJECT_SOURCE_DIR}/app/services/ElevatedRelaunch.cpp
-        ${PROJECT_SOURCE_DIR}/app/services/ElevatedRelaunch.h
         # --verify-update-reinstall argv gate, shared with the Widgets
         # entry point.
         ${PROJECT_SOURCE_DIR}/app/services/VerifyReinstallMode.cpp
@@ -315,6 +461,10 @@ target_sources(exosnap
         ${PROJECT_SOURCE_DIR}/app/notifications/NotificationNames.h
         ${PROJECT_SOURCE_DIR}/app/services/TimelineThumbnailSource.cpp
         ${PROJECT_SOURCE_DIR}/app/services/TimelineThumbnailSource.h
+        ${PROJECT_SOURCE_DIR}/app/services/ThumbnailCache.cpp
+        ${PROJECT_SOURCE_DIR}/app/services/ThumbnailCache.h
+        ${PROJECT_SOURCE_DIR}/app/services/WaveformCacheService.cpp
+        ${PROJECT_SOURCE_DIR}/app/services/WaveformCacheService.h
         ${PROJECT_SOURCE_DIR}/app/models/OutputPathPolicy.cpp
         ${PROJECT_SOURCE_DIR}/app/models/OutputPathPolicy.h
         ${PROJECT_SOURCE_DIR}/app/models/OutputPathValidator.cpp
@@ -338,6 +488,8 @@ target_sources(exosnap
         # read or written.
         SettingsAutomationKeys.cpp
         SettingsAutomationKeys.h
+        AudioRoutingAdapter.cpp
+        AudioRoutingAdapter.h
         ${PROJECT_SOURCE_DIR}/app/diagnostics/DiagnosticsController.cpp
         ${PROJECT_SOURCE_DIR}/app/diagnostics/DiagnosticsController.h
         ${PROJECT_SOURCE_DIR}/app/diagnostics/SessionLedger.cpp
@@ -373,8 +525,10 @@ target_sources(exosnap
         # defect: this file was compiled by NO target at all, so the check that names
         # the kernel driver behind "smooth game, stuttery recording" evaluated an
         # absent reading in every build there has ever been.
-        ${PROJECT_SOURCE_DIR}/app/diagnostics/DpcLatencyProvider.cpp
         ${PROJECT_SOURCE_DIR}/app/diagnostics/DpcLatencyProvider.h
+        ${PROJECT_SOURCE_DIR}/app/diagnostics/PrivilegedDiagnosticsClient.cpp
+        ${PROJECT_SOURCE_DIR}/app/diagnostics/PrivilegedDiagnosticsIntegrity.cpp
+        ${PROJECT_SOURCE_DIR}/app/diagnostics/PrivilegedDiagnosticsPath.cpp
         ${PROJECT_SOURCE_DIR}/app/diagnostics/PresentSnapshotOverlay.cpp
         ${PROJECT_SOURCE_DIR}/app/diagnostics/PresentSnapshotOverlay.h
         ${PROJECT_SOURCE_DIR}/app/diagnostics/SupportBundle.cpp
@@ -404,7 +558,13 @@ target_sources(exosnap
         # without it in the shipping target the gate is inert.
         ${PROJECT_SOURCE_DIR}/app/services/WindowEvidenceProbe.cpp
         ${PROJECT_SOURCE_DIR}/app/services/WindowEvidenceProbe.h
+        ${PROJECT_SOURCE_DIR}/app/extensions/WebcamModule.cpp
+        ${PROJECT_SOURCE_DIR}/app/extensions/GamepadModule.cpp
+        ${PROJECT_SOURCE_DIR}/app/extensions/VisualSourceManager.cpp
         ${PROJECT_SOURCE_DIR}/app/services/RecordingCoordinator.cpp
+        ${PROJECT_SOURCE_DIR}/app/services/RecordingCoordinatorClips.cpp
+        ${PROJECT_SOURCE_DIR}/app/services/RecordingClipJobs.cpp
+        ${PROJECT_SOURCE_DIR}/app/services/RecordingArtifactRegistry.cpp
         ${PROJECT_SOURCE_DIR}/app/services/RecordingAdmission.cpp
         ${PROJECT_SOURCE_DIR}/app/services/RecordingCoordinator.h
         ${PROJECT_SOURCE_DIR}/app/services/RecordingCountdownController.cpp
@@ -436,6 +596,7 @@ target_sources(exosnap
         ${PROJECT_SOURCE_DIR}/app/services/UpdateCheckGate.h
         ${PROJECT_SOURCE_DIR}/app/settings/AppSettingsStore.cpp
         ${PROJECT_SOURCE_DIR}/app/settings/AppSettingsStore.h
+        ${PROJECT_SOURCE_DIR}/app/settings/ConfigPaths.cpp
         ${PROJECT_SOURCE_DIR}/app/settings/RecordingPresetStore.cpp
         ${PROJECT_SOURCE_DIR}/app/settings/RecordingPresetStore.h
         ${PROJECT_SOURCE_DIR}/app/settings/RecoveryManifestStore.cpp
@@ -444,6 +605,7 @@ target_sources(exosnap
         ${PROJECT_SOURCE_DIR}/app/services/RecoveryService.h
         ${PROJECT_SOURCE_DIR}/app/settings/RecordingHistoryStore.cpp
         ${PROJECT_SOURCE_DIR}/app/settings/RecordingHistoryStore.h
+        ${PROJECT_SOURCE_DIR}/app/models/HiddenCaptureTargets.cpp
         ${PROJECT_SOURCE_DIR}/app/models/CaptureTargetPresentation.cpp
         ${PROJECT_SOURCE_DIR}/app/models/CaptureTargetPresentation.h
         ${PROJECT_SOURCE_DIR}/app/viewmodels/RecordViewModel.cpp
@@ -506,9 +668,14 @@ target_sources(exosnap
         ${PROJECT_SOURCE_DIR}/app/visual_tests/CanonicalMachine.h
         ${PROJECT_SOURCE_DIR}/app/visual_tests/DiagnosticsLiveScenario.cpp
         ${PROJECT_SOURCE_DIR}/app/visual_tests/DiagnosticsLiveScenario.h
+        # The Edit fixtures' synthetic pictures and audio, seeded by the equally
+        # ungated QuickApplication::applyEditVisualScenario.
+        ${PROJECT_SOURCE_DIR}/app/visual_tests/EditVisualMedia.cpp
+        ${PROJECT_SOURCE_DIR}/app/visual_tests/EditVisualMedia.h
 )
 
 if(WIN32)
+    add_dependencies(exosnap exosnap_launcher)
     # The two Windows resource scripts that make this a shippable executable:
     # exosnap.rc carries the three application icons (bootstrap's WM_SETICON path
     # loads IDI_EXOSNAP_APP_ICON out of the EXE's own resources, so a target
@@ -535,6 +702,7 @@ set_target_properties(exosnap PROPERTIES
 
 target_include_directories(exosnap
     PRIVATE
+        ${PROJECT_SOURCE_DIR}/libs/engine/src
         ${PROJECT_SOURCE_DIR}/app
         ${PROJECT_BINARY_DIR}/app
 )
@@ -568,11 +736,13 @@ endif()
 
 target_link_libraries(exosnap
     PRIVATE
+        exosnap_controller3d_sceneplugin
         Qt6::Core
         Qt6::Gui
         # The brand marks are SVG assets recoloured at load, so the renderer
         # rasterizes them rather than a build step doing it ahead of time.
         Qt6::Svg
+        Qt6::Xml
         Qt6::Qml
         Qt6::Quick
         Qt6::QuickControls2
@@ -589,6 +759,7 @@ target_link_libraries(exosnap
         Qt6::Widgets
         exosnap::warnings
         exosnap::capability
+        exosnap::gamepad
         exosnap::update
         # The App -> Updater handoff document. One schema, two processes: this
         # target writes it, exosnap-updater.exe reads it.
@@ -604,6 +775,7 @@ target_link_libraries(exosnap
         exosnap_observability
         exosnap_miniz
         exosnap_engine
+        FFmpeg::mux
         tomlplusplus::tomlplusplus
         d3d11
         d3dcompiler
@@ -614,8 +786,9 @@ target_link_libraries(exosnap
         mf
         mfuuid
         ole32
+        bcrypt
         runtimeobject
-        # ShellExecuteExW (Shell32) for the elevated relaunch plus the
+        # ShellExecuteExW (Shell32) for the protected diagnostics companion and
         # token APIs behind the elevation check (Advapi32); Version.lib backs the
         # file-version queries the update/diagnostics paths make.
         Shell32
@@ -649,19 +822,22 @@ add_dependencies(exosnap exosnap_build_info)
 # binary at all" is a build fact, so it is asserted at configure time rather than left
 # to review.
 #
-# The two targets that may own such a file are the application itself and the
-# diagnostics support library it links. A producer that belongs in neither has to say so
-# in EXOSNAP_UNSHIPPED_DIAGNOSTICS_PRODUCERS below, with a reason -- the point is that
-# the decision is explicit and visible, never silent.
-set(EXOSNAP_UNSHIPPED_DIAGNOSTICS_PRODUCERS
-    # (empty: every diagnostics producer currently ships)
-)
+# A producer must ship in the application, its diagnostics support
+# library or the privileged diagnostics companion.
+set(EXOSNAP_UNSHIPPED_DIAGNOSTICS_PRODUCERS "")
+set(_exosnap_diagnostics_shipping_targets exosnap exosnap_diagnostics_test_support)
+if(TARGET exosnap_diagnostics)
+    list(APPEND _exosnap_diagnostics_shipping_targets exosnap_diagnostics)
+else()
+    # Builds without ETW tracing intentionally omit the companion.
+    list(APPEND EXOSNAP_UNSHIPPED_DIAGNOSTICS_PRODUCERS DpcLatencyProvider.cpp)
+endif()
 file(GLOB _exosnap_diag_producers CONFIGURE_DEPENDS
     "${PROJECT_SOURCE_DIR}/app/diagnostics/*Provider.cpp"
     "${PROJECT_SOURCE_DIR}/app/services/*Probe.cpp"
 )
 set(_exosnap_shipped_sources "")
-foreach(_shipping_target IN ITEMS exosnap exosnap_diagnostics_test_support)
+foreach(_shipping_target IN LISTS _exosnap_diagnostics_shipping_targets)
     get_target_property(_target_sources ${_shipping_target} SOURCES)
     get_target_property(_target_dir ${_shipping_target} SOURCE_DIR)
     foreach(_source IN LISTS _target_sources)
@@ -681,9 +857,7 @@ foreach(_producer IN LISTS _exosnap_diag_producers)
     if(NOT "${_producer}" IN_LIST _exosnap_shipped_sources)
         message(FATAL_ERROR
             "${_producer_name} produces diagnostics data but is compiled by no shipping target. "
-            "Whatever reads it can only ever see the absent/no-op answer. Add it to the exosnap "
-            "target (app/quick/ExoSnap/Quick/CMakeLists.txt) or to exosnap_diagnostics_test_support "
-            "(app/CMakeLists.txt) -- or, if it deliberately does not ship, to "
+            "Add it to the responsible shipping target or, if it deliberately does not ship, to "
             "EXOSNAP_UNSHIPPED_DIAGNOSTICS_PRODUCERS with the reason."
         )
     endif()
@@ -701,6 +875,7 @@ foreach(_exosnap_ffmpeg_dll IN LISTS EXOSNAP_FFMPEG_DLLS)
     )
 endforeach()
 exosnap_stage_asan_runtime(exosnap)
+add_dependencies(exosnap exosnap_stage_app_sdl)
 
 # ---- Qt runtime staging (build tree) ----
 # A correctness requirement, not a convenience. The
@@ -768,28 +943,20 @@ endif()
 # when windeployqt is told to skip it. `exo-verify package` prunes them after
 # the install and validation refuses their return.
 if(WIN32)
+    # The app links the separate Controller3D QML module, whose ControllerScene.qml
+    # imports QtQuick3D. The app's own QML scan does not reach that sibling module,
+    # so windeployqt scans their common parent or the installed tree would miss
+    # qml/QtQuick3D and fail when the native view loads the scene.
     qt_generate_deploy_qml_app_script(
         TARGET exosnap
         OUTPUT_SCRIPT _exosnap_deploy_script
         NO_UNSUPPORTED_PLATFORM_ERROR
         NO_COMPILER_RUNTIME
         EXCLUDE_PLUGIN_TYPES qmltooling
+        DEPLOY_TOOL_OPTIONS --qmldir "${PROJECT_SOURCE_DIR}/app/quick/ExoSnap"
     )
 
-    install(TARGETS exosnap RUNTIME DESTINATION .)
-
-    # Deploy the Qt runtime (DLLs + qt.conf) flat next to exosnap.exe rather than
-    # into a bin/ subdirectory. exosnap.exe installs to the prefix root, and a
-    # root executable on Windows cannot load Qt DLLs from bin/ — a flat layout is
-    # required for the portable package to launch. Qt's deploy support honors a
-    # pre-set QT_DEPLOY_BIN_DIR (it only defaults the value when undefined), and
-    # this install(CODE) runs in the same cmake_install.cmake pass as the deploy
-    # script below, so the override is in effect when the script runs.
-    #
-    # QT_DEPLOY_QML_DIR is left at its default "qml". The generated qt.conf names
-    # it, so the deployed application resolves its QML imports relative to its own
-    # directory and never from the build tree or a developer Qt installation.
-    install(CODE "set(QT_DEPLOY_BIN_DIR \".\")")
+    install(TARGETS exosnap RUNTIME DESTINATION runtime)
 
     # Contract guard for the generated script installed below. Qt writes that
     # script to call qt6_deploy_qml_imports(), which only exists if
@@ -812,7 +979,18 @@ if(NOT COMMAND qt6_deploy_qml_imports)
         \"find_package(Qt6).\")
 endif()")
 
-    install(SCRIPT ${_exosnap_deploy_script})
+    # Qt's Windows deploy also writes files directly to its prefix. Scope that
+    # prefix to runtime so plugins, QML, and any support DLLs stay together.
+    install(CODE "
+        set(_exosnap_package_prefix \"\${CMAKE_INSTALL_PREFIX}\")
+        set(_exosnap_qt_prefix \"\${QT_DEPLOY_PREFIX}\")
+        set(CMAKE_INSTALL_PREFIX \"\${CMAKE_INSTALL_PREFIX}/runtime\")
+        set(QT_DEPLOY_PREFIX \"\$ENV{DESTDIR}\${CMAKE_INSTALL_PREFIX}\")
+        set(QT_DEPLOY_BIN_DIR \".\")
+        include(\"${_exosnap_deploy_script}\")
+        set(QT_DEPLOY_PREFIX \"\${_exosnap_qt_prefix}\")
+        set(CMAKE_INSTALL_PREFIX \"\${_exosnap_package_prefix}\")
+    ")
 endif()
 
 # EXOSNAP_CONFIG_DIR is where the QML bytecode cache ends up (see
@@ -828,6 +1006,20 @@ set_tests_properties(quick.qml.about_smoke PROPERTIES
     ENVIRONMENT "EXOSNAP_CONFIG_DIR=${CMAKE_CURRENT_BINARY_DIR}/test-config/about_smoke"
 )
 exosnap_set_test_phase(quick.qml.about_smoke desktop)
+set_tests_properties(quick.qml.about_smoke PROPERTIES EXOSNAP_BUILD_TARGET exosnap)
+
+# Runtime fixtures belong outside the compiler's include search roots.
+set(_unicode_recovery_config_dir "${CMAKE_BINARY_DIR}/test-config/unicode_recovery_startup")
+file(MAKE_DIRECTORY "${_unicode_recovery_config_dir}/要")
+file(GENERATE OUTPUT "${_unicode_recovery_config_dir}/presets.toml" CONTENT
+    "[live.output]\nfolder = \"${_unicode_recovery_config_dir}/要\"\n")
+add_test(NAME quick.qml.unicode_recovery_startup COMMAND exosnap --smoke-test)
+set_tests_properties(quick.qml.unicode_recovery_startup PROPERTIES
+    LABELS "quick"
+    ENVIRONMENT "EXOSNAP_CONFIG_DIR=${_unicode_recovery_config_dir};EXOSNAP_OUTPUT_DIR=;QT_QPA_PLATFORM=offscreen;QT_QUICK_BACKEND=software"
+    EXOSNAP_BUILD_TARGET exosnap
+)
+exosnap_set_test_phase(quick.qml.unicode_recovery_startup desktop)
 
 # The four non-Record destinations are loaded by URL so their documents stay out
 # of the startup compile (QCR-615). That the pages are absent until navigation,
@@ -837,10 +1029,19 @@ exosnap_set_test_phase(quick.qml.about_smoke desktop)
 # test. Runs offscreen with the rest of the suite; no window reaches the screen.
 add_test(NAME quick.qml.navigation_lifecycle COMMAND exosnap --navigation-lifecycle-test)
 set_tests_properties(quick.qml.navigation_lifecycle PROPERTIES
-    LABELS "quick"
-    ENVIRONMENT "EXOSNAP_CONFIG_DIR=${CMAKE_CURRENT_BINARY_DIR}/test-config/navigation_lifecycle"
+    LABELS "quick;aot"
+    ENVIRONMENT "EXOSNAP_CONFIG_DIR=${CMAKE_CURRENT_BINARY_DIR}/test-config/navigation_lifecycle;QV4_FAIL_ON_INVALID_AOT=1;EXOSNAP_QML_PREVIEW=0"
 )
 exosnap_set_test_phase(quick.qml.navigation_lifecycle desktop)
+set_tests_properties(quick.qml.navigation_lifecycle PROPERTIES EXOSNAP_BUILD_TARGET exosnap)
+
+add_test(NAME quick.qml.diagnostics_prewarm COMMAND exosnap --diagnostics-prewarm-test)
+set_tests_properties(quick.qml.diagnostics_prewarm PROPERTIES
+    LABELS "quick;aot"
+    ENVIRONMENT "EXOSNAP_CONFIG_DIR=${CMAKE_CURRENT_BINARY_DIR}/test-config/diagnostics_prewarm;QV4_FAIL_ON_INVALID_AOT=1;EXOSNAP_QML_PREVIEW=0"
+    EXOSNAP_BUILD_TARGET exosnap
+)
+exosnap_set_test_phase(quick.qml.diagnostics_prewarm desktop)
 
 # An isolated run has to isolate Qt's QML bytecode cache as well — see the
 # script for why EXOSNAP_CONFIG_DIR does not reach it on its own.
@@ -902,6 +1103,7 @@ qt_add_qml_module(record_controls_qml_tests
     # undefined reference, and `all_qmllint` reported one unqualified-access
     # error per token line.
     SOURCES
+        ${EXOSNAP_QUICK_TESTS_DIR}/OverlayStateTestEnums.h
         QuickThemeTokens.cpp
         QuickThemeTokens.h
         # ExoScrollView.qml (below) and ExoTheme.qml both resolve through this
@@ -926,6 +1128,7 @@ qt_add_qml_module(record_controls_qml_tests
         DeviceCapabilityRow.qml
         DeviceCodecChip.qml
         ExoButton.qml
+        ExoSetupProgress.qml
         ExoChevron.qml
         # The 24 px interaction target and the keyboard toggle are geometry and
         # input, so they are asserted rather than judged on a screenshot.
@@ -955,6 +1158,7 @@ qt_add_qml_module(record_controls_qml_tests
         # The collapsed row's own disclosure re-uses the shared chevron rather
         # than ExoDisclosure, so it needs the chevron type resolved too.
         ExoLedgerCard.qml
+        ExoLinkButton.qml
         ExoLastSessionCard.qml
         ExoReferenceRow.qml
         ExoSessionTimeline.qml
@@ -971,8 +1175,14 @@ qt_add_qml_module(record_controls_qml_tests
         # The record transport's two controls draw their icons with ExoGlyph, so
         # the test module has to carry it as well — without it qmllint resolves
         # nothing inside either component and reports the whole icon block.
+        ExoFieldErrorMark.qml
         ExoGlyph.qml
+        # The shortcut field's keyboard contract: Tab still leaves it, a held
+        # modifier shows before the combination completes, and the commit moves
+        # focus to the clear button. Input behaviour, invisible to a screenshot.
+        HotkeyCaptureField.qml
         RecordPreviewChrome.qml
+        RecordWebcamOverlay.qml
         SourceConfidence.qml
         # The log viewer, for its selection contract: a selection identifies
         # entries by sequence, so it has to survive an append, front eviction
@@ -1007,6 +1217,8 @@ qt_add_qml_module(record_controls_qml_tests
         # contract is the whole fix, and it is one property write away from
         # being undone.
         ExoTextField.qml
+        DiagnosticsResourcesCard.qml
+        DiagnosticsSectionHeader.qml
         ExoTheme.qml
         # QCR-604: the pipeline cards are delegates over a model with a stable
         # per-stage identity now, so what has to be asserted is that a value
@@ -1056,6 +1268,7 @@ target_compile_definitions(record_controls_qml_tests
 target_include_directories(record_controls_qml_tests
     PRIVATE
         "${CMAKE_CURRENT_SOURCE_DIR}"
+        "${EXOSNAP_QUICK_TESTS_DIR}"
         "${PROJECT_SOURCE_DIR}/app"
 )
 
@@ -1090,23 +1303,38 @@ target_sources(record_controls_qml_tests
         ${PROJECT_SOURCE_DIR}/app/ui/brand/ShellIconRenderer.cpp
 )
 
-add_test(NAME quick.qml.record_controls COMMAND record_controls_qml_tests)
+add_test(NAME quick.qml.record_controls COMMAND record_controls_qml_tests
+    -o "${CMAKE_CURRENT_BINARY_DIR}/record-controls-test.txt,txt")
 get_filename_component(_exosnap_quick_qt_prefix "${Qt6_DIR}/../../.." ABSOLUTE)
 # QML2_IMPORT_PATH is the Qt 5 name and Qt 6 ignores it, so this test used to run
 # with the Qt install's qml/ tree invisible. Finding the modules is only half of
 # it: a QML plugin DLL there links Qt modules that live in Qt's bin/, and the
 # staged copies next to the test binary do not include them — so the plugin
 # resolves and then fails to load. Qt's bin/ on PATH covers that.
-# `quicktest` marks a Qt QuickTest runner, one that takes `-o <file>,txt`. The
-# verify pipeline reads the label from CTest to know which failing tests it may
-# re-run for a per-function report; the `exosnap --*-test` entry points do not
-# carry it because they do not understand the flag.
+# GUI runners need explicit files to retain QtTest output on Windows.
+# The test runner collects these first-run logs through the quicktest label.
 set_tests_properties(quick.qml.record_controls PROPERTIES
     LABELS "quick;quicktest"
     ENVIRONMENT "QT_QPA_PLATFORM=offscreen;QML_IMPORT_PATH=${_exosnap_quick_qt_prefix}/qml"
     ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:${_exosnap_quick_qt_prefix}/bin"
 )
 exosnap_set_test_phase(quick.qml.record_controls desktop)
+set_tests_properties(quick.qml.record_controls PROPERTIES EXOSNAP_BUILD_TARGET record_controls_qml_tests)
+
+# Keep early contract reports outside compiler include roots so they do not change clang-tidy cache identity.
+add_test(NAME quick.qml.record_controls_contracts COMMAND record_controls_qml_tests
+    ExoSettingRow::test_hint_outranks_readout
+    WindowChromeButton::test_clearing_the_non_client_state_restores_the_resting_button
+    ExoButtonTests::test_selectsFromAuthoritativeState
+    -o "${CMAKE_BINARY_DIR}/Testing/record-controls-contracts-test.txt,txt")
+set_tests_properties(quick.qml.record_controls_contracts PROPERTIES
+    LABELS "quick;quicktest"
+    ENVIRONMENT "QT_QPA_PLATFORM=offscreen;QML_IMPORT_PATH=${_exosnap_quick_qt_prefix}/qml"
+    ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:${_exosnap_quick_qt_prefix}/bin"
+    TIMEOUT 120
+)
+exosnap_set_test_phase(quick.qml.record_controls_contracts desktop)
+set_tests_properties(quick.qml.record_controls_contracts PROPERTIES EXOSNAP_BUILD_TARGET record_controls_qml_tests)
 
 # The Edit surface's keyboard contract (QCR-504). A second QML test executable
 # rather than more files in the one above, because EditTimeline.qml takes three
@@ -1139,16 +1367,35 @@ qt_add_qml_module(edit_timeline_qml_tests
     # Same reason QuickThemeTokens is here: every colour in the strip goes
     # through ExoTheme, which reads that singleton.
     SOURCES
+        EditExportAdapter.cpp
+        EditExportAdapter.h
+        RecordViewModelAdapter.cpp
+        RecordViewModelAdapter.h
+        RecordingClipAdapter.cpp
+        RecordingClipAdapter.h
         EditPlayerAdapter.cpp
         EditPlayerAdapter.h
+        RecordingReviewAdapter.cpp
+        RecordingReviewAdapter.h
         EditPlayerWorker.cpp
         EditPlayerWorker.h
+        ${PROJECT_SOURCE_DIR}/app/services/EditProjectStore.cpp
+        EditProjectSession.cpp
+        EditWorkspaceSession.cpp
         EditSessionAdapter.cpp
         EditSessionAdapter.h
+        EditThumbnailImageProvider.cpp
+        EditThumbnailImageProvider.h
         EditTimelineAdapter.cpp
         EditTimelineAdapter.h
         EditTimelineModels.cpp
         EditTimelineModels.h
+        EditViewportAdapter.cpp
+        EditViewportAdapter.h
+        EditInteractionController.cpp
+        EditInteractionController.h
+        EditTrackLayoutModel.cpp
+        EditTrackLayoutModel.h
         # EditPlayerAdapter's frame sink hands decoded frames to the scene-graph
         # item, so the two link together. The item is never instantiated here —
         # EditTimeline.qml does not draw the picture — but the symbol has to
@@ -1159,14 +1406,59 @@ qt_add_qml_module(edit_timeline_qml_tests
         QuickPreviewRgbaConverter.h
         QuickThemeTokens.cpp
         QuickThemeTokens.h
+        # EditPage publishes its panel layout to the shell and takes panel
+        # requests from it.
+        ShellAdapter.cpp
+        ShellAdapter.h
+        ${PROJECT_SOURCE_DIR}/app/models/CloseGuardPolicy.cpp
         # ExoTheme.qml resolves wheelScrollLines through this singleton.
         QuickWheelMetrics.h
+        # Lets EditTimeline.qml draw audio rows with the waveform item.
+        ExoWaveformItem.cpp
+        ExoWaveformItem.h
         ${PROJECT_SOURCE_DIR}/app/services/TimelineThumbnailSource.cpp
         ${PROJECT_SOURCE_DIR}/app/services/TimelineThumbnailSource.h
+        ${PROJECT_SOURCE_DIR}/app/services/ThumbnailCache.cpp
+        ${PROJECT_SOURCE_DIR}/app/services/ThumbnailCache.h
+        ${PROJECT_SOURCE_DIR}/app/services/WaveformCacheService.cpp
+        ${PROJECT_SOURCE_DIR}/app/services/WaveformCacheService.h
     QML_FILES
+        EditPage.qml
+        EditSourceBrowser.qml
+        EditSidePanel.qml
+        EditMixPanel.qml
+        EditExportPanel.qml
+        ExoProgressBar.qml
+        EditProjectActions.qml
+        EditActionButton.qml
+        EditTimelineRuler.qml
+        ExoButton.qml
+        ExoCard.qml
+        ExoCheckBox.qml
+        ExoConfirmDialog.qml
+        ExoMenu.qml
+        ExoMenuItem.qml
+        ExoNavTab.qml
+        ExoSelect.qml
+        ExoSlider.qml
+        ExoChevron.qml
         EditPlayer.qml
+        RecordingReview.qml
         EditTimeline.qml
+        EditTimeField.qml
+        EditDraftField.qml
+        EditGainField.qml
+        EditInspector.qml
+        EditOverview.qml
+        EditSourceChoice.qml
+        EditSourceReplacement.qml
+        ExoFieldErrorMark.qml
         ExoGlyph.qml
+        ExoInfoButton.qml
+        ExoNumberField.qml
+        ExoScrollBar.qml
+        ExoScrollView.qml
+        ExoSettingRow.qml
         ExoTheme.qml
 )
 
@@ -1198,18 +1490,97 @@ target_link_libraries(edit_timeline_qml_tests
         Qt6::Quick
         Qt6::QuickControls2
         Qt6::QuickTest
+        Qt6::Widgets
+        exosnap_record_viewmodel_test_support
         exosnap_app_log_test_support
+        exosnap_capability
         exosnap_engine
         exosnap::warnings
+        # EditTransportFixture.h muxes the generated ambiguous-transport source.
+        FFmpeg::mux
 )
 
-add_test(NAME quick.qml.edit_timeline COMMAND edit_timeline_qml_tests)
+target_sources(edit_timeline_qml_tests PRIVATE ${PROJECT_SOURCE_DIR}/app/services/AtomicFileOps.cpp)
+
+add_test(NAME quick.qml.edit_timeline COMMAND edit_timeline_qml_tests
+    -o "${CMAKE_CURRENT_BINARY_DIR}/edit-timeline-test.txt,txt")
 set_tests_properties(quick.qml.edit_timeline PROPERTIES
     LABELS "quick;quicktest"
     ENVIRONMENT "QT_QPA_PLATFORM=offscreen;QML_IMPORT_PATH=${_exosnap_quick_qt_prefix}/qml"
     ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:${_exosnap_quick_qt_prefix}/bin"
 )
 exosnap_set_test_phase(quick.qml.edit_timeline desktop)
+set_tests_properties(quick.qml.edit_timeline PROPERTIES EXOSNAP_BUILD_TARGET edit_timeline_qml_tests)
+add_test(NAME quick.qml.recording_review COMMAND edit_timeline_qml_tests
+    -input "${PROJECT_SOURCE_DIR}/app/quick/tests_review/tst_RecordingReview.qml"
+    -o "${CMAKE_BINARY_DIR}/Testing/recording-review-test.txt,txt")
+set_tests_properties(quick.qml.recording_review PROPERTIES
+    LABELS "quick;quicktest"
+    TIMEOUT 120
+    ENVIRONMENT "QT_QPA_PLATFORM=offscreen;QML_IMPORT_PATH=${_exosnap_quick_qt_prefix}/qml"
+    ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:${_exosnap_quick_qt_prefix}/bin"
+)
+exosnap_set_test_phase(quick.qml.recording_review desktop)
+set_tests_properties(quick.qml.recording_review PROPERTIES EXOSNAP_BUILD_TARGET edit_timeline_qml_tests)
+add_test(NAME quick.qml.recording_review_native COMMAND edit_timeline_qml_tests
+    -input "${PROJECT_SOURCE_DIR}/app/quick/tests_review_native/tst_RecordingReviewNative.qml"
+    -o "${CMAKE_BINARY_DIR}/Testing/recording-review-native-test.txt,txt")
+set_tests_properties(quick.qml.recording_review_native PROPERTIES
+    LABELS "quick;quicktest"
+    TIMEOUT 120
+    ENVIRONMENT "QSG_RHI_BACKEND=d3d11;QT_QPA_PLATFORM=windows;QML_IMPORT_PATH=${_exosnap_quick_qt_prefix}/qml"
+    ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:${_exosnap_quick_qt_prefix}/bin"
+)
+exosnap_set_test_phase(quick.qml.recording_review_native desktop)
+set_tests_properties(quick.qml.recording_review_native PROPERTIES EXOSNAP_BUILD_TARGET edit_timeline_qml_tests)
+
+add_test(NAME quick.qml.edit_audio_timeline COMMAND edit_timeline_qml_tests
+    EditTimelinePresentation::test_header_click_preserves_playhead_and_content_click_seeks
+    EditTimelinePresentation::test_content_drag_creates_range_without_authored_move
+    EditTimelinePresentation::test_empty_lane_drag_creates_range_and_preserves_playhead
+    EditTimelinePresentation::test_ctrl_marquee_selects_touched_clips_without_history
+    EditTimelinePresentation::test_marquee_escape_restores_the_previous_range
+    EditTimelinePresentation::test_ctrl_content_marquee_preserves_clip_geometry
+    EditTimelinePresentation::test_alt_content_range_stays_on_pressed_track
+    EditTimelinePresentation::test_alt_gain_click_creates_point_without_unlink_or_split
+    -o "${CMAKE_CURRENT_BINARY_DIR}/edit-audio-timeline-test.txt,txt")
+set_tests_properties(quick.qml.edit_audio_timeline PROPERTIES
+    LABELS "quick;quicktest"
+    ENVIRONMENT "QT_QPA_PLATFORM=offscreen;QML_IMPORT_PATH=${_exosnap_quick_qt_prefix}/qml"
+    ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:${_exosnap_quick_qt_prefix}/bin"
+    TIMEOUT 120
+)
+exosnap_set_test_phase(quick.qml.edit_audio_timeline desktop)
+set_tests_properties(quick.qml.edit_audio_timeline PROPERTIES EXOSNAP_BUILD_TARGET edit_timeline_qml_tests)
+
+add_test(NAME quick.qml.edit_video_automation COMMAND edit_timeline_qml_tests
+    EditTimelineKeyboard::test_auto_key_toggle_does_not_edit_document_and_ignores_text_focus
+    EditInspectorInput::test_auto_key_start_and_midpoint_undo
+    EditInspectorInput::test_diamond_removes_only_current_key_and_retains_last_value
+    EditInspectorInput::test_viewer_candidate_commits_once_or_cancels
+    -o "${CMAKE_CURRENT_BINARY_DIR}/edit-video-automation-test.txt,txt")
+set_tests_properties(quick.qml.edit_video_automation PROPERTIES
+    LABELS "quick;quicktest"
+    ENVIRONMENT "QT_QPA_PLATFORM=offscreen;QML_IMPORT_PATH=${_exosnap_quick_qt_prefix}/qml"
+    ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:${_exosnap_quick_qt_prefix}/bin"
+    TIMEOUT 120
+)
+exosnap_set_test_phase(quick.qml.edit_video_automation desktop)
+set_tests_properties(quick.qml.edit_video_automation PROPERTIES EXOSNAP_BUILD_TARGET edit_timeline_qml_tests)
+
+add_test(NAME quick.qml.edit_timeline_contracts COMMAND edit_timeline_qml_tests
+    EditPage::test_EmptyViewerStable
+    EditGainField::test_decimal_comma_applies_exact_tenths_then_restores_canvas
+    EditTimeField::test_unchanged_timecode_does_not_quantize_legacy_microseconds
+    -o "${CMAKE_BINARY_DIR}/Testing/edit-timeline-contracts-test.txt,txt")
+set_tests_properties(quick.qml.edit_timeline_contracts PROPERTIES
+    LABELS "quick;quicktest"
+    ENVIRONMENT "QT_QPA_PLATFORM=offscreen;QML_IMPORT_PATH=${_exosnap_quick_qt_prefix}/qml"
+    ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:${_exosnap_quick_qt_prefix}/bin"
+    TIMEOUT 120
+)
+exosnap_set_test_phase(quick.qml.edit_timeline_contracts desktop)
+set_tests_properties(quick.qml.edit_timeline_contracts PROPERTIES EXOSNAP_BUILD_TARGET edit_timeline_qml_tests)
 
 # The Record source picker's QML contract. A third QML test executable, for the
 # reason the edit runner states: RecordSourcePicker takes a REQUIRED, C++-typed
@@ -1220,6 +1591,8 @@ exosnap_set_test_phase(quick.qml.edit_timeline desktop)
 # each other's cases.
 qt_add_executable(record_source_picker_qml_tests
     ${EXOSNAP_QUICK_TESTS_DIR}/record_picker_qml_test_main.cpp
+    CaptureTargetStillProvider.cpp
+    CaptureTargetStillProvider.h
     ${PROJECT_SOURCE_DIR}/app/assets/fonts/exosnap_fonts.qrc
 )
 
@@ -1234,18 +1607,75 @@ qt_add_qml_module(record_source_picker_qml_tests
         # its base type and stops publishing the Kind enum.
         QtQuick.Shapes
     SOURCES
+        CaptureExclusion.cpp
+        CaptureExclusion.h
+        ExoWebcamPreviewItem.cpp
+        ExoWebcamPreviewItem.h
+        WebcamPreviewFeed.cpp
+        WebcamPreviewFeed.h
+        RecordingWorkspaceState.cpp
+        RecordingWorkspaceState.h
+        SettingsAdapter.cpp
+        SettingsAdapter.h
+        AudioRoutingAdapter.cpp
+        AudioRoutingAdapter.h
+        ${PROJECT_SOURCE_DIR}/app/models/OverlayContentPolicy.cpp
+        ${PROJECT_SOURCE_DIR}/app/models/OverlayContentPolicy.h
         RecordViewModelAdapter.cpp
         RecordViewModelAdapter.h
+        RecordingClipAdapter.cpp
+        RecordingClipAdapter.h
         QuickThemeTokens.cpp
         QuickThemeTokens.h
         # ExoTheme.qml resolves wheelScrollLines through this singleton.
         QuickWheelMetrics.h
     QML_FILES
+        SettingsPage.qml
+        SettingsAppearanceSection.qml
+        SettingsDeveloperSection.qml
+        SettingsHotkeysSection.qml
+        SettingsOverlaysSection.qml
+        SettingsPresenceSection.qml
+        SettingsStorageSection.qml
+        SettingsUpdatesSection.qml
+        HotkeyCaptureField.qml
+        AudioRoutingPanel.qml
+        AudioTrackCard.qml
+        AudioSourceDetailsPopup.qml
+        ExoCard.qml
+        ExoCheckBox.qml
+        ExoConfirmDialog.qml
+        ExoInfoButton.qml
+        ExoNotice.qml
+        ExoNumberField.qml
+        ExoScrollView.qml
+        ExoSelect.qml
+        ExoSettingRow.qml
+        ExoSlider.qml
+        ExoSwitch.qml
+        ExoTextField.qml
+        SettingsAudioEncodingSection.qml
+        SettingsAudioSourcesSection.qml
+        SettingsChromaSlider.qml
+        SettingsFormatSection.qml
+        SettingsGroupToggle.qml
+        SettingsMicDspGroup.qml
+        SettingsMicrophoneSection.qml
+        SettingsOutputFolderDialog.qml
+        SettingsOutputSection.qml
+        SettingsPresetBar.qml
+        SettingsPresetFileDialog.qml
+        SettingsPresetNameDialog.qml
+        SettingsQualitySection.qml
+        SettingsWebcamSection.qml
+        VisualSettingsForm.qml
         ExoButton.qml
         ExoChevron.qml
+        ExoFieldErrorMark.qml
         ExoGlyph.qml
         ExoMenu.qml
         ExoMenuItem.qml
+        SceneItemContextMenu.qml
         ExoScrollBar.qml
         ExoSearchField.qml
         ExoSegmentedControl.qml
@@ -1255,7 +1685,10 @@ qt_add_qml_module(record_source_picker_qml_tests
         RecordSourceToggle.qml
         RecordSplitButton.qml
         RecordTransportDock.qml
+        RecordingWorkspaceSurface.qml
+        RecordingClipPanel.qml
         RegionSelectionOverlay.qml
+        RegionSelectionWindow.qml
 )
 
 target_compile_definitions(record_source_picker_qml_tests
@@ -1283,17 +1716,45 @@ target_link_libraries(record_source_picker_qml_tests
         Qt6::QuickControls2
         Qt6::QuickTest
         exosnap_record_viewmodel_test_support
+        exosnap_app_log_test_support
+        exosnap_output_model_test_support
+        exosnap::update
         exosnap::capability
         exosnap_engine
 )
 
-add_test(NAME quick.qml.record_source_picker COMMAND record_source_picker_qml_tests)
+add_test(NAME quick.qml.record_source_picker COMMAND record_source_picker_qml_tests
+    -o "${CMAKE_CURRENT_BINARY_DIR}/record-source-picker-test.txt,txt")
 set_tests_properties(quick.qml.record_source_picker PROPERTIES
     LABELS "quick;quicktest"
     ENVIRONMENT "QT_QPA_PLATFORM=offscreen;QML_IMPORT_PATH=${_exosnap_quick_qt_prefix}/qml"
     ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:${_exosnap_quick_qt_prefix}/bin"
 )
 exosnap_set_test_phase(quick.qml.record_source_picker desktop)
+set_tests_properties(quick.qml.record_source_picker PROPERTIES EXOSNAP_BUILD_TARGET record_source_picker_qml_tests)
+
+add_test(NAME quick.qml.record_source_picker_contracts COMMAND record_source_picker_qml_tests
+    RecordingProfileReveal::test_empty_audio_details_do_not_create_a_source
+    RecordingWorkspace::test_inspector_active_and_next_use_one_settings_plan
+    RecordSourcePicker::test_zero_windows_keep_display_and_region_sections_available
+    -o "${CMAKE_BINARY_DIR}/Testing/record-source-picker-contracts-test.txt,txt")
+set_tests_properties(quick.qml.record_source_picker_contracts PROPERTIES
+    LABELS "quick;quicktest"
+    ENVIRONMENT "QT_QPA_PLATFORM=offscreen;QML_IMPORT_PATH=${_exosnap_quick_qt_prefix}/qml"
+    ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:${_exosnap_quick_qt_prefix}/bin"
+    TIMEOUT 120
+)
+exosnap_set_test_phase(quick.qml.record_source_picker_contracts desktop)
+set_tests_properties(quick.qml.record_source_picker_contracts PROPERTIES EXOSNAP_BUILD_TARGET record_source_picker_qml_tests)
+
+# Focused builds also need the shared runtime staging dependency. Reuse the
+# directory's existing writer so parallel test builds cannot race DLL copies.
+get_property(_exosnap_quick_test_runtime DIRECTORY PROPERTY EXOSNAP_TEST_RUNTIME_TARGET)
+if(NOT _exosnap_quick_test_runtime OR NOT TARGET ${_exosnap_quick_test_runtime})
+    message(FATAL_ERROR "QuickTest runtime staging target is missing")
+endif()
+add_dependencies(edit_timeline_qml_tests ${_exosnap_quick_test_runtime})
+add_dependencies(record_source_picker_qml_tests ${_exosnap_quick_test_runtime})
 
 add_test(NAME quick.qml.record_preview_smoke COMMAND exosnap --preview-smoke-test)
 set_tests_properties(quick.qml.record_preview_smoke PROPERTIES
@@ -1303,6 +1764,7 @@ set_tests_properties(quick.qml.record_preview_smoke PROPERTIES
     SKIP_RETURN_CODE 3
 )
 exosnap_set_test_phase(quick.qml.record_preview_smoke desktop)
+set_tests_properties(quick.qml.record_preview_smoke PROPERTIES EXOSNAP_BUILD_TARGET exosnap)
 
 # Walks every navigation destination, reports the pointer over each control that
 # declares a pointing hand, and compares what Qt thinks the window cursor is with
@@ -1316,6 +1778,7 @@ set_tests_properties(quick.qml.cursor_audit PROPERTIES
     RUN_SERIAL TRUE
 )
 exosnap_set_test_phase(quick.qml.cursor_audit desktop)
+set_tests_properties(quick.qml.cursor_audit PROPERTIES EXOSNAP_BUILD_TARGET exosnap)
 
 add_test(NAME quick.qml.record_preview_lifecycle COMMAND exosnap --preview-lifecycle-test)
 set_tests_properties(quick.qml.record_preview_lifecycle PROPERTIES
@@ -1325,6 +1788,7 @@ set_tests_properties(quick.qml.record_preview_lifecycle PROPERTIES
     SKIP_RETURN_CODE 3
 )
 exosnap_set_test_phase(quick.qml.record_preview_lifecycle desktop)
+set_tests_properties(quick.qml.record_preview_lifecycle PROPERTIES EXOSNAP_BUILD_TARGET exosnap)
 
 exosnap_add_gtest(
     NAME record_viewmodel_qml_adapter_tests
@@ -1333,8 +1797,8 @@ exosnap_add_gtest(
         ${EXOSNAP_QUICK_TESTS_DIR}/test_record_viewmodel_adapter.cpp
         RecordViewModelAdapter.cpp
         RecordViewModelAdapter.h
-        RecordWebcamFrameProvider.cpp
-        RecordWebcamFrameProvider.h
+        RecordingClipAdapter.cpp
+        RecordingClipAdapter.h
         CaptureTargetStillProvider.cpp
         CaptureTargetStillProvider.h
     LIBRARIES
@@ -1413,7 +1877,13 @@ exosnap_add_gtest(
     NAME settings_qml_adapter_tests
     TEST_PREFIX quick_settings_adapter.
     SOURCES
+        ${EXOSNAP_QUICK_TESTS_DIR}/test_recording_workspace.cpp
+        RecordingWorkspaceState.cpp
+        RecordingWorkspaceState.h
         ${EXOSNAP_QUICK_TESTS_DIR}/test_settings_adapter.cpp
+        ${EXOSNAP_QUICK_TESTS_DIR}/test_settings_visual_cutover.cpp
+        AudioRoutingAdapter.cpp
+        AudioRoutingAdapter.h
         # The automation key table lives with the adapter it binds to, so a
         # renamed setter is a compile error in both at once.
         ${EXOSNAP_QUICK_TESTS_DIR}/test_settings_automation_keys.cpp
@@ -1429,6 +1899,7 @@ exosnap_add_gtest(
         Qt6::Core
         Qt6::Gui
         Qt6::Qml
+        exosnap::update
         exosnap_output_model_test_support
         exosnap::capability
         exosnap_engine
@@ -1531,6 +2002,7 @@ exosnap_add_gtest(
 
 target_include_directories(ready_frame_capture_tests
     PRIVATE
+        ${PROJECT_SOURCE_DIR}/libs/engine/src
         ${CMAKE_CURRENT_SOURCE_DIR}
         ${PROJECT_SOURCE_DIR}/app
 )
@@ -1618,6 +2090,23 @@ target_include_directories(diagnostics_policy_tests
 
 target_compile_definitions(diagnostics_policy_tests PRIVATE NOMINMAX)
 
+exosnap_add_gtest(
+    NAME preview_rgba_converter_tests
+    TEST_PREFIX quick_preview_rgba.
+    PHASE gpu
+    SOURCES
+        ${EXOSNAP_QUICK_TESTS_DIR}/test_preview_rgba_converter.cpp
+        QuickPreviewRgbaConverter.cpp
+    LIBRARIES d3d11.lib d3dcompiler.lib
+)
+
+target_include_directories(preview_rgba_converter_tests
+    PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}
+        ${PROJECT_SOURCE_DIR}/libs/engine/include
+)
+target_compile_definitions(preview_rgba_converter_tests PRIVATE NOMINMAX)
+
 # The preview redraw gate. Header-only and Qt-free apart from quint64, so the
 # scheduling contract is pinned without a scene graph, a GPU or an event loop.
 exosnap_add_gtest(
@@ -1653,29 +2142,6 @@ target_include_directories(preview_percentile_tests
 )
 
 target_compile_definitions(preview_percentile_tests PRIVATE NOMINMAX)
-
-exosnap_add_gtest(
-    NAME webcam_chroma_key_tests
-    TEST_PREFIX quick_webcam_chroma_key.
-    SOURCES
-        ${EXOSNAP_QUICK_TESTS_DIR}/test_webcam_chroma_key.cpp
-        RecordWebcamFrameProvider.cpp
-        RecordWebcamFrameProvider.h
-        CaptureTargetStillProvider.cpp
-        CaptureTargetStillProvider.h
-    LIBRARIES
-        Qt6::Core
-        Qt6::Gui
-        Qt6::Quick
-)
-
-target_include_directories(webcam_chroma_key_tests
-    PRIVATE
-        ${CMAKE_CURRENT_SOURCE_DIR}
-        ${PROJECT_SOURCE_DIR}/app
-)
-
-target_compile_definitions(webcam_chroma_key_tests PRIVATE NOMINMAX)
 
 exosnap_add_gtest(
     NAME log_view_policy_tests
@@ -1822,6 +2288,9 @@ exosnap_add_gtest(
     TEST_PREFIX quick_window_presence.
     SOURCES
         ${EXOSNAP_QUICK_TESTS_DIR}/test_window_presence.cpp
+        ${EXOSNAP_QUICK_TESTS_DIR}/test_capture_exclusion.cpp
+        CaptureExclusion.cpp
+        CaptureExclusion.h
         MainWindowAffinity.cpp
         MainWindowAffinity.h
         # The chrome is here for one reason: both minimize routes -- the title
@@ -1934,16 +2403,35 @@ exosnap_add_gtest(
     TEST_PREFIX quick_edit_adapter.
     SOURCES
         ${EXOSNAP_QUICK_TESTS_DIR}/test_edit_adapters.cpp
+        ${EXOSNAP_QUICK_TESTS_DIR}/test_edit_export_text.cpp
+        ${EXOSNAP_QUICK_TESTS_DIR}/test_edit_visual_seeds.cpp
+        ${PROJECT_SOURCE_DIR}/app/visual_tests/EditVisualMedia.cpp
+        ${PROJECT_SOURCE_DIR}/app/visual_tests/EditVisualMedia.h
+        EditThumbnailImageProvider.cpp
+        EditThumbnailImageProvider.h
         EditExportAdapter.cpp
         EditExportAdapter.h
+        ${PROJECT_SOURCE_DIR}/app/services/EditProjectStore.cpp
+        EditProjectSession.cpp
+        EditWorkspaceSession.cpp
         EditSessionAdapter.cpp
         EditSessionAdapter.h
         EditTimelineAdapter.cpp
         EditTimelineAdapter.h
         EditTimelineModels.cpp
         EditTimelineModels.h
+        EditViewportAdapter.cpp
+        EditViewportAdapter.h
+        EditInteractionController.cpp
+        EditInteractionController.h
+        EditTrackLayoutModel.cpp
+        EditTrackLayoutModel.h
         ${PROJECT_SOURCE_DIR}/app/services/TimelineThumbnailSource.cpp
         ${PROJECT_SOURCE_DIR}/app/services/TimelineThumbnailSource.h
+        ${PROJECT_SOURCE_DIR}/app/services/ThumbnailCache.cpp
+        ${PROJECT_SOURCE_DIR}/app/services/ThumbnailCache.h
+        ${PROJECT_SOURCE_DIR}/app/services/WaveformCacheService.cpp
+        ${PROJECT_SOURCE_DIR}/app/services/WaveformCacheService.h
         # The export path reports a staging file it could not remove, so the
         # atomic-publish primitives are part of what this target exercises.
         ${PROJECT_SOURCE_DIR}/app/services/AtomicFileOps.cpp
@@ -1952,12 +2440,15 @@ exosnap_add_gtest(
     # parser had to skip (QCR-207) through AppLog, same as DeviceAdapter does
     # for its rescan milestones.
     LIBRARIES
+        Qt6::Widgets
         Qt6::Core
         Qt6::Gui
         Qt6::Qml
         Qt6::Quick
         exosnap_app_log_test_support
+        exosnap_capability
         exosnap_engine
+        FFmpeg::mux
 )
 
 target_include_directories(edit_qml_adapter_tests
@@ -1967,6 +2458,42 @@ target_include_directories(edit_qml_adapter_tests
 )
 
 target_compile_definitions(edit_qml_adapter_tests PRIVATE NOMINMAX)
+target_compile_options(edit_qml_adapter_tests PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/bigobj>)
+
+# Persistent waveform and thumbnail caches behind the Edit timeline: the
+# waveform service and its scene-graph item, the thumbnail broker, its image
+# provider and the strip worker's disk tier. Decoders are injected or fed by
+# the fixtures named in EXOSNAP_EDIT_RENDER_FIXTURES; the item renders offscreen.
+exosnap_add_gtest(
+    NAME media_cache_service_tests
+    TEST_PREFIX quick_media_cache.
+    SOURCES
+        ${EXOSNAP_QUICK_TESTS_DIR}/test_media_cache_services.cpp
+        EditThumbnailImageProvider.cpp
+        EditThumbnailImageProvider.h
+        ExoWaveformItem.cpp
+        ExoWaveformItem.h
+        ${PROJECT_SOURCE_DIR}/app/services/TimelineThumbnailSource.cpp
+        ${PROJECT_SOURCE_DIR}/app/services/TimelineThumbnailSource.h
+        ${PROJECT_SOURCE_DIR}/app/services/ThumbnailCache.cpp
+        ${PROJECT_SOURCE_DIR}/app/services/ThumbnailCache.h
+        ${PROJECT_SOURCE_DIR}/app/services/WaveformCacheService.cpp
+        ${PROJECT_SOURCE_DIR}/app/services/WaveformCacheService.h
+    LIBRARIES
+        Qt6::Core
+        Qt6::Gui
+        Qt6::Qml
+        Qt6::Quick
+        Qt6::Test
+        exosnap_engine
+)
+target_include_directories(media_cache_service_tests
+    PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}
+        ${PROJECT_SOURCE_DIR}/app
+)
+target_compile_definitions(media_cache_service_tests PRIVATE NOMINMAX)
+set_target_properties(media_cache_service_tests PROPERTIES AUTOMOC ON)
 
 # Startup recovery policy at the QML boundary: what is offered, what a
 # destructive action requires before it runs, and what survives a dismissal.
@@ -2053,6 +2580,9 @@ exosnap_add_gtest(
     TEST_PREFIX quick_overlay_adapter.
     SOURCES
         ${EXOSNAP_QUICK_TESTS_DIR}/test_overlay_adapter.cpp
+        ${EXOSNAP_QUICK_TESTS_DIR}/test_overlay_telemetry_adapter.cpp
+        OverlayTelemetryAdapter.cpp
+        OverlayTelemetryAdapter.h
         OverlayAdapter.cpp
         OverlayAdapter.h
         ${PROJECT_SOURCE_DIR}/app/models/OverlayContentPolicy.cpp
@@ -2167,3 +2697,29 @@ target_include_directories(crash_report_qml_adapter_tests
 )
 
 target_compile_definitions(crash_report_qml_adapter_tests PRIVATE NOMINMAX)
+
+foreach(_i18n_scale IN ITEMS 1 1.25 1.5 2)
+    set(_i18n_test "quick.qml.german_text_geometry_${_i18n_scale}")
+    add_test(NAME "${_i18n_test}" COMMAND record_controls_qml_tests
+        -input "${PROJECT_SOURCE_DIR}/app/quick/tests_de"
+        -o "${CMAKE_CURRENT_BINARY_DIR}/german-text-geometry-${_i18n_scale}.txt,txt")
+    set_tests_properties("${_i18n_test}" PROPERTIES
+        LABELS "quick;quicktest;i18n"
+        ENVIRONMENT "QT_QPA_PLATFORM=offscreen;QML_IMPORT_PATH=${_exosnap_quick_qt_prefix}/qml;EXOSNAP_TEST_UI_LANGUAGE=de;QT_SCALE_FACTOR=${_i18n_scale}"
+        ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:${_exosnap_quick_qt_prefix}/bin"
+    )
+    exosnap_set_test_phase("${_i18n_test}" desktop)
+    set_tests_properties("${_i18n_test}" PROPERTIES EXOSNAP_BUILD_TARGET record_controls_qml_tests)
+endforeach()
+
+
+exosnap_add_gtest(
+    NAME recording_clip_qml_adapter_tests
+    TEST_PREFIX quick_adapter.
+    SOURCES ${EXOSNAP_QUICK_TESTS_DIR}/test_recording_clip_adapter.cpp
+        RecordingClipAdapter.cpp RecordingClipAdapter.h
+    LIBRARIES Qt6::Core Qt6::Qml exosnap_engine
+)
+target_include_directories(recording_clip_qml_adapter_tests PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR} ${PROJECT_SOURCE_DIR}/app)
+target_compile_definitions(recording_clip_qml_adapter_tests PRIVATE NOMINMAX)

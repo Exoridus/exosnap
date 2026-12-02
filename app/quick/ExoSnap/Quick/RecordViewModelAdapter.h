@@ -10,7 +10,10 @@
 #include <QVariantMap>
 #include <QtQmlIntegration/qqmlintegration.h>
 
+#include "models/HiddenCaptureTargets.h"
+
 #include <cstdint>
+#include <functional>
 #include <optional>
 #include <vector>
 
@@ -48,6 +51,8 @@ class RecordViewModelAdapter : public QObject {
     Q_PROPERTY(QString driftText READ driftText NOTIFY changed FINAL)
     Q_PROPERTY(bool liveStatsAvailable READ liveStatsAvailable NOTIFY liveStatsAvailableChanged FINAL)
 
+    Q_PROPERTY(bool pendingEditMasterAvailable READ pendingEditMasterAvailable NOTIFY changed FINAL)
+    Q_PROPERTY(bool completedRecordingAvailable READ completedRecordingAvailable NOTIFY changed FINAL)
     Q_PROPERTY(bool canStart READ canStart NOTIFY changed FINAL)
     Q_PROPERTY(bool canStop READ canStop NOTIFY changed FINAL)
     Q_PROPERTY(bool canPause READ canPause NOTIFY changed FINAL)
@@ -66,20 +71,24 @@ class RecordViewModelAdapter : public QObject {
     Q_PROPERTY(qreal savingProgress READ savingProgress NOTIFY savingProgressChanged FINAL)
     Q_PROPERTY(bool blocked READ blocked NOTIFY changed FINAL)
     Q_PROPERTY(bool failed READ failed NOTIFY changed FINAL)
-    // A run that is over, one way or the other. The transport swaps its whole
-    // right-hand cluster on this: the way OUT of a finished run is a separate
-    // action from starting the next one.
-    Q_PROPERTY(bool resultPending READ resultPending NOTIFY changed FINAL)
 
     Q_PROPERTY(QVariantList targetOptions READ targetOptions NOTIFY targetOptionsChanged FINAL)
     Q_PROPERTY(QVariantList displayTargetOptions READ displayTargetOptions NOTIFY targetOptionsChanged FINAL)
     Q_PROPERTY(QVariantList windowTargetOptions READ windowTargetOptions NOTIFY targetOptionsChanged FINAL)
+    Q_PROPERTY(
+        QVariantList filteredWindowTargetOptions READ filteredWindowTargetOptions NOTIFY targetOptionsChanged FINAL)
+    Q_PROPERTY(int pickerSearchMatchCount READ pickerSearchMatchCount NOTIFY targetOptionsChanged FINAL)
+    Q_PROPERTY(int hiddenWindowCount READ hiddenWindowCount NOTIFY targetOptionsChanged FINAL)
+    Q_PROPERTY(
+        bool showHiddenWindows READ showHiddenWindows WRITE setShowHiddenWindows NOTIFY targetOptionsChanged FINAL)
+    Q_PROPERTY(QVariantList hiddenWindowRules READ hiddenWindowRules NOTIFY targetOptionsChanged FINAL)
     Q_PROPERTY(QVariantMap targetStillOptions READ targetStillOptions NOTIFY targetStillOptionsChanged FINAL)
     Q_PROPERTY(int targetCount READ targetCount NOTIFY targetOptionsChanged FINAL)
     Q_PROPERTY(QString selectedTargetIdentity READ selectedTargetIdentity NOTIFY targetOptionsChanged FINAL)
     Q_PROPERTY(bool selectedTargetAvailable READ selectedTargetAvailable NOTIFY targetOptionsChanged FINAL)
     Q_PROPERTY(int selectedTargetIndex READ selectedTargetIndex NOTIFY changed FINAL)
     Q_PROPERTY(int captureMode READ captureMode NOTIFY changed FINAL)
+    Q_PROPERTY(SourceKind sourceKind READ sourceKind NOTIFY changed FINAL)
     Q_PROPERTY(QString sourceName READ sourceName NOTIFY changed FINAL)
     Q_PROPERTY(QString sourceKindText READ sourceKindText NOTIFY changed FINAL)
     Q_PROPERTY(QString sourceDetailText READ sourceDetailText NOTIFY changed FINAL)
@@ -111,9 +120,9 @@ class RecordViewModelAdapter : public QObject {
     Q_PROPERTY(bool webcamAvailable READ webcamAvailable NOTIFY changed FINAL)
     Q_PROPERTY(bool webcamError READ webcamError NOTIFY changed FINAL)
     Q_PROPERTY(QString webcamErrorText READ webcamErrorText NOTIFY changed FINAL)
-    Q_PROPERTY(QString webcamFrameSource READ webcamFrameSource NOTIFY webcamFrameChanged FINAL)
     Q_PROPERTY(QRectF webcamOverlayRect READ webcamOverlayRect NOTIFY changed FINAL)
     Q_PROPERTY(bool webcamOverlayEditable READ webcamOverlayEditable NOTIFY changed FINAL)
+    Q_PROPERTY(bool webcamOutputVisible READ webcamOutputVisible NOTIFY changed FINAL)
     Q_PROPERTY(bool webcamMirror READ webcamMirror NOTIFY changed FINAL)
     Q_PROPERTY(double webcamOpacity READ webcamOpacity NOTIFY changed FINAL)
     Q_PROPERTY(double systemMeter READ systemMeter NOTIFY metersChanged FINAL)
@@ -132,13 +141,6 @@ class RecordViewModelAdapter : public QObject {
     Q_PROPERTY(bool captureFrameEnabled READ captureFrameEnabled NOTIFY changed FINAL)
     Q_PROPERTY(bool splitEnabled READ splitEnabled NOTIFY changed FINAL)
     Q_PROPERTY(QString resultText READ resultText NOTIFY changed FINAL)
-    // Whether the finished recording can be opened in the Edit surface. False
-    // for a split recording (no single edit master), a missing file, a failed
-    // run, and while a capture still owns the Record surface. The authoritative
-    // gate is QuickApplication::canOpenEditorForCurrentRecording(); this mirrors
-    // the part of it that depends only on the view model, so the affordance can
-    // be a binding rather than a button that does nothing when pressed.
-    Q_PROPERTY(bool canOpenEditor READ canOpenEditor NOTIFY changed FINAL)
     // The Record context strip's Recent menu: the finished recordings this
     // session knows about, newest first, each carrying the path the menu acts
     // on and the label the shared resolver produced for the run's target. Rows
@@ -146,6 +148,7 @@ class RecordViewModelAdapter : public QObject {
     // dropped, so a menu entry never silently changes meaning between the frame
     // the user read it in and the frame they pressed it.
     Q_PROPERTY(QVariantList recentRecordingOptions READ recentRecordingOptions NOTIFY recentRecordingsChanged FINAL)
+    Q_PROPERTY(QString pendingRecordingIdentity READ pendingRecordingIdentity NOTIFY recordingRevealRequested FINAL)
 
     // Harness seam (--visual-test). Replaces the empty stage's instruction block
     // with the brand alone, for the still the README ships. Deliberately not
@@ -171,6 +174,7 @@ class RecordViewModelAdapter : public QObject {
     [[nodiscard]] QString driftText() const;
     [[nodiscard]] bool liveStatsAvailable() const noexcept;
     [[nodiscard]] bool canStart() const noexcept;
+    [[nodiscard]] bool completedRecordingAvailable() const;
     [[nodiscard]] bool canStop() const noexcept;
     [[nodiscard]] bool canPause() const noexcept;
     [[nodiscard]] bool canResume() const noexcept;
@@ -186,7 +190,6 @@ class RecordViewModelAdapter : public QObject {
     void setSavingProgress(float fraction);
     [[nodiscard]] bool blocked() const noexcept;
     [[nodiscard]] bool failed() const noexcept;
-    [[nodiscard]] bool resultPending() const noexcept;
     [[nodiscard]] const QVariantList& targetOptions() const noexcept;
     [[nodiscard]] const QVariantList& displayTargetOptions() const noexcept;
     [[nodiscard]] const QVariantList& windowTargetOptions() const noexcept;
@@ -197,8 +200,31 @@ class RecordViewModelAdapter : public QObject {
     [[nodiscard]] bool harnessBrandStage() const noexcept;
     void applyBrandStageForHarness();
     [[nodiscard]] Q_INVOKABLE QVariantList filteredTargetOptions(const QString& kind, const QString& query) const;
+    [[nodiscard]] QVariantList filteredWindowTargetOptions() const;
+    [[nodiscard]] int pickerSearchMatchCount() const;
+    Q_INVOKABLE void setWindowSearchQuery(QString query);
+    [[nodiscard]] int hiddenWindowCount() const;
+    [[nodiscard]] bool showHiddenWindows() const noexcept;
+    [[nodiscard]] QVariantList hiddenWindowRules() const;
+    Q_INVOKABLE void setShowHiddenWindows(bool shown);
+    Q_INVOKABLE void hideWindowInstance(const QString& identity);
+    Q_INVOKABLE void addTitleRule(const QString& identity, const QString& text, const QString& match,
+                                  bool case_sensitive, bool all_applications);
+    Q_INVOKABLE void addApplicationRule(const QString& identity, bool confirmed);
+    Q_INVOKABLE void removeHiddenRule(const QString& id);
+    Q_INVOKABLE void setHiddenRuleEnabled(const QString& id, bool enabled);
+    [[nodiscard]] Q_INVOKABLE int windowSearchMatchCount(const QString& query) const;
+    [[nodiscard]] Q_INVOKABLE bool confirmTarget(const QString& identity, int capture_mode);
+    void setHiddenWindowRules(QVector<HiddenCaptureRule> rules);
+    void setWindowIdentities(QHash<quintptr, QString> identities, QHash<quintptr, QString> applications);
+    void setTargetConfirmation(std::function<bool(const QString&, int)> confirm);
+    [[nodiscard]] QString targetIdentity(const exosnap::engine::CaptureTarget& target) const;
+    [[nodiscard]] bool targetVisible(const QString& identity) const;
     [[nodiscard]] int selectedTargetIndex() const noexcept;
+    enum SourceKind { DisplaySource, WindowSource, RegionSource };
+    Q_ENUM(SourceKind)
     [[nodiscard]] int captureMode() const noexcept;
+    [[nodiscard]] SourceKind sourceKind() const noexcept;
     [[nodiscard]] const QString& sourceName() const noexcept;
     [[nodiscard]] const QString& sourceKindText() const noexcept;
     [[nodiscard]] const QString& sourceDetailText() const noexcept;
@@ -210,6 +236,12 @@ class RecordViewModelAdapter : public QObject {
     [[nodiscard]] bool regionSelectionNeeded() const noexcept;
     [[nodiscard]] const QVariantList& regionPresetOptions() const noexcept;
     [[nodiscard]] const QVariantList& recentRecordingOptions() const noexcept;
+    static QString recordingIdentity(const QString& path);
+    const QString& pendingRecordingIdentity() const {
+        return pending_recording_identity_;
+    }
+    Q_INVOKABLE bool requestRecordingReveal(const QString& identity);
+    Q_INVOKABLE bool confirmRecordingReveal(const QString& identity);
     [[nodiscard]] bool regionEditingLocked() const noexcept;
     [[nodiscard]] bool systemAudioEnabled() const noexcept;
     [[nodiscard]] bool appAudioEnabled() const noexcept;
@@ -222,9 +254,11 @@ class RecordViewModelAdapter : public QObject {
     [[nodiscard]] bool webcamAvailable() const noexcept;
     [[nodiscard]] bool webcamError() const noexcept;
     [[nodiscard]] const QString& webcamErrorText() const noexcept;
-    [[nodiscard]] const QString& webcamFrameSource() const noexcept;
     [[nodiscard]] QRectF webcamOverlayRect() const noexcept;
     [[nodiscard]] bool webcamOverlayEditable() const noexcept;
+    [[nodiscard]] bool webcamOutputVisible() const noexcept {
+        return webcam_output_visible_;
+    }
     [[nodiscard]] bool webcamMirror() const noexcept;
     [[nodiscard]] double webcamOpacity() const noexcept;
     [[nodiscard]] double systemMeter() const noexcept;
@@ -236,18 +270,21 @@ class RecordViewModelAdapter : public QObject {
     [[nodiscard]] bool captureFrameEnabled() const noexcept;
     [[nodiscard]] bool splitEnabled() const noexcept;
     [[nodiscard]] QString resultText() const;
-    [[nodiscard]] bool canOpenEditor() const noexcept;
 
     void setSource(const RecordViewModel* source);
     void setFormatText(QString text);
     void setDeviceState(bool microphone_available, bool webcam_available, bool webcam_enabled,
                         QString webcam_error = {});
-    void setWebcamPresentation(QRectF overlay_rect, bool mirror, double opacity);
-    void setWebcamFrameSource(QString source);
+    void setWebcamPresentation(QRectF overlay_rect, bool mirror, double opacity, bool output_visible = true,
+                               bool editing_allowed = true);
     void setCountdownState(int configured_seconds, int remaining_seconds, double progress);
     void setRegionState(QRectF normalized_rect, bool selection_needed);
     void setPreviewFrameReady(bool ready);
     void setSplitEnabled(bool enabled);
+    void setPendingEditMasterAvailable(bool available);
+    [[nodiscard]] bool pendingEditMasterAvailable() const noexcept {
+        return pending_edit_master_available_;
+    }
     void setMeters(double system, double app, double microphone);
     // `tone` defaults to "warning" so an existing caller that never named one
     // keeps the banner it already had; the callers that state a tone are the
@@ -270,6 +307,7 @@ class RecordViewModelAdapter : public QObject {
     Q_INVOKABLE void requestCaptureFrame();
     Q_INVOKABLE void requestAddMarker();
     Q_INVOKABLE void requestSplit();
+    Q_INVOKABLE void requestEditMaster();
     Q_INVOKABLE void requestSelectTarget(int target_index, int capture_mode);
     Q_INVOKABLE void requestSelectRegion(QRectF normalized_rect);
     // The Region tab's preset choice. "custom" means draw-from-scratch; the
@@ -279,10 +317,9 @@ class RecordViewModelAdapter : public QObject {
     Q_INVOKABLE void requestRegionPreset(const QString& key);
     Q_INVOKABLE void requestToggleSource(const QString& key);
     Q_INVOKABLE void requestWebcamOverlayRect(QRectF normalized_rect);
+    Q_INVOKABLE void requestWebcamOutputVisible(bool visible);
     Q_INVOKABLE void requestCountdownSeconds(int seconds);
-    Q_INVOKABLE void requestOpenEditor();
     Q_INVOKABLE void requestDismissResult();
-    Q_INVOKABLE void requestRevealRecording();
     Q_INVOKABLE void requestOpenRecent(const QString& file_path);
     Q_INVOKABLE void requestRevealRecent(const QString& file_path);
     // The identities the picker currently has on screen, in layout order. The
@@ -297,8 +334,8 @@ class RecordViewModelAdapter : public QObject {
     void elapsedTextChanged();
     void outputSizeTextChanged();
     void liveStatsAvailableChanged();
-    void webcamFrameChanged();
     void targetOptionsChanged();
+    void hiddenWindowRulesChanged();
     void targetStillOptionsChanged();
     void recentRecordingsChanged();
     void harnessBrandStageChanged();
@@ -313,16 +350,18 @@ class RecordViewModelAdapter : public QObject {
     void captureFrameRequested();
     void addMarkerRequested();
     void splitRequested();
+    void editMasterRequested();
     void selectTargetRequested(int target_index, int capture_mode);
     void selectRegionRequested(QRectF normalized_rect);
     void regionPresetRequested(QString key);
     void toggleSourceRequested(QString key);
     void webcamOverlayRectRequested(QRectF normalized_rect);
+    void webcamOutputVisibleRequested(bool visible);
     void countdownSecondsRequested(int seconds);
-    void openEditorRequested();
     void dismissResultRequested();
-    void revealRecordingRequested();
     void openRecentRequested(QString file_path);
+    void recordingRevealRequested();
+    void recordingRevealFinished(QString identity, bool selected);
     void revealRecentRequested(QString file_path);
 
   private:
@@ -342,6 +381,13 @@ class RecordViewModelAdapter : public QObject {
     // the frame counter is.
     void updateCapturedFps();
 
+    HiddenCaptureTargets hidden_targets_;
+    QHash<quintptr, QString> window_identities_;
+    QHash<quintptr, QString> window_applications_;
+    std::function<bool(const QString&, int)> target_confirmation_;
+    bool show_hidden_windows_ = false;
+    QString window_search_query_;
+    void publishHiddenTargets(bool persist);
     const RecordViewModel* source_ = nullptr;
     // Property indices carrying NOTIFY changed, resolved once from the static
     // meta-object, plus the last values published under that signal.
@@ -378,16 +424,18 @@ class RecordViewModelAdapter : public QObject {
     bool region_selection_needed_ = false;
     QVariantList region_preset_options_;
     QVariantList recent_recording_options_;
+    QString pending_recording_identity_;
     QStringList live_toggleable_sources_;
     uint32_t degraded_audio_kinds_ = 0;
     bool microphone_available_ = true;
     bool webcam_available_ = true;
     bool webcam_enabled_ = false;
     QString webcam_error_text_;
-    QString webcam_frame_source_;
     QRectF webcam_overlay_rect_{0.0, 0.0, 0.25, 0.25};
     bool webcam_mirror_ = false;
     double webcam_opacity_ = 1.0;
+    bool webcam_output_visible_ = true;
+    bool webcam_editing_allowed_ = true;
     double system_meter_ = 0.0;
     double app_meter_ = 0.0;
     double microphone_meter_ = 0.0;
@@ -396,6 +444,7 @@ class RecordViewModelAdapter : public QObject {
     double countdown_progress_ = 1.0;
     bool preview_frame_ready_ = false;
     bool split_enabled_ = false;
+    bool pending_edit_master_available_ = false;
 };
 
 } // namespace quick

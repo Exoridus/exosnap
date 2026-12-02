@@ -1,6 +1,5 @@
 // The QML boundary: probe results in, already-resolved presentation values out.
-// The adapter never performs I/O here — probe results are injected — so these tests
-// exercise the boundary shape, not the filesystem.
+// Most cases inject probe results. The path regression also runs the production worker.
 
 #include "DiagnosticIssueModel.h"
 #include "DiagnosticsAdapter.h"
@@ -8,18 +7,26 @@
 #include "PipelineStageModel.h"
 #include "SessionLedgerModel.h"
 
+#include "diagnostics/ConfigSummary.h"
+#include "diagnostics/DiagnosticsProbe.h"
 #include "diagnostics/WindowTargetFacts.h"
 #include "notifications/NotificationEvent.h"
-#include "notifications/NotificationManager.h"
 #include "services/SupportBundleService.h"
 #include "visual_tests/DiagnosticsLiveScenario.h"
 
 #include <QCoreApplication>
+#include <QEventLoop>
+#include <QTimer>
 #include <QUrl>
+#include <QUuid>
 #include <QVariantMap>
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
+#include <atomic>
+#include <filesystem>
+#include <optional>
 #include <vector>
 
 using namespace exosnap;
@@ -96,6 +103,115 @@ diagnostics::DiagnosticsController::ProbeResult MakeProbe() {
     probe.output_path_writable = true;
     probe.drive_label = "C:";
     return probe;
+}
+
+bool WaitForProbe(DiagnosticsAdapter& adapter) {
+    if (!adapter.checking())
+        return true;
+    QEventLoop loop;
+    QObject::connect(&adapter, &DiagnosticsAdapter::checkingChanged, &loop, [&]() {
+        if (!adapter.checking())
+            loop.quit();
+    });
+    QTimer::singleShot(5000, &loop, &QEventLoop::quit);
+    loop.exec();
+    return !adapter.checking();
+}
+
+bool HasUnwritableOutput(const DiagnosticsAdapter& adapter) {
+    const auto& results = adapter.controller().lastChecklist().results;
+    return std::any_of(results.begin(), results.end(),
+                       [](const diagnostics::DiagnosticResult& result) { return result.id == "rec.output.writable"; });
+}
+
+TEST(DiagnosticsAdapterTest, UnicodeConfigPathSurvivesTheActualProbeBoundary) {
+    EnsureApplication();
+    const std::filesystem::path native(L"C:/Videos/\u8981");
+    std::optional<std::filesystem::path> probed;
+    DiagnosticsAdapter adapter([&](const diagnostics::DiagnosticsProbeRequest& request) {
+        probed = request.output_folder;
+        return MakeProbe();
+    });
+    auto config = MakeConfig();
+    config.output_folder = "C:/Videos/\xE8\xA6\x81";
+    adapter.setDiagnosticConfig(std::move(config));
+    ASSERT_TRUE(WaitForProbe(adapter));
+    ASSERT_TRUE(probed.has_value());
+    EXPECT_EQ(*probed, native);
+}
+
+TEST(DiagnosticsAdapterTest, RealProbeCompletesForMissingUnicodeRelativeFolder) {
+    EnsureApplication();
+    const auto suffix = QUuid::createUuid().toString(QUuid::WithoutBraces);
+    const auto folder = QStringLiteral("\u8981-%1").arg(suffix);
+    const std::filesystem::path relative(folder.toStdWString());
+    ASSERT_FALSE(std::filesystem::exists(relative));
+
+    DiagnosticsAdapter adapter([](diagnostics::DiagnosticsProbeRequest request) {
+        request.run_self_test = false;
+        return diagnostics::RunDiagnosticsProbe(request);
+    });
+    auto config = MakeConfig();
+    config.output_folder = folder.toStdString();
+    adapter.setDiagnosticConfig(config);
+
+    ASSERT_TRUE(WaitForProbe(adapter));
+    const auto& probe = adapter.controller().probeResult();
+    EXPECT_EQ(probe.drive_label, config.output_folder);
+    EXPECT_EQ(probe.output_path_writable, std::optional<bool>{false});
+    EXPECT_FALSE(std::filesystem::exists(relative));
+}
+
+TEST(DiagnosticsAdapterTest, SupersededProbeIsDiscardedEvenWhenThePathChangesBack) {
+    EnsureApplication();
+    std::atomic_int requests{0};
+    std::atomic_int self_tests{0};
+    DiagnosticsAdapter adapter([&](const diagnostics::DiagnosticsProbeRequest& request) {
+        if (request.run_self_test)
+            ++self_tests;
+        auto result = MakeProbe();
+        result.output_path_writable = requests.fetch_add(1) != 0;
+        return result;
+    });
+    bool stale_failure_published = false;
+    QObject::connect(&adapter, &DiagnosticsAdapter::verdictChanged, &adapter,
+                     [&]() { stale_failure_published |= HasUnwritableOutput(adapter); });
+    auto config = MakeConfig();
+    config.output_folder = "C:/OutputA";
+    adapter.setDiagnosticConfig(config);
+    config.output_folder = "D:/OutputB";
+    adapter.setDiagnosticConfig(config);
+    config.output_folder = "C:/OutputA";
+    adapter.setDiagnosticConfig(config);
+
+    ASSERT_TRUE(WaitForProbe(adapter));
+    EXPECT_EQ(requests.load(), 2);
+    EXPECT_EQ(self_tests.load(), 2);
+    EXPECT_FALSE(stale_failure_published);
+    EXPECT_FALSE(HasUnwritableOutput(adapter));
+}
+
+TEST(DiagnosticsAdapterTest, PathChangeClearsAlreadyPublishedOutputFacts) {
+    EnsureApplication();
+    DiagnosticsAdapter adapter([](const diagnostics::DiagnosticsProbeRequest& request) {
+        auto result = MakeProbe();
+        result.output_path_writable = request.output_folder != std::filesystem::path("C:/OutputA");
+        return result;
+    });
+    auto config = MakeConfig();
+    config.output_folder = "C:/OutputA";
+    adapter.setDiagnosticConfig(config);
+    ASSERT_TRUE(WaitForProbe(adapter));
+    ASSERT_TRUE(HasUnwritableOutput(adapter));
+    config.output_folder = "D:/OutputB";
+    adapter.setDiagnosticConfig(config);
+    EXPECT_FALSE(HasUnwritableOutput(adapter));
+    auto stages = adapter.controllerForTest().BuildPipelineStages();
+    const auto disk = std::find_if(stages.begin(), stages.end(),
+                                   [](const diagnostics::PipelineStage& stage) { return stage.key == "disk"; });
+    ASSERT_NE(disk, stages.end());
+    EXPECT_EQ(disk->status, diagnostics::StageStatus::Planned);
+    EXPECT_TRUE(WaitForProbe(adapter));
 }
 
 QVariantMap TileWithKey(const QVariantList& tiles, const QString& key) {
@@ -328,17 +444,16 @@ bool HasIssueTitled(DiagnosticsAdapter& adapter, const QString& needle) {
 
 } // namespace
 
-TEST(DiagnosticsAdapterTest, ProvenBlackWindowEvidenceRaisesTheExclusiveFullscreenCard) {
+TEST(DiagnosticsAdapterTest, MissingFramesDoNotRaiseAnExclusiveFullscreenIssue) {
     EnsureApplication();
     DiagnosticsAdapter adapter;
     adapter.setDiagnosticConfig(MakeCaptureConfig());
     EXPECT_FALSE(HasIssueTitled(adapter, QStringLiteral("exclusive fullscreen")));
 
-    // FullscreenShaped and the capture API produced nothing for >= 2 s.
     adapter.setCaptureWindowEvidence(FullscreenShapedFacts(),
                                      diagnostics::WindowHubEvidence{exosnap::engine::HubFrameKind::None, 5.0, 0.0,
                                                                     /*fresh_frame_since_fullscreen_shape=*/false});
-    EXPECT_TRUE(HasIssueTitled(adapter, QStringLiteral("exclusive fullscreen")));
+    EXPECT_FALSE(HasIssueTitled(adapter, QStringLiteral("exclusive fullscreen")));
 
     // Retargeting to a monitor withdraws it — the card describes a selection.
     adapter.setCaptureWindowEvidence(std::nullopt, {});
@@ -573,7 +688,7 @@ TEST(DiagnosticsAdapterTest, MeasurementSourcesSeparateTheOptionalProviders) {
 
     EXPECT_EQ(adapter.presentProviderState(), QStringLiteral("accessDenied"));
     EXPECT_TRUE(stateOf(QStringLiteral("Presentation")).contains(QStringLiteral("access denied")));
-    EXPECT_TRUE(stateOf(QStringLiteral("DPC / ISR")).contains(QStringLiteral("elevated kernel trace required")));
+    EXPECT_TRUE(stateOf(QStringLiteral("DPC / ISR")).contains(QStringLiteral("Privileged diagnostics off")));
     // The core sources remain their own states; a refused optional trace does
     // not turn them into failures.
     EXPECT_FALSE(stateOf(QStringLiteral("Recording pipeline")).isEmpty());
@@ -584,52 +699,36 @@ TEST(DiagnosticsAdapterTest, MeasurementSourcesSeparateTheOptionalProviders) {
     EXPECT_EQ(adapter.presentProviderState(), QStringLiteral("measuring"));
 }
 
-// The switch is session state: off at every start, and the offer to restart
-// elevated hangs off its off -> on edge. This drives the adapter through the
-// same edge the composition root wires up, so the three facts the product
-// promises are pinned end to end rather than one predicate at a time.
-TEST(DiagnosticsAdapterTest, TurningInDepthOnOffersTheRestartOnlyInAStandardProcess) {
+TEST(DiagnosticsAdapterTest, PrivilegedCollectionIsRequestedOnlyByTheUserOptIn) {
     EnsureApplication();
     DiagnosticsAdapter adapter;
-    notifications::NotificationManager manager;
-    int offers = 0;
-    QObject::connect(&manager, &notifications::NotificationManager::eventRecorded, &manager,
-                     [&offers](const notifications::NotificationEvent& event) {
-                         if (event.type == notifications::NotificationType::ElevationRequired)
-                             ++offers;
-                     });
-    // The composition root's own edge: the switch asks, the answer comes back,
-    // and the offer is raised from the transition.
-    QObject::connect(&adapter, &DiagnosticsAdapter::inDepthToggled, &adapter, [&](bool enabled) {
-        const bool before = adapter.inDepthEnabled();
-        adapter.setInDepthEnabled(enabled);
-        if (notifications::ShouldOfferElevatedRelaunch(enabled, before, adapter.elevated()))
-            manager.Enqueue(notifications::MakeElevatedRelaunchOfferEvent());
-    });
+    BoolSignalCounter requested(&adapter, &DiagnosticsAdapter::privilegedDiagnosticsToggled);
+    using diagnostics::PrivilegedDiagnosticsState;
 
-    // Off at every start. Nothing seeds this from disk any more.
-    EXPECT_FALSE(adapter.inDepthEnabled());
-    EXPECT_EQ(offers, 0);
-
+    adapter.setInDepthEnabled(true);
+    EXPECT_EQ(requested.count(), 0);
+    adapter.setInDepthEnabled(false);
     adapter.setInDepthEnabledFromUi(true);
-    // The switch stays ON -- the offer is not a precondition, it is an offer.
+    EXPECT_EQ(requested.count(), 1);
+    EXPECT_TRUE(requested.last());
+
+    adapter.setInDepthEnabled(true);
+    adapter.setPrivilegedDiagnosticsState(PrivilegedDiagnosticsState::Declined);
     EXPECT_TRUE(adapter.inDepthEnabled());
-    EXPECT_EQ(offers, 1);
-    // A second look at a switch that is already on is not an edge.
     adapter.setInDepthEnabledFromUi(true);
-    EXPECT_EQ(offers, 1);
-
     adapter.setInDepthEnabledFromUi(false);
-    EXPECT_FALSE(adapter.inDepthEnabled());
-    EXPECT_EQ(offers, 1);
+    EXPECT_EQ(requested.count(), 1);
 
-    // Elevated: the traces start on the spot and there is nothing to offer.
-    adapter.setElevated(true);
+    adapter.setInDepthEnabled(false);
+    adapter.setPrivilegedDiagnosticsState(PrivilegedDiagnosticsState::Stopping);
     adapter.setInDepthEnabledFromUi(true);
-    EXPECT_TRUE(adapter.inDepthEnabled());
-    EXPECT_EQ(offers, 1);
-}
+    EXPECT_EQ(requested.count(), 1);
 
+    adapter.setPrivilegedDiagnosticsState(PrivilegedDiagnosticsState::Idle);
+    adapter.setInDepthEnabledFromUi(true);
+    EXPECT_EQ(requested.count(), 2);
+    EXPECT_TRUE(requested.last());
+}
 TEST(DiagnosticsAdapterTest, InDepthCanBeViewedWhileRecording) {
     EnsureApplication();
     DiagnosticsAdapter adapter;
@@ -663,6 +762,7 @@ TEST(DiagnosticsAdapterTest, SparklineSeriesAreCappedAndResetPerSession) {
     EnsureApplication();
     DiagnosticsAdapter adapter;
     adapter.setDiagnosticConfig(MakeConfig());
+    adapter.setTrendPlotsVisible(true);
 
     exosnap::engine::RecordingDiagnosticsSnapshot snapshot =
         visual::MakeDiagnosticsLiveSnapshot(QStringLiteral("healthy"));
@@ -677,6 +777,30 @@ TEST(DiagnosticsAdapterTest, SparklineSeriesAreCappedAndResetPerSession) {
     adapter.applyLiveDiagnostics(snapshot);
     adapter.refreshForTest();
     EXPECT_EQ(SeriesOf(adapter, QStringLiteral("framePacing")).size(), 1);
+}
+
+TEST(DiagnosticsAdapterTest, HiddenTrendsPreserveSessionTimingWithoutCollectingPlotSamples) {
+    EnsureApplication();
+    DiagnosticsAdapter adapter;
+    adapter.setDiagnosticConfig(MakeConfig());
+
+    auto snapshot = visual::MakeDiagnosticsLiveSnapshot(QStringLiteral("healthy"));
+    snapshot.video_encoder.timing_availability = exosnap::engine::MetricAvailability::Available;
+    snapshot.video_encoder.p99_ms = 8.75;
+    adapter.applyLiveDiagnostics(snapshot);
+    adapter.refreshForTest();
+    EXPECT_TRUE(SeriesOf(adapter, QStringLiteral("encoder")).isEmpty());
+
+    adapter.setTrendPlotsVisible(true);
+    snapshot.video_encoder.p99_ms = 2.0;
+    adapter.applyLiveDiagnostics(snapshot);
+    adapter.refreshForTest();
+    EXPECT_EQ(SeriesOf(adapter, QStringLiteral("encoder")).size(), 1);
+    const auto tile = TileWithKey(adapter.liveTiles(), QStringLiteral("encoder"));
+    EXPECT_TRUE(tile.value(QStringLiteral("sessionDetail")).toString().contains(QStringLiteral("8.75")));
+
+    adapter.setTrendPlotsVisible(false);
+    EXPECT_TRUE(SeriesOf(adapter, QStringLiteral("encoder")).isEmpty());
 }
 
 TEST(DiagnosticsAdapterTest, LiveTilesCarryTheTintOfTheCheckThatOwnsTheValue) {
@@ -1120,6 +1244,31 @@ class ModelChangeCounter {
     std::vector<int> changed_rows_;
 };
 
+TEST(DiagnosticsAdapterResources, CoalescesValuesAndPreservesClipCountersAcrossMeterUpdates) {
+    EnsureApplication();
+    DiagnosticsAdapter adapter;
+    SignalCounter changed(&adapter, &DiagnosticsAdapter::audioResourcesChanged);
+    const QVariantList jobs{QVariantMap{
+        {QStringLiteral("identity"), QStringLiteral("opaque-job")},
+        {QStringLiteral("metrics"), QVariantList{QVariantMap{{QStringLiteral("label"), QStringLiteral("Reserve")},
+                                                             {QStringLiteral("value"), QStringLiteral("456")},
+                                                             {QStringLiteral("available"), true}}}}}};
+    adapter.setClipResources(jobs);
+    EXPECT_EQ(changed.count(), 1);
+    adapter.setClipResources(jobs);
+    EXPECT_EQ(changed.count(), 1);
+    const QVariantMap audio{{QStringLiteral("physical"),
+                             QVariantList{QVariantMap{{QStringLiteral("identity"), QStringLiteral("opaque-clock")}}}}};
+    adapter.setAudioResources(audio);
+    EXPECT_EQ(changed.count(), 2);
+    EXPECT_EQ(adapter.audioResources().value("clipJobs").toList(), jobs);
+    adapter.setAudioResources(audio);
+    EXPECT_EQ(changed.count(), 2);
+    adapter.setClipResources({});
+    EXPECT_EQ(changed.count(), 3);
+    EXPECT_TRUE(adapter.audioResources().value("clipJobs").toList().isEmpty());
+    EXPECT_EQ(adapter.audioResources().value("physical"), audio.value("physical"));
+}
 } // namespace
 
 TEST(DiagnosticIssueModelTest, IdenticalCardsChangeNothingAtAll) {

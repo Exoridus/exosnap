@@ -1,8 +1,15 @@
 #include "SettingsAdapter.h"
+
+#include <QClipboard>
+#include <QCoreApplication>
+#include <QGuiApplication>
 #include <capability/option_query.h>
+#include <update/distribution_context.h>
 
 #include "QuickThemeTokens.h"
+#include "i18n/Language.h"
 #include "models/FilenameBuilder.h"
+#include "models/HexColor.h"
 #include "models/OutputPathPolicy.h"
 #include "models/OutputPathValidator.h"
 #include "ui/CodecLabels.h"
@@ -20,6 +27,7 @@
 #include <array>
 #include <cmath>
 #include <ctime>
+#include <set>
 
 namespace exosnap::quick {
 namespace {
@@ -52,8 +60,44 @@ QVariant makeOption(const QString& value, const QString& label) {
     return entry;
 }
 
+QString webcamControlLabel(WebcamControl control) {
+    switch (control) {
+    case WebcamControl::Brightness:
+        return QCoreApplication::translate("SettingsAdapter", "Brightness");
+    case WebcamControl::Contrast:
+        return QCoreApplication::translate("SettingsAdapter", "Contrast");
+    case WebcamControl::Hue:
+        return QCoreApplication::translate("SettingsAdapter", "Hue");
+    case WebcamControl::Saturation:
+        return QCoreApplication::translate("SettingsAdapter", "Saturation");
+    case WebcamControl::Sharpness:
+        return QCoreApplication::translate("SettingsAdapter", "Sharpness");
+    case WebcamControl::Gamma:
+        return QCoreApplication::translate("SettingsAdapter", "Gamma");
+    case WebcamControl::WhiteBalance:
+        return QCoreApplication::translate("SettingsAdapter", "White balance");
+    case WebcamControl::BacklightCompensation:
+        return QCoreApplication::translate("SettingsAdapter", "Backlight compensation");
+    case WebcamControl::Gain:
+        return QCoreApplication::translate("SettingsAdapter", "Gain");
+    case WebcamControl::PowerLineFrequency:
+        return QCoreApplication::translate("SettingsAdapter", "Anti-flicker");
+    case WebcamControl::Exposure:
+        return QCoreApplication::translate("SettingsAdapter", "Exposure");
+    case WebcamControl::Focus:
+        return QCoreApplication::translate("SettingsAdapter", "Focus");
+    case WebcamControl::Zoom:
+        return QCoreApplication::translate("SettingsAdapter", "Zoom");
+    case WebcamControl::Pan:
+        return QCoreApplication::translate("SettingsAdapter", "Pan");
+    case WebcamControl::Tilt:
+        return QCoreApplication::translate("SettingsAdapter", "Tilt");
+    }
+    return {};
+}
+
 QString fromAnnotation(const capability::SupportAnnotation& annotation) {
-    return QString::fromStdString(annotation.reason);
+    return QCoreApplication::translate("Capabilities", annotation.reason.c_str());
 }
 
 // Physical device name plus the backend this build would run on it. The name
@@ -109,8 +153,17 @@ bool isSysKind(exosnap::engine::AudioSourceKind kind) noexcept {
 } // namespace
 
 SettingsAdapter::SettingsAdapter(QObject* parent) : QObject(parent) {
+    next_config_ = config_;
     rebuildOptions();
     rebuildDerivedText();
+}
+
+void SettingsAdapter::clearMediaCaches() {
+    emit clearMediaCachesRequested();
+}
+
+void SettingsAdapter::completeMediaCacheClear() {
+    emit mediaCachesCleared();
 }
 
 void SettingsAdapter::setOutputFolderValidator(OutputFolderValidator validator) {
@@ -143,8 +196,10 @@ void SettingsAdapter::requestOutputValidation(OutputValidationTrigger trigger) {
 }
 
 void SettingsAdapter::applyOutputFolderValidation(FolderValidationResult result) {
-    const QString message =
-        result == FolderValidationResult::Ok ? QString() : fromWide(FolderValidationMessage(result));
+    const QString message = result == FolderValidationResult::Ok
+                                ? QString()
+                                : QCoreApplication::translate(
+                                      "OutputSettings", fromWide(FolderValidationMessage(result)).toUtf8().constData());
     if (folder_validation_ == message) {
         return;
     }
@@ -160,8 +215,582 @@ void SettingsAdapter::requestSettingsFocus(FocusTarget target) {
 // Composition-root seams
 // ---------------------------------------------------------------------------
 
+std::optional<std::pair<engine::VisualSourceId, engine::SceneItemId>>
+SettingsAdapter::editableVisualTarget(const QString& source, const QString& item, const QString& edit_revision,
+                                      bool record) const {
+    const auto& config = visualConfig(record);
+    if (!visual_registry_ || config.visual_read_only || (record && !record_visual_editing_allowed_))
+        return std::nullopt;
+    if (record != edit_revision.startsWith(QStringLiteral("record:")))
+        return std::nullopt;
+    const auto id = engine::FromUuid<engine::VisualSourceId>(source.toStdString());
+    const auto item_id = engine::FromUuid<engine::SceneItemId>(item.toStdString());
+    bool ok = false;
+    const auto revision = (record ? edit_revision.mid(7) : edit_revision).toULongLong(&ok);
+    if (!id || !item_id || !ok || revision == 0 || revision != (record ? record_edit_revision_ : visual_edit_revision_))
+        return std::nullopt;
+    const auto [address, selected_item] = visualTarget(*id, record);
+    if (address.source != *id || *item_id != selected_item)
+        return std::nullopt;
+    const auto row = std::find_if(config.visual_scene.sources.begin(), config.visual_scene.sources.end(),
+                                  [&](const auto& entry) { return entry.id == *id; });
+    const auto placement = std::find_if(config.visual_scene.items.begin(), config.visual_scene.items.end(),
+                                        [&](const auto& entry) { return entry.id == *item_id && entry.source == *id; });
+    if (row == config.visual_scene.sources.end() || placement == config.visual_scene.items.end())
+        return std::nullopt;
+    const auto* type = visual_registry_->FindVisualSource(row->type_id);
+    if (!type || row->settings_version != type->settings_version)
+        return std::nullopt;
+    return std::pair{*id, *item_id};
+}
+
+bool SettingsAdapter::commitVisualScene(VisualSceneConfig scene, bool live, bool record) {
+    if (record && active_config_) {
+        if (!visual_registry_ || active_config_->visual_read_only || !live)
+            return false;
+        auto validated = ValidateVisualScene(scene, *visual_registry_);
+        if (!validated.succeeded())
+            return false;
+        auto candidate = *active_config_;
+        candidate.visual_scene = std::move(*validated.value());
+        if (!NormalizedConfigEquals(*active_config_, candidate)) {
+            *active_config_ = std::move(candidate);
+            if (!editing_next_recording_) {
+                advanceVisualEditRevision();
+                config_ = *active_config_;
+            }
+            emit configChanged();
+            emit activeVisualSceneEdited();
+        }
+        return true;
+    }
+    if (!visual_registry_ || config_.visual_read_only || (controlsLocked() && (!live || !active_config_)))
+        return false;
+    auto validated = ValidateVisualScene(scene, *visual_registry_);
+    if (!validated.succeeded())
+        return false;
+    auto candidate = config_;
+    candidate.visual_scene = std::move(*validated.value());
+    if (!NormalizedConfigEquals(config_, candidate)) {
+        if (controlsLocked()) {
+            advanceVisualEditRevision();
+            active_config_->visual_scene = candidate.visual_scene;
+            config_ = std::move(candidate);
+            rebuildOptions();
+            emit optionsChanged();
+            emit configChanged();
+            emit activeVisualSceneEdited();
+        } else {
+            config_ = std::move(candidate);
+            applyConfigEdit();
+        }
+    }
+    return true;
+}
+
+void SettingsAdapter::setRecordVisualEditingAllowed(bool allowed) {
+    if (record_visual_editing_allowed_ == allowed)
+        return;
+    record_visual_editing_allowed_ = allowed;
+    advanceRecordEditRevision();
+    emit configChanged();
+}
+
+void SettingsAdapter::setRecordGamepadTarget(engine::VisualAddress address, engine::SceneItemId item) {
+    if (record_gamepad_address_ == address && record_gamepad_item_ == item)
+        return;
+    advanceRecordEditRevision();
+    record_gamepad_address_ = address;
+    record_gamepad_item_ = item;
+    emit configChanged();
+}
+
+void SettingsAdapter::setRecordWebcamTarget(engine::VisualAddress address, engine::SceneItemId item) {
+    if (record_webcam_address_ == address && record_webcam_item_ == item)
+        return;
+    advanceRecordEditRevision();
+    record_webcam_address_ = address;
+    record_webcam_item_ = item;
+    emit configChanged();
+}
+
+std::pair<engine::VisualAddress, engine::SceneItemId> SettingsAdapter::visualTarget(engine::VisualSourceId source,
+                                                                                    bool record) const {
+    if (record)
+        return source == record_webcam_address_.source ? std::pair{record_webcam_address_, record_webcam_item_}
+                                                       : std::pair{record_gamepad_address_, record_gamepad_item_};
+    return source == webcam_address_.source ? std::pair{webcam_address_, webcam_item_}
+                                            : std::pair{gamepad_address_, gamepad_item_};
+}
+
+bool SettingsAdapter::setRecordGamepadOutputVisible(const QString& source, const QString& item, const QString& token,
+                                                    bool visible) {
+    const auto target = editableVisualTarget(source, item, token, true);
+    if (!target)
+        return false;
+    const auto& current = visualConfig(true).visual_scene;
+    auto desired = ProjectSceneGamepad(current, target->first, target->second);
+    if (!desired.succeeded())
+        return false;
+    desired.value()->output_visible = visible;
+    auto edited = EditSceneGamepad(current, target->first, target->second, *desired.value(), *visual_registry_);
+    return edited.succeeded() && commitVisualScene(std::move(*edited.value()), true, true);
+}
+
+bool SettingsAdapter::setRecordGamepadPlacement(const QString& source, const QString& item, const QString& token,
+                                                QRectF placement) {
+    const auto target = editableVisualTarget(source, item, token, true);
+    if (!target || !std::isfinite(placement.x()) || !std::isfinite(placement.y()) ||
+        !std::isfinite(placement.width()) || !std::isfinite(placement.height()) || placement.x() < 0 ||
+        placement.y() < 0 || placement.width() <= 0 || placement.height() <= 0 || placement.right() > 1 ||
+        placement.bottom() > 1)
+        return false;
+    const auto& current = visualConfig(true).visual_scene;
+    auto desired = ProjectSceneGamepad(current, target->first, target->second);
+    if (!desired.succeeded())
+        return false;
+    desired.value()->x = static_cast<float>(placement.x());
+    desired.value()->y = static_cast<float>(placement.y());
+    desired.value()->width = static_cast<float>(placement.width());
+    desired.value()->height = static_cast<float>(placement.height());
+    auto edited = EditSceneGamepad(current, target->first, target->second, *desired.value(), *visual_registry_);
+    return edited.succeeded() && commitVisualScene(std::move(*edited.value()), true, true);
+}
+
+bool SettingsAdapter::setVisualEnabled(const QString& source, const QString& item, const QString& edit_revision,
+                                       bool enabled, bool record) {
+    const auto& config = visualConfig(record);
+    if (enabled && item.isEmpty()) {
+        const auto restored = restoreVisualItem(source, edit_revision, record);
+        return restored && commitVisualScene(*restored, true, record);
+    }
+    const auto target = editableVisualTarget(source, item, edit_revision, record);
+    if (!target)
+        return false;
+    auto scene = config.visual_scene;
+    const auto row = std::find_if(scene.sources.begin(), scene.sources.end(),
+                                  [&](const auto& entry) { return entry.id == target->first; });
+    row->enabled = enabled;
+    return commitVisualScene(std::move(scene), true, record);
+}
+
+std::optional<VisualSceneConfig> SettingsAdapter::restoreVisualItem(const QString& source, const QString& edit_revision,
+                                                                    bool record) const {
+    const auto& config = visualConfig(record);
+    if (!visual_registry_ || config.visual_read_only || (record && !record_visual_editing_allowed_) ||
+        record != edit_revision.startsWith(QStringLiteral("record:")))
+        return std::nullopt;
+    bool ok = false;
+    const auto revision = (record ? edit_revision.mid(7) : edit_revision).toULongLong(&ok);
+    const auto id = engine::FromUuid<engine::VisualSourceId>(source.toStdString());
+    if (!id || !ok || revision == 0 || revision != (record ? record_edit_revision_ : visual_edit_revision_))
+        return std::nullopt;
+    const auto [address, selected_item] = visualTarget(*id, record);
+    const auto row = std::find_if(config.visual_scene.sources.begin(), config.visual_scene.sources.end(),
+                                  [&](const auto& entry) { return entry.id == *id; });
+    if (address.source != *id || selected_item != engine::SceneItemId{} || row == config.visual_scene.sources.end())
+        return std::nullopt;
+    engine::Outcome<VisualSceneConfig> restored = engine::EngineError{.context = "Visual source cannot be restored"};
+    if (row->type_id == "org.exosnap.webcam/camera") {
+        auto desired = ProjectSceneWebcam(config.visual_scene, *id, {});
+        if (desired.succeeded()) {
+            desired.value()->enabled = true;
+            restored = EditSceneWebcam(config.visual_scene, *id, {}, *desired.value(), *visual_registry_);
+        }
+    } else if (row->type_id == "org.exosnap.gamepad/controller") {
+        auto desired = ProjectSceneGamepad(config.visual_scene, *id, {});
+        if (desired.succeeded()) {
+            desired.value()->enabled = true;
+            restored = EditSceneGamepad(config.visual_scene, *id, {}, *desired.value(), *visual_registry_);
+        }
+    }
+    if (!restored.succeeded())
+        return std::nullopt;
+    return std::move(*restored.value());
+}
+
+QVariantList SettingsAdapter::sceneItemMenuEntries(const QString& source_id, const QString& item_id) const {
+    const auto id = engine::FromUuid<engine::VisualSourceId>(source_id.toStdString());
+    const auto item = engine::FromUuid<engine::SceneItemId>(item_id.toStdString());
+    if (!id || !item || !visual_registry_ || visualTarget(*id, true).second != *item)
+        return {};
+    const auto& scene = visualConfig(true).visual_scene;
+    const auto source =
+        std::find_if(scene.sources.begin(), scene.sources.end(), [&](const auto& row) { return row.id == *id; });
+    const auto* type = source == scene.sources.end() ? nullptr : visual_registry_->FindVisualSource(source->type_id);
+    if (!type)
+        return {};
+    QVariantList entries;
+    for (const auto& value : visualSettingsRows(source_id, true)) {
+        auto row = value.toMap();
+        const auto action_id = row.value(QStringLiteral("action")).toString().toStdString();
+        const auto action = std::find_if(type->actions.begin(), type->actions.end(),
+                                         [&](const auto& candidate) { return candidate.id == action_id; });
+        if (action == type->actions.end() || !action->node_menu || row.value(QStringLiteral("itemId")) != item_id)
+            continue;
+        if (row.value(QStringLiteral("kind")) == QStringLiteral("select")) {
+            const auto current = row.value(QStringLiteral("value")).toString();
+            const auto choices = row.value(QStringLiteral("choices")).toList();
+            const auto selected = std::ranges::find_if(choices, [&](const QVariant& choice) {
+                return choice.toMap().value(QStringLiteral("value")).toString() == current;
+            });
+            const QString value_label =
+                selected == choices.end() ? current : selected->toMap().value(QStringLiteral("label")).toString();
+            auto bounded = choices.mid(0, static_cast<qsizetype>(kMaxNodeMenuChoices));
+            if (selected != choices.end() && selected - choices.begin() >= bounded.size())
+                bounded.back() = *selected;
+            row.insert(QStringLiteral("choices"), bounded);
+            row.insert(QStringLiteral("valueLabel"), value_label);
+        }
+        entries.append(row);
+        if (entries.size() == static_cast<qsizetype>(kMaxNodeMenuActions))
+            break;
+    }
+    return entries;
+}
+
+bool SettingsAdapter::applySceneItemCommand(const QString& source, const QString& item, const QString& runtime,
+                                            const QString& edit_revision, const QString& command) {
+    const auto target = editableVisualTarget(source, item, edit_revision, true);
+    if (!target || runtime != QString::number(visualTarget(target->first, true).first.runtime.value))
+        return false;
+    const auto& scene = visualConfig(true).visual_scene;
+    engine::Outcome<VisualSceneConfig> edited = engine::EngineError{.context = "Unknown scene item command"};
+    if (command == QStringLiteral("front") || command == QStringLiteral("back"))
+        edited = MoveSceneItemToEdge(scene, target->first, target->second,
+                                     command == QStringLiteral("front") ? SceneItemStackEdge::Front
+                                                                        : SceneItemStackEdge::Back,
+                                     *visual_registry_);
+    else if (command == QStringLiteral("hide") || command == QStringLiteral("show"))
+        edited = SetSceneItemOutputVisible(scene, target->first, target->second, command == QStringLiteral("show"),
+                                           *visual_registry_);
+    else if (command == QStringLiteral("remove"))
+        edited = RemoveSceneItem(scene, target->first, target->second, *visual_registry_);
+    return edited.succeeded() && commitVisualScene(std::move(*edited.value()), true, true);
+}
+
+bool SettingsAdapter::setVisualOpacity(const QString& source, const QString& item, const QString& edit_revision,
+                                       double opacity, bool record) {
+    const auto& config = visualConfig(record);
+    const auto target = editableVisualTarget(source, item, edit_revision, record);
+    if (!target || !std::isfinite(opacity) || opacity < 0 || opacity > 1)
+        return false;
+    auto scene = config.visual_scene;
+    const auto row = std::find_if(scene.items.begin(), scene.items.end(),
+                                  [&](const auto& entry) { return entry.id == target->second; });
+    row->properties.opacity = static_cast<float>(opacity);
+    return commitVisualScene(std::move(scene), true, record);
+}
+
+QVariantMap SettingsAdapter::visualSourceState(const QString& source_id, bool record) const {
+    const auto& config = visualConfig(record);
+    const auto id = engine::FromUuid<engine::VisualSourceId>(source_id.toStdString());
+    if (!id || !visual_registry_)
+        return {};
+    const auto [address, selected_item] = visualTarget(*id, record);
+    const auto source = std::find_if(config.visual_scene.sources.begin(), config.visual_scene.sources.end(),
+                                     [&](const auto& entry) { return entry.id == *id; });
+    const auto item = std::find_if(config.visual_scene.items.begin(), config.visual_scene.items.end(),
+                                   [&](const auto& entry) { return entry.id == selected_item && entry.source == *id; });
+    if (address.source != *id || source == config.visual_scene.sources.end())
+        return {};
+    const auto* type = visual_registry_->FindVisualSource(source->type_id);
+    const bool editable = (!record || record_visual_editing_allowed_) && !config.visual_read_only && type &&
+                          type->settings_version == source->settings_version &&
+                          (record ? record_edit_revision_ : visual_edit_revision_) != 0;
+    // A source whose last item was removed reports no item; enabling it restores one.
+    if (item == config.visual_scene.items.end())
+        return {{QStringLiteral("sourceId"), source_id},
+                {QStringLiteral("itemId"), QString()},
+                {QStringLiteral("runtime"), QString::number(address.runtime.value)},
+                {QStringLiteral("editRevision"), visualEditToken(record)},
+                {QStringLiteral("enabled"), false},
+                {QStringLiteral("editable"), editable && selected_item == engine::SceneItemId{}}};
+    const auto stack = SceneItemStackIndex(config.visual_scene, selected_item).value_or(0);
+    return {{QStringLiteral("sourceId"), source_id},
+            {QStringLiteral("itemId"), QString::fromStdString(engine::ToUuid(selected_item))},
+            {QStringLiteral("runtime"), QString::number(address.runtime.value)},
+            {QStringLiteral("editRevision"), visualEditToken(record)},
+            {QStringLiteral("scope"),
+             (record ? recordingActive() : controlsLocked()) ? QStringLiteral("active") : QStringLiteral("editable")},
+            {QStringLiteral("enabled"), source->enabled},
+            {QStringLiteral("editable"), editable},
+            {QStringLiteral("opacity"), item->properties.opacity},
+            {QStringLiteral("placement"), QRectF(item->properties.placement.x, item->properties.placement.y,
+                                                 item->properties.placement.w, item->properties.placement.h)},
+            {QStringLiteral("outputVisible"), item->properties.output_visible},
+            {QStringLiteral("stackIndex"), static_cast<int>(stack)},
+            {QStringLiteral("canBringToFront"), stack + 1 < config.visual_scene.items.size()},
+            {QStringLiteral("canSendToBack"), stack > 0}};
+}
+void SettingsAdapter::setVisualRegistry(const CapabilityRegistry* registry) {
+    advanceRecordEditRevision();
+    advanceVisualEditRevision();
+    visual_registry_ = registry && registry->IsSealed() ? registry : nullptr;
+    emit configChanged();
+}
+
+void SettingsAdapter::refreshVisualOptions() {
+    advanceVisualEditRevision();
+    emit optionsChanged();
+}
+
+void SettingsAdapter::setVisualTargets(engine::VisualAddress webcam, engine::SceneItemId webcam_item,
+                                       engine::VisualAddress gamepad, engine::SceneItemId gamepad_item) {
+    advanceVisualEditRevision();
+    if (webcam_address_ != webcam)
+        webcam_source_status_.reset();
+    webcam_address_ = webcam;
+    webcam_item_ = webcam_item;
+    gamepad_address_ = gamepad;
+    gamepad_item_ = gamepad_item;
+    rebuildOptions();
+    emit optionsChanged();
+    emit configChanged();
+}
+
+WebcamSettings SettingsAdapter::webcamSettings() const {
+    auto projected = ProjectSceneWebcam(config_.visual_scene, webcam_address_.source, webcam_item_);
+    return projected.succeeded() ? std::move(*projected.value()) : WebcamSettings{};
+}
+
+void SettingsAdapter::commitWebcamEdit(const WebcamSettings& settings) {
+    if (controlsLocked() || !visual_registry_ || config_.visual_read_only)
+        return;
+    auto edited =
+        EditSceneWebcam(config_.visual_scene, webcam_address_.source, webcam_item_, settings, *visual_registry_);
+    if (!edited.succeeded())
+        return;
+    auto candidate = config_;
+    candidate.visual_scene = std::move(*edited.value());
+    if (NormalizedConfigEquals(config_, candidate))
+        return;
+    config_ = std::move(candidate);
+    applyConfigEdit();
+}
+
+QVariantList SettingsAdapter::visualSettingsRows(const QString& source_id, bool record) const {
+    const auto& config = visualConfig(record);
+    QVariantList rows;
+    if (!visual_registry_)
+        return rows;
+    const auto id = engine::FromUuid<engine::VisualSourceId>(source_id.toStdString());
+    if (!id)
+        return rows;
+    const auto source = std::find_if(config.visual_scene.sources.begin(), config.visual_scene.sources.end(),
+                                     [&](const auto& row) { return row.id == *id; });
+    if (source == config.visual_scene.sources.end())
+        return rows;
+    const auto* type = visual_registry_->FindVisualSource(source->type_id);
+    if (!type || type->settings_version != source->settings_version)
+        return rows;
+    const auto [address, item_id] = visualTarget(*id, record);
+    if (address.source != *id || (record ? record_edit_revision_ : visual_edit_revision_) == 0)
+        return rows;
+    for (const auto& field : type->settings.fields) {
+        const auto action = std::find_if(type->actions.begin(), type->actions.end(), [&](const auto& entry) {
+            return entry.operation == ActionOperation::SelectProperty && entry.property_path == field.path;
+        });
+        if (action == type->actions.end())
+            continue;
+        const auto options = std::find_if(type->options.begin(), type->options.end(),
+                                          [&](const auto& entry) { return entry.id == field.options_id; });
+        if (options == type->options.end() || !options->snapshot)
+            continue;
+        QVariantList choices;
+        for (const auto& choice : options->snapshot(*source).choices) {
+            choices.append(QVariantMap{
+                {QStringLiteral("value"), QString::fromStdString(choice.id)},
+                {QStringLiteral("label"),
+                 QCoreApplication::translate(choice.label.context.c_str(), choice.label.source_text.c_str())},
+                {QStringLiteral("selectable"), choice.selectable},
+                {QStringLiteral("reason"),
+                 choice.reason
+                     ? QCoreApplication::translate(choice.reason->context.c_str(), choice.reason->source_text.c_str())
+                     : QString{}}});
+        }
+        auto value = source->settings[field.path].value<std::string>();
+        if (const auto session = session_choices_.find({*id, field.path}); session != session_choices_.end())
+            value = session->second;
+        const auto* fallback = std::get_if<std::string>(&field.default_value);
+        rows.append(QVariantMap{
+            {QStringLiteral("sourceId"), source_id},
+            {QStringLiteral("itemId"), QString::fromStdString(engine::ToUuid(item_id))},
+            {QStringLiteral("runtime"), QString::number(address.runtime.value)},
+            {QStringLiteral("editRevision"), visualEditToken(record)},
+            {QStringLiteral("scope"),
+             (record ? recordingActive() : controlsLocked()) ? QStringLiteral("active") : QStringLiteral("editable")},
+            {QStringLiteral("kind"), QStringLiteral("select")},
+            {QStringLiteral("path"), QString::fromStdString(field.path)},
+            {QStringLiteral("label"),
+             QCoreApplication::translate(field.label.context.c_str(), field.label.source_text.c_str())},
+            {QStringLiteral("action"), QString::fromStdString(action->id)},
+            {QStringLiteral("value"), QString::fromStdString(value.value_or(fallback ? *fallback : std::string{}))},
+            {QStringLiteral("choices"), choices},
+            {QStringLiteral("enabled"),
+             (!record || record_visual_editing_allowed_) && !config.visual_read_only &&
+                 (!(record ? recordingActive() : controlsLocked()) || field.change == ChangePolicy::Live)}});
+    }
+    for (const auto& action : type->actions) {
+        if (action.operation == ActionOperation::SelectProperty)
+            continue;
+        rows.append(
+            QVariantMap{{QStringLiteral("kind"), QStringLiteral("action")},
+                        {QStringLiteral("sourceId"), source_id},
+                        {QStringLiteral("itemId"), QString::fromStdString(engine::ToUuid(item_id))},
+                        {QStringLiteral("runtime"), QString::number(address.runtime.value)},
+                        {QStringLiteral("label"),
+                         QCoreApplication::translate(action.label.context.c_str(), action.label.source_text.c_str())},
+                        {QStringLiteral("action"), QString::fromStdString(action.id)},
+                        {QStringLiteral("enabled"), (!record || record_visual_editing_allowed_) &&
+                                                        !config.visual_read_only && address.runtime.value != 0}});
+    }
+    return rows;
+}
+
+bool SettingsAdapter::selectVisualSetting(const QString& source_id, const QString& item_id,
+                                          const QString& edit_revision, const QString& action_id,
+                                          const QString& choice_id, bool record) {
+    const auto& config = visualConfig(record);
+    const auto target = editableVisualTarget(source_id, item_id, edit_revision, record);
+    if (!target)
+        return false;
+    const auto source = std::find_if(config.visual_scene.sources.begin(), config.visual_scene.sources.end(),
+                                     [&](const auto& row) { return row.id == target->first; });
+    const auto* type = visual_registry_->FindVisualSource(source->type_id);
+    const auto action = std::find_if(type->actions.begin(), type->actions.end(), [&](const auto& row) {
+        return row.id == action_id.toStdString() && row.operation == ActionOperation::SelectProperty;
+    });
+    if (action == type->actions.end())
+        return false;
+    const auto field = std::find_if(type->settings.fields.begin(), type->settings.fields.end(),
+                                    [&](const auto& row) { return row.path == action->property_path; });
+    if (field == type->settings.fields.end() || field->control != ControlKind::Select ||
+        ((record ? recordingActive() : controlsLocked()) && field->change != ChangePolicy::Live))
+        return false;
+    const auto options = std::find_if(type->options.begin(), type->options.end(),
+                                      [&](const auto& row) { return row.id == action->options_id; });
+    if (options == type->options.end() || !options->snapshot)
+        return false;
+    const auto snapshot = options->snapshot(*source);
+    std::set<std::string> seen;
+    bool selectable = false;
+    bool session_only = false;
+    for (const auto& choice : snapshot.choices) {
+        if (!seen.insert(choice.id).second)
+            return false;
+        if (choice.id == choice_id.toStdString()) {
+            selectable = choice.selectable;
+            session_only = choice.session_only;
+        }
+    }
+    if (!selectable)
+        return false;
+    const auto session_key = std::pair{target->first, field->path};
+    if (session_only) {
+        session_choices_[session_key] = choice_id.toStdString();
+        emit visualSessionChoiceChanged(source_id, QString::fromStdString(field->path), choice_id);
+        emit optionsChanged();
+        return true;
+    }
+    // A saved choice ends the session selection only once it is committed, so a rejected
+    // edit leaves the runtime selection that is still displayed.
+    const auto end_session = [&](bool committed) {
+        if (committed && session_choices_.erase(session_key) != 0) {
+            emit visualSessionChoiceChanged(source_id, QString::fromStdString(field->path), QString());
+            emit optionsChanged();
+        }
+        return committed;
+    };
+    const auto current = source->settings[field->path].value<std::string>();
+    const auto* fallback = std::get_if<std::string>(&field->default_value);
+    if (current.value_or(fallback ? *fallback : std::string{}) == choice_id.toStdString())
+        return end_session(ValidateVisualScene(config.visual_scene, *visual_registry_).succeeded());
+    if (source->type_id == "org.exosnap.webcam/camera" && action->property_path == "device_id") {
+        auto projected = ProjectSceneWebcam(config.visual_scene, target->first, target->second);
+        if (!projected.succeeded())
+            return false;
+        auto desired = std::move(*projected.value());
+        if (desired.device_id != choice_id.toStdString()) {
+            desired.device_id = choice_id.toStdString();
+            desired.controls.clear();
+        }
+        auto scene = EditSceneWebcam(config.visual_scene, target->first, target->second, desired, *visual_registry_);
+        return end_session(scene.succeeded() && commitVisualScene(std::move(*scene.value()), false, record));
+    }
+    auto scene = config.visual_scene;
+    auto& edited = *std::find_if(scene.sources.begin(), scene.sources.end(),
+                                 [&](const auto& row) { return row.id == target->first; });
+    edited.settings.insert_or_assign(action->property_path, choice_id.toStdString());
+    return end_session(commitVisualScene(std::move(scene), field->change == ChangePolicy::Live, record));
+}
+bool SettingsAdapter::dispatchVisualAction(const QString& source_id, const QString& item_id, const QString& runtime,
+                                           const QString& action_id, bool record, const QString& choice) {
+    const auto& config = visualConfig(record);
+    if (!visual_registry_ || config.visual_read_only || (record && !record_visual_editing_allowed_))
+        return false;
+    const auto id = engine::FromUuid<engine::VisualSourceId>(source_id.toStdString());
+    const auto item = engine::FromUuid<engine::SceneItemId>(item_id.toStdString());
+    bool runtime_ok = false;
+    const auto generation = runtime.toULongLong(&runtime_ok);
+    if (!id || !item || !runtime_ok)
+        return false;
+    const auto [address, selected_item] = visualTarget(*id, record);
+    if (address.source != *id || selected_item != *item)
+        return false;
+    const auto source = std::find_if(config.visual_scene.sources.begin(), config.visual_scene.sources.end(),
+                                     [&](const auto& row) { return row.id == *id; });
+    const auto scene_item = std::find_if(config.visual_scene.items.begin(), config.visual_scene.items.end(),
+                                         [&](const auto& row) { return row.id == *item && row.source == *id; });
+    if (source == config.visual_scene.sources.end() || scene_item == config.visual_scene.items.end())
+        return false;
+    const auto* type = visual_registry_->FindVisualSource(source->type_id);
+    if (!type || source->settings_version != type->settings_version)
+        return false;
+    const auto action = std::find_if(type->actions.begin(), type->actions.end(),
+                                     [&](const auto& row) { return row.id == action_id.toStdString(); });
+    if (action == type->actions.end())
+        return false;
+    ActionInvocation invocation{.target = {*id, engine::VisualRuntimeGeneration{generation}},
+                                .request = engine::NewId<engine::CommandId>(),
+                                .action_id = action_id.toStdString(),
+                                .item = *item};
+    if (action->operation == ActionOperation::SelectProperty)
+        invocation.choice_id = choice.toStdString();
+    else if (!choice.isNull())
+        return false;
+    if (!ValidateVisualAction(invocation, *type, *source, address).succeeded())
+        return false;
+    if (action->operation == ActionOperation::OpenDetails) {
+        emit visualDetailsRequested(address, *item);
+        return true;
+    }
+    if (action->operation == ActionOperation::Retry) {
+        emit visualRetryRequested(invocation, record);
+        return true;
+    }
+    return selectVisualSetting(source_id, item_id, visualEditToken(record), action_id, choice, record);
+}
 void SettingsAdapter::setConfig(RecordingPresetConfig config) {
-    config_ = SanitizePresetConfig(std::move(config));
+    if (!active_config_ && !NormalizedConfigEquals(config_, config))
+        advanceRecordEditRevision();
+    advanceVisualEditRevision();
+    next_config_ = SanitizePresetConfig(std::move(config));
+    config_ = controlsLocked() && active_config_ ? *active_config_ : next_config_;
+    // A session selection belongs to one source. It ends when that source leaves the scene,
+    // for example on a preset switch, and is not revived if the source returns later.
+    for (auto session = session_choices_.begin(); session != session_choices_.end();) {
+        const auto& sources = config_.visual_scene.sources;
+        if (std::any_of(sources.begin(), sources.end(),
+                        [&](const auto& row) { return row.id == session->first.first; })) {
+            ++session;
+            continue;
+        }
+        const auto source = QString::fromStdString(engine::ToUuid(session->first.first));
+        const auto path = QString::fromStdString(session->first.second);
+        session = session_choices_.erase(session);
+        emit visualSessionChoiceChanged(source, path, QString());
+    }
     custom_resolution_pending_ = config_.output.resolution.mode == OutputResolutionMode::Custom;
     pending_custom_width_ = config_.output.resolution.custom_width;
     pending_custom_height_ = config_.output.resolution.custom_height;
@@ -172,7 +801,7 @@ void SettingsAdapter::setConfig(RecordingPresetConfig config) {
 }
 
 const RecordingPresetConfig& SettingsAdapter::config() const noexcept {
-    return config_;
+    return controlsLocked() ? next_config_ : config_;
 }
 
 void SettingsAdapter::setCapabilities(const capability::CapabilitySet& caps) {
@@ -183,7 +812,8 @@ void SettingsAdapter::setCapabilities(const capability::CapabilitySet& caps) {
     // by the static baseline (4:4:4 on a GPU without YUV444). Re-running the
     // shared sanitizer is what corrects it -- the adapter never rewrites a
     // field itself.
-    config_ = SanitizePresetConfig(std::move(config_));
+    if (!controlsLocked())
+        config_ = SanitizePresetConfig(std::move(config_));
     rebuildOptions();
     rebuildDerivedText();
     emit optionsChanged();
@@ -292,7 +922,7 @@ void SettingsAdapter::refreshEncoderDeviceState() {
     }
 
     if (!encoder_resolution_.resolved && !encoder_resolution_.deferred_to_capture) {
-        encoder_device_hint_ = QString::fromStdString(encoder_resolution_.reason);
+        encoder_device_hint_ = QCoreApplication::translate("Capabilities", encoder_resolution_.reason.c_str());
     } else {
         encoder_device_hint_.clear();
     }
@@ -300,6 +930,9 @@ void SettingsAdapter::refreshEncoderDeviceState() {
 
 void SettingsAdapter::setAppSettings(const PersistedAppSettings& settings) {
     app_settings_ = settings;
+    app_settings_.ui_language = i18n::NormalizeLanguage(app_settings_.ui_language);
+    if (startup_language_.isEmpty())
+        startup_language_ = app_settings_.ui_language;
     app_settings_.preview_frame_rate = NormalizePreviewRate(app_settings_.preview_frame_rate);
     emit appSettingsChanged();
 }
@@ -312,8 +945,23 @@ void SettingsAdapter::setControlsLocked(bool locked) {
     if (controls_locked_ == locked) {
         return;
     }
+    advanceRecordEditRevision();
+    webcam_address_.runtime = {};
+    gamepad_address_.runtime = {};
+    advanceVisualEditRevision();
+    if (locked) {
+        next_config_ = config_;
+        active_config_ = config_;
+        active_preset_name_ = selected_preset_name_;
+    }
     controls_locked_ = locked;
+    editing_next_recording_ = false;
+    if (!locked) {
+        active_config_.reset();
+        setConfig(next_config_);
+    }
     emit controlsLockedChanged();
+    emit recordingContextChanged();
     // updateActionEnabled reads this flag but is notified by updateStatusChanged,
     // so without this the Updates card's button keeps whatever value it had when
     // the last status arrived. Startup locks the controls before the first
@@ -322,12 +970,47 @@ void SettingsAdapter::setControlsLocked(bool locked) {
     emit updateStatusChanged();
 }
 
+void SettingsAdapter::editNextRecording() {
+    if (!controls_locked_ || editing_next_recording_)
+        return;
+    webcam_address_.runtime = {};
+    gamepad_address_.runtime = {};
+    editing_next_recording_ = true;
+    setConfig(next_config_);
+    emit controlsLockedChanged();
+    emit recordingContextChanged();
+}
+
+void SettingsAdapter::showActiveRecording() {
+    if (!controls_locked_ || !editing_next_recording_)
+        return;
+    webcam_address_.runtime = {};
+    gamepad_address_.runtime = {};
+    next_config_ = config_;
+    editing_next_recording_ = false;
+    setConfig(next_config_);
+    emit controlsLockedChanged();
+    emit recordingContextChanged();
+}
+
+void SettingsAdapter::updateActiveWebcam(engine::VisualSourceId source, engine::SceneItemId item,
+                                         const WebcamSettings& settings) {
+    if (!active_config_ || !visual_registry_)
+        return;
+    auto edited = EditSceneWebcam(active_config_->visual_scene, source, item, settings, *visual_registry_);
+    if (!edited.succeeded())
+        return;
+    active_config_->visual_scene = std::move(*edited.value());
+    if (controlsLocked())
+        setConfig(next_config_);
+}
+
 void SettingsAdapter::setMaxFrameRate(int max_fps) {
     if (max_frame_rate_ == max_fps) {
         return;
     }
     max_frame_rate_ = max_fps;
-    if (max_fps > 0 && config_.video.frame_rate_num > static_cast<uint32_t>(max_fps)) {
+    if (!controlsLocked() && max_fps > 0 && config_.video.frame_rate_num > static_cast<uint32_t>(max_fps)) {
         config_.video.frame_rate_num = static_cast<uint32_t>(max_fps);
         config_.video.frame_rate_den = 1;
         emit configEdited();
@@ -338,7 +1021,36 @@ void SettingsAdapter::setMaxFrameRate(int max_fps) {
     emit configChanged();
 }
 
+void SettingsAdapter::setDefaultOutputDeviceName(const QString& name) {
+    if (default_output_device_name_ == name)
+        return;
+    default_output_device_name_ = name;
+    rebuildAudioTargetStrings();
+    emit configChanged();
+}
+
 void SettingsAdapter::setMicrophoneDevices(QVariantList devices) {
+    // An unpinned microphone records Windows' default capture device, so that
+    // is a choice of its own, first in the list and named after the device it
+    // currently resolves to. With no device at all there is no default either.
+    if (!devices.isEmpty()) {
+        QString default_name;
+        for (const QVariant& device : devices) {
+            const QVariantMap entry = device.toMap();
+            if (entry.value(QStringLiteral("isDefault")).toBool()) {
+                default_name = entry.value(QStringLiteral("label")).toString();
+                break;
+            }
+        }
+        QVariantMap system_default;
+        system_default.insert(QStringLiteral("value"), QString());
+        system_default.insert(QStringLiteral("label"), default_name.isEmpty()
+                                                           ? tr("System default")
+                                                           : tr("System default (%1)").arg(default_name));
+        system_default.insert(QStringLiteral("selectable"), true);
+        system_default.insert(QStringLiteral("reason"), QString());
+        devices.prepend(system_default);
+    }
     microphone_devices_ = std::move(devices);
     // The microphone card's own summary names the selected device and says so
     // when there is none, so it moves with this list and not only with config.
@@ -348,12 +1060,125 @@ void SettingsAdapter::setMicrophoneDevices(QVariantList devices) {
 }
 
 void SettingsAdapter::setWebcamDevices(QVariantList devices) {
+    advanceVisualEditRevision();
+    // Windows has no default camera an application can ask for. An unpinned
+    // webcam takes the first camera found, which this entry says outright
+    // instead of showing that camera as if it had been chosen.
+    if (!devices.isEmpty()) {
+        QVariantMap automatic;
+        automatic.insert(QStringLiteral("value"), QString());
+        automatic.insert(QStringLiteral("label"),
+                         tr("Automatic (%1)").arg(devices.first().toMap().value(QStringLiteral("label")).toString()));
+        automatic.insert(QStringLiteral("selectable"), true);
+        automatic.insert(QStringLiteral("reason"), QString());
+        devices.prepend(automatic);
+    }
     webcam_devices_ = std::move(devices);
     emit webcamDevicesChanged();
     // webcamDeviceId resolves an unpinned configuration against this list, so
-    // the displayed device changes with the list even though the configuration
-    // did not.
+    // the displayed device -- and with it the offered capture modes -- changes
+    // with the list even though the configuration did not.
+    rebuildOptions();
+    emit optionsChanged();
     emit configChanged();
+}
+
+void SettingsAdapter::setWebcamFormats(const QString& device_id, std::vector<WebcamFormat> formats) {
+    webcam_formats_.insert(device_id, std::move(formats));
+    if (device_id != resolvedWebcamDeviceId())
+        return;
+    rebuildOptions();
+    emit optionsChanged();
+    emit configChanged();
+}
+
+void SettingsAdapter::setWebcamControlRanges(const QString& device_id, std::vector<WebcamControlRange> ranges) {
+    webcam_control_ranges_.insert(device_id, std::move(ranges));
+    if (device_id != resolvedWebcamDeviceId())
+        return;
+    rebuildOptions();
+    emit optionsChanged();
+    emit configChanged();
+}
+
+const WebcamControlRange* SettingsAdapter::selectedWebcamControlRange(int control) const {
+    const auto ranges = webcam_control_ranges_.constFind(resolvedWebcamDeviceId());
+    if (ranges == webcam_control_ranges_.cend())
+        return nullptr;
+    for (const WebcamControlRange& range : *ranges) {
+        if (static_cast<int>(range.control) == control)
+            return &range;
+    }
+    return nullptr;
+}
+
+void SettingsAdapter::storeWebcamControl(const WebcamControlSetting& setting) {
+    auto webcam = webcamSettings();
+    auto& controls = webcam.controls;
+    const auto existing = std::find_if(controls.begin(), controls.end(), [&](const WebcamControlSetting& item) {
+        return item.control == setting.control;
+    });
+    if (existing != controls.end()) {
+        if (*existing == setting)
+            return;
+        *existing = setting;
+    } else {
+        controls.push_back(setting);
+    }
+    commitWebcamEdit(webcam);
+}
+
+void SettingsAdapter::setWebcamControlValue(int control, int value) {
+    const WebcamControlRange* range = selectedWebcamControlRange(control);
+    if (range == nullptr || !range->can_manual)
+        return;
+    storeWebcamControl({range->control, false, ClampWebcamControlValue(*range, value)});
+}
+
+void SettingsAdapter::setWebcamControlAutomatic(int control, bool automatic) {
+    const auto webcam = webcamSettings();
+    const WebcamControlRange* range = selectedWebcamControlRange(control);
+    if (range == nullptr || (automatic && !range->can_automatic))
+        return;
+    // Leaving automatic keeps the value the camera was showing, rather than
+    // jumping to wherever the slider last stood.
+    const WebcamControlSetting* stored = FindWebcamControlSetting(webcam.controls, range->control);
+    const long value = stored != nullptr ? stored->value : range->current;
+    storeWebcamControl({range->control, automatic, ClampWebcamControlValue(*range, value)});
+}
+
+QVariantMap SettingsAdapter::webcamControlStates() const {
+    const auto webcam = webcamSettings();
+    QVariantMap states;
+    const auto ranges = webcam_control_ranges_.constFind(resolvedWebcamDeviceId());
+    if (ranges == webcam_control_ranges_.cend())
+        return states;
+    for (const WebcamControlRange& range : *ranges) {
+        const WebcamControlSetting* stored = FindWebcamControlSetting(webcam.controls, range.control);
+        QVariantMap state;
+        state.insert(QStringLiteral("value"), static_cast<int>(ClampWebcamControlValue(
+                                                  range, stored != nullptr ? stored->value : range.current)));
+        state.insert(QStringLiteral("automatic"),
+                     range.can_automatic && (stored != nullptr ? stored->automatic : range.current_automatic));
+        states.insert(QString::number(static_cast<int>(range.control)), state);
+    }
+    return states;
+}
+
+void SettingsAdapter::resetWebcamControls() {
+    auto webcam = webcamSettings();
+    if (webcam.controls.empty())
+        return;
+    webcam.controls.clear();
+    commitWebcamEdit(webcam);
+}
+
+WebcamCaptureMode SettingsAdapter::effectiveWebcamMode() const {
+    const auto formats = webcam_formats_.constFind(resolvedWebcamDeviceId());
+    const WebcamSettings& webcam = webcamSettings();
+    if (formats == webcam_formats_.cend())
+        return {webcam.width, webcam.height, webcam.fps};
+    return ResolveWebcamCaptureMode(*formats, webcam.width, webcam.height, webcam.fps);
 }
 
 void SettingsAdapter::setMeters(double system_dbfs, double app_dbfs, double microphone_dbfs) {
@@ -400,7 +1225,8 @@ void SettingsAdapter::setPresetState(QVariantList options, QString selected_id, 
     // badge already shows the name, and a status that repeats it reads as a
     // second, contradicting preset field. Empty while clean, so nothing occupies
     // the bar when there is nothing to say.
-    preset_status_text_ = dirty ? tr("Unsaved changes") : QString();
+    preset_status_text_ =
+        dirty ? tr("Changed since this preset was saved. Your settings are kept either way.") : QString();
     emit presetsChanged();
 }
 
@@ -410,13 +1236,29 @@ void SettingsAdapter::setHotkeyRows(QVariantList rows) {
     capturing_hotkey_action_ = -1;
     hotkey_error_action_ = -1;
     hotkey_error_text_.clear();
+    hotkey_error_keys_.clear();
     emit hotkeysChanged();
 }
 
-void SettingsAdapter::setHotkeyError(int action, QString message) {
+void SettingsAdapter::setHotkeyError(int action, QString message, QStringList keys) {
     hotkey_error_action_ = action;
     hotkey_error_text_ = std::move(message);
+    hotkey_error_keys_ = std::move(keys);
     capturing_hotkey_action_ = -1;
+    emit hotkeysChanged();
+}
+
+void SettingsAdapter::setHotkeyModifierNames(QStringList names) {
+    hotkey_modifier_names_ = std::move(names);
+    emit hotkeysChanged();
+}
+
+void SettingsAdapter::dismissHotkeyError() {
+    if (hotkey_error_action_ < 0)
+        return;
+    hotkey_error_action_ = -1;
+    hotkey_error_text_.clear();
+    hotkey_error_keys_.clear();
     emit hotkeysChanged();
 }
 
@@ -427,6 +1269,7 @@ void SettingsAdapter::beginHotkeyCapture(int action) {
     capturing_hotkey_action_ = action;
     hotkey_error_action_ = -1;
     hotkey_error_text_.clear();
+    hotkey_error_keys_.clear();
     emit hotkeysChanged();
 }
 
@@ -452,6 +1295,7 @@ void SettingsAdapter::clearHotkey(int action) {
     if (hotkey_error_action_ == action) {
         hotkey_error_action_ = -1;
         hotkey_error_text_.clear();
+        hotkey_error_keys_.clear();
         emit hotkeysChanged();
     }
     emit hotkeyClearRequested(action);
@@ -465,163 +1309,298 @@ void SettingsAdapter::resetHotkey(int action) {
 // Webcam
 // ---------------------------------------------------------------------------
 
+void SettingsAdapter::setWebcamSourceStatus(std::optional<SourceStatus> status) {
+    if (status && (status->token.address != webcam_address_ ||
+                   (webcam_source_status_ && status->token.request.value < webcam_source_status_->token.request.value)))
+        return;
+    const auto previous_state = webcamPreviewState();
+    const auto previous_message = webcamPreviewMessage();
+    webcam_source_status_ = std::move(status);
+    if (webcamPreviewState() != previous_state || webcamPreviewMessage() != previous_message)
+        emit configChanged();
+}
+
+SettingsAdapter::WebcamPreviewState SettingsAdapter::webcamPreviewState() const {
+    if (!webcamEnabled())
+        return CameraOff;
+    if (!webcamAvailable())
+        return CameraDisconnected;
+    if (!webcam_source_status_ || webcam_address_.runtime.value == 0)
+        return CameraInactive;
+    switch (webcam_source_status_->phase) {
+    case SourcePhase::Preparing:
+        return CameraStarting;
+    case SourcePhase::Ready:
+        return CameraReady;
+    case SourcePhase::Waiting:
+    case SourcePhase::Failed:
+        return CameraUnavailable;
+    case SourcePhase::Dormant:
+    case SourcePhase::Stopping:
+        return CameraInactive;
+    }
+    return CameraInactive;
+}
+
+QString SettingsAdapter::webcamPreviewMessage() const {
+    switch (webcamPreviewState()) {
+    case CameraOff:
+        return tr("Camera off");
+    case CameraDisconnected:
+        return tr("Camera disconnected. Connect a camera to preview it.");
+    case CameraInactive:
+        return tr("Camera preview is not active for this configuration.");
+    case CameraStarting:
+        return tr("Starting camera…");
+    case CameraReady:
+        return tr("Waiting for a camera frame…");
+    case CameraUnavailable:
+        return webcam_source_status_ && webcam_source_status_->reason
+                   ? tr("Camera unavailable: %1").arg(QString::fromStdString(webcam_source_status_->reason->context))
+                   : tr("Camera unavailable. Check the device connection and Diagnostics.");
+    }
+    return {};
+}
+
 bool SettingsAdapter::webcamEnabled() const noexcept {
-    return config_.webcam.enabled;
+    return webcamSettings().enabled;
 }
 const QVariantList& SettingsAdapter::webcamDeviceOptions() const noexcept {
     return webcam_devices_;
 }
 QString SettingsAdapter::webcamDeviceId() const {
-    if (!config_.webcam.device_id.empty()) {
-        return QString::fromStdString(config_.webcam.device_id);
-    }
-    // An empty device_id means "not pinned to a camera", which the capture path
-    // resolves to the first enumerated device. The selector shows that resolved
-    // device rather than an empty row, but the configuration stays unpinned --
-    // writing the resolution back would make a freshly seeded profile differ
-    // from the built-in Default it was seeded from.
-    if (webcam_devices_.isEmpty()) {
+    // Empty is "not pinned to a camera" and selects the Automatic entry. The
+    // configuration stays unpinned -- writing the resolved camera back would
+    // make a freshly seeded profile differ from the built-in Default it was
+    // seeded from.
+    return QString::fromStdString(webcamSettings().device_id);
+}
+
+QString SettingsAdapter::resolvedWebcamDeviceId() const {
+    if (!webcamSettings().device_id.empty())
+        return QString::fromStdString(webcamSettings().device_id);
+    // The capture path resolves an unpinned camera to the first enumerated one,
+    // which follows the Automatic entry in the list.
+    if (webcam_devices_.size() < 2)
         return {};
-    }
-    return webcam_devices_.first().toMap().value(QStringLiteral("value")).toString();
+    return webcam_devices_.at(1).toMap().value(QStringLiteral("value")).toString();
 }
 const QVariantList& SettingsAdapter::webcamResolutionOptions() const noexcept {
     return webcam_resolution_options_;
 }
-int SettingsAdapter::webcamResolution() const noexcept {
-    return config_.webcam.height;
+QString SettingsAdapter::webcamResolution() const {
+    const WebcamCaptureMode mode = effectiveWebcamMode();
+    return QStringLiteral("%1x%2").arg(mode.width).arg(mode.height);
 }
 const QVariantList& SettingsAdapter::webcamFrameRateOptions() const noexcept {
     return webcam_frame_rate_options_;
 }
-int SettingsAdapter::webcamFrameRate() const noexcept {
-    return config_.webcam.fps;
+int SettingsAdapter::webcamFrameRate() const {
+    return effectiveWebcamMode().fps;
 }
 bool SettingsAdapter::webcamMirror() const noexcept {
-    return config_.webcam.mirror;
+    return webcamSettings().mirror;
 }
 double SettingsAdapter::webcamOpacity() const noexcept {
-    return static_cast<double>(config_.webcam.opacity);
+    return static_cast<double>(webcamSettings().opacity);
 }
 bool SettingsAdapter::webcamAvailable() const noexcept {
     return !webcam_devices_.isEmpty();
 }
 bool SettingsAdapter::chromaKeyEnabled() const noexcept {
-    return config_.webcam.chroma_key.enabled;
-}
-const QVariantList& SettingsAdapter::chromaKeyColorOptions() const noexcept {
-    return chroma_key_color_options_;
-}
-int SettingsAdapter::chromaKeyColorMode() const noexcept {
-    return static_cast<int>(config_.webcam.chroma_key.color_mode);
+    return webcamSettings().chroma_key.enabled;
 }
 int SettingsAdapter::chromaKeyTolerance() const noexcept {
-    return qRound(config_.webcam.chroma_key.tolerance * 100.0f);
+    return qRound(webcamSettings().chroma_key.tolerance * 100.0f);
 }
 int SettingsAdapter::chromaKeySoftness() const noexcept {
-    return qRound(config_.webcam.chroma_key.softness * 100.0f);
+    return qRound(webcamSettings().chroma_key.softness * 100.0f);
 }
 int SettingsAdapter::chromaKeySpill() const noexcept {
-    return qRound(config_.webcam.chroma_key.spill_reduction * 100.0f);
+    return qRound(webcamSettings().chroma_key.spill_reduction * 100.0f);
 }
 
 void SettingsAdapter::setWebcamEnabled(bool value) {
-    if (config_.webcam.enabled == value) {
+    auto webcam = webcamSettings();
+    if (webcam.enabled == value) {
         return;
     }
-    config_.webcam.enabled = value;
-    applyConfigEdit();
+    webcam.enabled = value;
+    commitWebcamEdit(webcam);
 }
 
 void SettingsAdapter::setWebcamDeviceId(const QString& value) {
+    auto webcam = webcamSettings();
+    const auto offered = std::find_if(webcam_devices_.begin(), webcam_devices_.end(), [&](const auto& entry) {
+        const auto option = entry.toMap();
+        return option.value(QStringLiteral("value")).toString() == value &&
+               option.value(QStringLiteral("selectable"), true).toBool();
+    });
+    if (offered == webcam_devices_.end())
+        return;
     const std::string device_id = value.toStdString();
-    if (config_.webcam.device_id == device_id) {
+    if (webcam.device_id == device_id) {
         return;
     }
-    config_.webcam.device_id = device_id;
-    applyConfigEdit();
+    webcam.device_id = device_id;
+    // Control values are on one camera's scale; another camera starts from its own.
+    webcam.controls.clear();
+    commitWebcamEdit(webcam);
 }
 
-void SettingsAdapter::setWebcamResolution(int value) {
-    // The option value is the height; the paired width keeps 16:9 except for the
-    // 4:3 VGA entry, matching what the capture backend requests.
-    const int height = value;
-    const int width = height == 480 ? 640 : height * 16 / 9;
-    if (config_.webcam.height == height && config_.webcam.width == width) {
+void SettingsAdapter::setWebcamResolution(const QString& value) {
+    auto webcam = webcamSettings();
+    const QStringList parts = value.split(QLatin1Char('x'));
+    bool width_ok = false;
+    bool height_ok = false;
+    const int width = parts.size() == 2 ? parts[0].toInt(&width_ok) : 0;
+    const int height = parts.size() == 2 ? parts[1].toInt(&height_ok) : 0;
+    if (!width_ok || !height_ok || width <= 0 || height <= 0)
         return;
+    // The rate moves with the size: the one picked before may not exist at the
+    // new size, and the stored request should name a mode the camera has.
+    const auto formats = webcam_formats_.constFind(resolvedWebcamDeviceId());
+    if (formats != webcam_formats_.cend() && !formats->empty()) {
+        const auto offered = OfferedWebcamResolutions(*formats);
+        if (std::none_of(offered.begin(), offered.end(),
+                         [&](const auto& mode) { return mode.width == width && mode.height == height; }))
+            return;
     }
-    config_.webcam.height = height;
-    config_.webcam.width = width;
-    applyConfigEdit();
+    const int fps = formats == webcam_formats_.cend()
+                        ? webcam.fps
+                        : ResolveWebcamCaptureMode(*formats, width, height, webcam.fps).fps;
+    if (webcam.width == width && webcam.height == height && webcam.fps == fps)
+        return;
+    webcam.width = width;
+    webcam.height = height;
+    webcam.fps = fps;
+    commitWebcamEdit(webcam);
 }
 
 void SettingsAdapter::setWebcamFrameRate(int value) {
-    if (config_.webcam.fps == value) {
+    auto webcam = webcamSettings();
+    // Pins the size the user is looking at, so a request the camera lacks is
+    // replaced by the mode shown rather than kept beside a new rate.
+    const WebcamCaptureMode shown = effectiveWebcamMode();
+    if (value <= 0)
         return;
+    const auto formats = webcam_formats_.constFind(resolvedWebcamDeviceId());
+    if (formats != webcam_formats_.cend() && !formats->empty()) {
+        const auto rates = OfferedWebcamFrameRates(*formats, shown.width, shown.height);
+        if (std::find(rates.begin(), rates.end(), value) == rates.end())
+            return;
     }
-    config_.webcam.fps = value;
-    applyConfigEdit();
+    if (webcam.width == shown.width && webcam.height == shown.height && webcam.fps == value)
+        return;
+    webcam.width = shown.width;
+    webcam.height = shown.height;
+    webcam.fps = value;
+    commitWebcamEdit(webcam);
 }
 
 void SettingsAdapter::setWebcamMirror(bool value) {
-    if (config_.webcam.mirror == value) {
+    auto webcam = webcamSettings();
+    if (webcam.mirror == value) {
         return;
     }
-    config_.webcam.mirror = value;
-    applyConfigEdit();
+    webcam.mirror = value;
+    commitWebcamEdit(webcam);
 }
 
 void SettingsAdapter::setWebcamOpacity(double value) {
+    auto webcam = webcamSettings();
+    if (!std::isfinite(value))
+        return;
     const auto opacity = static_cast<float>(std::clamp(value, 0.0, 1.0));
-    if (std::abs(config_.webcam.opacity - opacity) < 1e-4f) {
+    if (std::abs(webcam.opacity - opacity) < 1e-4f) {
         return;
     }
-    config_.webcam.opacity = opacity;
-    applyConfigEdit();
+    webcam.opacity = opacity;
+    commitWebcamEdit(webcam);
 }
 
 void SettingsAdapter::setChromaKeyEnabled(bool value) {
-    if (config_.webcam.chroma_key.enabled == value) {
+    auto webcam = webcamSettings();
+    if (webcam.chroma_key.enabled == value) {
         return;
     }
-    config_.webcam.chroma_key.enabled = value;
-    applyConfigEdit();
+    webcam.chroma_key.enabled = value;
+    commitWebcamEdit(webcam);
 }
 
-void SettingsAdapter::setChromaKeyColorMode(int value) {
-    const auto mode = static_cast<WebcamChromaKeyColorMode>(value);
-    if (config_.webcam.chroma_key.color_mode == mode) {
+QString SettingsAdapter::chromaKeyHex() const {
+    // The colour in effect, which for a profile from before the single key
+    // colour can still be one of the named presets.
+    const auto key = webcamSettings().chroma_key.active_color();
+    return QString::fromStdString(FormatHexColor(key.r, key.g, key.b));
+}
+
+void SettingsAdapter::setChromaKeyHex(const QString& value) {
+    auto webcam = webcamSettings();
+    const auto rgb = ParseHexColor(value.toStdString());
+    if (!rgb) {
+        chroma_key_hex_error_ = tr("Enter 3 or 6 hex digits, such as 00ff00 or 0f0");
+        emit configChanged();
         return;
     }
-    config_.webcam.chroma_key.color_mode = mode;
-    applyConfigEdit();
+    const bool error_cleared = !chroma_key_hex_error_.isEmpty();
+    chroma_key_hex_error_.clear();
+    auto& key = webcam.chroma_key;
+    // Every colour is stored as the custom one; the named presets are only a
+    // way older profiles may still state theirs.
+    if (key.color_mode == WebcamChromaKeyColorMode::Custom && key.custom_r == (*rgb)[0] && key.custom_g == (*rgb)[1] &&
+        key.custom_b == (*rgb)[2]) {
+        if (error_cleared)
+            emit configChanged();
+        return;
+    }
+    key.color_mode = WebcamChromaKeyColorMode::Custom;
+    key.custom_r = (*rgb)[0];
+    key.custom_g = (*rgb)[1];
+    key.custom_b = (*rgb)[2];
+    commitWebcamEdit(webcam);
+}
+
+QColor SettingsAdapter::chromaKeyColor() const {
+    const auto key = webcamSettings().chroma_key.active_color();
+    return QColor(key.r, key.g, key.b);
+}
+
+void SettingsAdapter::setChromaKeyColor(const QColor& color) {
+    if (!color.isValid())
+        return;
+    setChromaKeyHex(QString::fromStdString(FormatHexColor(
+        static_cast<uint8_t>(color.red()), static_cast<uint8_t>(color.green()), static_cast<uint8_t>(color.blue()))));
 }
 
 void SettingsAdapter::setChromaKeyTolerance(int value) {
+    auto webcam = webcamSettings();
     const auto tolerance = static_cast<float>(std::clamp(value, 0, 100)) / 100.0f;
-    if (std::abs(config_.webcam.chroma_key.tolerance - tolerance) < 1e-4f) {
+    if (std::abs(webcam.chroma_key.tolerance - tolerance) < 1e-4f) {
         return;
     }
-    config_.webcam.chroma_key.tolerance = tolerance;
-    applyConfigEdit();
+    webcam.chroma_key.tolerance = tolerance;
+    commitWebcamEdit(webcam);
 }
 
 void SettingsAdapter::setChromaKeySoftness(int value) {
+    auto webcam = webcamSettings();
     const auto softness = static_cast<float>(std::clamp(value, 0, 100)) / 100.0f;
-    if (std::abs(config_.webcam.chroma_key.softness - softness) < 1e-4f) {
+    if (std::abs(webcam.chroma_key.softness - softness) < 1e-4f) {
         return;
     }
-    config_.webcam.chroma_key.softness = softness;
-    applyConfigEdit();
+    webcam.chroma_key.softness = softness;
+    commitWebcamEdit(webcam);
 }
 
 void SettingsAdapter::setChromaKeySpill(int value) {
+    auto webcam = webcamSettings();
     const auto spill = static_cast<float>(std::clamp(value, 0, 100)) / 100.0f;
-    if (std::abs(config_.webcam.chroma_key.spill_reduction - spill) < 1e-4f) {
+    if (std::abs(webcam.chroma_key.spill_reduction - spill) < 1e-4f) {
         return;
     }
-    config_.webcam.chroma_key.spill_reduction = spill;
-    applyConfigEdit();
+    webcam.chroma_key.spill_reduction = spill;
+    commitWebcamEdit(webcam);
 }
 
 const QVariantList& SettingsAdapter::hotkeyRows() const noexcept {
@@ -636,12 +1615,60 @@ const QString& SettingsAdapter::hotkeyErrorText() const noexcept {
 int SettingsAdapter::hotkeyErrorAction() const noexcept {
     return hotkey_error_action_;
 }
+const QStringList& SettingsAdapter::hotkeyErrorKeys() const noexcept {
+    return hotkey_error_keys_;
+}
+const QStringList& SettingsAdapter::hotkeyModifierNames() const noexcept {
+    return hotkey_modifier_names_;
+}
 
-void SettingsAdapter::setUpdateStatus(const QString& state, const QString& available_version,
+void SettingsAdapter::setDistributionContext(exosnap::update::DistributionContext distribution) {
+    distribution_ = distribution;
+    emit updateStatusChanged();
+}
+
+bool SettingsAdapter::updateManaged() const noexcept {
+    return !exosnap::update::ResolveUpdatePolicy(distribution_).CanSelfUpdate();
+}
+
+QString SettingsAdapter::updateManagerText() const {
+    if (!updateManaged())
+        return {};
+    const auto label = exosnap::update::ResolveUpdatePolicy(distribution_).manager_label;
+    return label.empty() ? tr("Managed externally")
+                         : tr("Managed by %1").arg(QString::fromUtf8(label.data(), label.size()));
+}
+
+QString SettingsAdapter::updateManagerHint() const {
+    if (!updateManaged())
+        return {};
+    return updateManagerCommand().isEmpty() ? tr("This installation is managed externally. Update it with the package "
+                                                 "manager that installed ExoSnap.")
+                                            : tr("Update this installation with:");
+}
+
+QString SettingsAdapter::updateManagerCommand() const {
+    const auto command = exosnap::update::ResolveUpdatePolicy(distribution_).recommended_command;
+    return QString::fromUtf8(command.data(), command.size());
+}
+
+QString SettingsAdapter::copyUpdateCommand() {
+    const QString command = updateManagerCommand();
+    if (!command.isEmpty())
+        QGuiApplication::clipboard()->setText(command);
+    return command;
+}
+
+void SettingsAdapter::setUpdateStatus(const QString& requested_state, const QString& available_version,
                                       const QString& last_checked, const QString& detail) {
+    const QString state = updateManaged() && (requested_state == QLatin1String("available") ||
+                                              requested_state == QLatin1String("verify-reinstall"))
+                              ? QStringLiteral("managed")
+                              : requested_state;
     update_state_ = state;
     update_available_version_ = available_version;
-    whats_new_available_ = state == QLatin1String("available") && !available_version.isEmpty();
+    whats_new_available_ =
+        (state == QLatin1String("available") || state == QLatin1String("managed")) && !available_version.isEmpty();
 
     if (state == QLatin1String("checking")) {
         update_status_text_ = tr("Checking for updates…");
@@ -657,17 +1684,13 @@ void SettingsAdapter::setUpdateStatus(const QString& state, const QString& avail
         update_action_enabled_ = true;
     } else if (state == QLatin1String("unchecked")) {
         // Distinct from "up to date": nothing has been checked yet this session,
-        // and claiming otherwise would be an assertion the app cannot make.
-        update_status_text_ = tr("No update check has run yet.");
+        // and claiming otherwise would be an assertion the app cannot make. Nor
+        // is it news worth a line under the card title, so it says nothing.
+        update_status_text_.clear();
         update_action_text_ = tr("Check for updates");
         update_action_enabled_ = true;
-    } else if (state == QLatin1String("scoop")) {
-        // Notify-only: the staged swap never touches a Scoop tree.
-        update_status_text_ = available_version.isEmpty()
-                                  ? tr("Managed by Scoop — update with `scoop update exosnap`.")
-                                  : tr("Version %1 is available. This install is managed by Scoop — update with "
-                                       "`scoop update exosnap`.")
-                                        .arg(available_version);
+    } else if (state == QLatin1String("managed")) {
+        update_status_text_ = tr("Update %1 is available.").arg(available_version);
         update_action_text_ = tr("Check for updates");
         update_action_enabled_ = true;
     } else if (state == QLatin1String("updater-running")) {
@@ -699,11 +1722,17 @@ void SettingsAdapter::setUpdateStatus(const QString& state, const QString& avail
 // ---------------------------------------------------------------------------
 
 void SettingsAdapter::applyConfigEdit() {
+    advanceVisualEditRevision();
+    if (controlsLocked()) {
+        setConfig(next_config_);
+        return;
+    }
     // Container/codec reconciliation and per-field clamping are engine-side
     // rules; running them here means a QML edit can never persist a
     // combination the recording side would reject.
     ReconcileContainerCodecs(config_.output);
     config_ = SanitizePresetConfig(std::move(config_));
+    next_config_ = config_;
     rebuildOptions();
     rebuildDerivedText();
     emit optionsChanged();
@@ -736,7 +1765,7 @@ void SettingsAdapter::rebuildOptions() {
                                 (!caps_set_ || capability::IsSelectable(annotation));
         const QString reason = capability::IsContainerCompatSelectable(compat.level)
                                    ? fromAnnotation(annotation)
-                                   : QString::fromUtf8(compat.reason.data(), static_cast<int>(compat.reason.size()));
+                                   : QCoreApplication::translate("Capabilities", std::string(compat.reason).c_str());
         video_codec_options_.append(
             makeOption(static_cast<int>(value), ui::videoCodecLabel(value), selectable, reason));
     }
@@ -749,7 +1778,7 @@ void SettingsAdapter::rebuildOptions() {
                                 (!caps_set_ || capability::IsSelectable(annotation));
         const QString reason = capability::IsContainerCompatSelectable(compat.level)
                                    ? fromAnnotation(annotation)
-                                   : QString::fromUtf8(compat.reason.data(), static_cast<int>(compat.reason.size()));
+                                   : QCoreApplication::translate("Capabilities", std::string(compat.reason).c_str());
         audio_codec_options_.append(
             makeOption(static_cast<int>(value), ui::audioCodecLabel(value), selectable, reason));
     }
@@ -834,7 +1863,7 @@ void SettingsAdapter::rebuildOptions() {
         bool selectable = candidate.usable();
         QString reason;
         if (!selectable) {
-            reason = QString::fromStdString(candidate.unavailable_reason);
+            reason = QCoreApplication::translate("Capabilities", candidate.unavailable_reason.c_str());
         } else if (capture_adapter_known_) {
             exosnap::engine::PipelineAdapterIdentity capture;
             capture.known = true;
@@ -855,7 +1884,33 @@ void SettingsAdapter::rebuildOptions() {
     }
 
     nvenc_preset_options_.clear();
+    auto requested_tuning = out.nvenc_tuning;
+    requested_tuning.preset = out.nvenc_preset;
+    nvenc_tuning_resolution_ = capability::ResolveNvencTuning(requested_tuning, caps_, out.video_codec,
+                                                              config_.video.rate_control, out.nvenc_lookahead_policy);
+    nvenc_bframes_options_.clear();
+    nvenc_b_ref_options_.clear();
+    nvenc_multipass_options_.clear();
     if (resolved_encoder_backend_ == exosnap::engine::EncoderBackend::Nvenc) {
+        nvenc_bframes_options_.append(makeOption(0, tr("Off")));
+        for (int count = 1; count <= nvenc_tuning_resolution_.max_bframes; ++count) {
+            nvenc_bframes_options_.append(makeOption(count, QString::number(count)));
+        }
+        for (const auto mode : nvenc_tuning_resolution_.b_ref_modes) {
+            const QString label = mode == exosnap::engine::NvencBRefMode::Each     ? tr("Every B-frame")
+                                  : mode == exosnap::engine::NvencBRefMode::Middle ? tr("Middle B-frame")
+                                                                                   : tr("Off");
+            nvenc_b_ref_options_.append(makeOption(static_cast<int>(mode), label));
+        }
+        nvenc_multipass_options_.append(
+            makeOption(static_cast<int>(exosnap::engine::NvencMultipass::SinglePass), tr("Single pass")));
+        if (nvenc_tuning_resolution_.multipass_supported) {
+            nvenc_multipass_options_.append(
+                makeOption(static_cast<int>(exosnap::engine::NvencMultipass::QuarterResolution),
+                           tr("Quarter-resolution multipass")));
+            nvenc_multipass_options_.append(makeOption(
+                static_cast<int>(exosnap::engine::NvencMultipass::FullResolution), tr("Full-resolution multipass")));
+        }
         for (const auto& control : capability::OptionQuery(caps_).GetBackendTuningControls()) {
             if (control.key == "preset") {
                 for (const auto& choice : control.choices)
@@ -946,13 +2001,19 @@ void SettingsAdapter::rebuildOptions() {
     for (const OutputResolutionMode mode :
          {OutputResolutionMode::Native, OutputResolutionMode::UHD2160, OutputResolutionMode::QHD1440,
           OutputResolutionMode::FHD1080, OutputResolutionMode::HD720, OutputResolutionMode::Custom}) {
-        resolution_options_.append(makeOption(static_cast<int>(mode), fromWide(OutputResolutionModeName(mode))));
+        resolution_options_.append(
+            makeOption(static_cast<int>(mode),
+                       QCoreApplication::translate("OutputSettings",
+                                                   fromWide(OutputResolutionModeName(mode)).toUtf8().constData())));
     }
 
     split_mode_options_.clear();
     for (const SplitRecordingMode mode : {SplitRecordingMode::Every15Min, SplitRecordingMode::Every30Min,
                                           SplitRecordingMode::Every60Min, SplitRecordingMode::Custom}) {
-        split_mode_options_.append(makeOption(static_cast<int>(mode), fromWide(SplitRecordingModeName(mode))));
+        split_mode_options_.append(
+            makeOption(static_cast<int>(mode),
+                       QCoreApplication::translate("OutputSettings",
+                                                   fromWide(SplitRecordingModeName(mode)).toUtf8().constData())));
     }
 
     mic_channel_mode_options_.clear();
@@ -993,22 +2054,64 @@ void SettingsAdapter::rebuildOptions() {
     opus_frame_duration_options_.append(
         makeOption(static_cast<int>(exosnap::engine::OpusFrameDuration::Ms2_5), tr("2.5 ms")));
 
-    // Webcam capture formats. Values are the pixel height; the adapter pairs it
-    // with the matching width so QML never carries a resolution table.
+    // Webcam capture modes: only what the selected camera offers. Until its
+    // formats are known the current request is the single choice, rather than
+    // a fixed table of modes the camera may not have.
+    const WebcamCaptureMode webcam_mode = effectiveWebcamMode();
+    const auto webcam_formats = webcam_formats_.constFind(resolvedWebcamDeviceId());
+    std::vector<WebcamCaptureMode> webcam_sizes;
+    std::vector<int> webcam_rates;
+    if (webcam_formats != webcam_formats_.cend()) {
+        webcam_sizes = OfferedWebcamResolutions(*webcam_formats);
+        webcam_rates = OfferedWebcamFrameRates(*webcam_formats, webcam_mode.width, webcam_mode.height);
+    }
+    if (webcam_sizes.empty())
+        webcam_sizes.push_back(webcam_mode);
+    if (webcam_rates.empty())
+        webcam_rates.push_back(webcam_mode.fps);
     webcam_resolution_options_.clear();
-    webcam_resolution_options_.append(makeOption(480, QStringLiteral("640 \xC3\x97 480")));
-    webcam_resolution_options_.append(makeOption(720, QStringLiteral("1280 \xC3\x97 720")));
-    webcam_resolution_options_.append(makeOption(1080, QStringLiteral("1920 \xC3\x97 1080")));
-
+    for (const WebcamCaptureMode& size : webcam_sizes) {
+        webcam_resolution_options_.append(
+            makeOption(QStringLiteral("%1x%2").arg(size.width).arg(size.height),
+                       QStringLiteral("%1 \xC3\x97 %2").arg(size.width).arg(size.height)));
+    }
     webcam_frame_rate_options_.clear();
-    for (const int fps : {24, 30, 60}) {
+    for (const int fps : webcam_rates) {
         webcam_frame_rate_options_.append(makeOption(fps, tr("%1 fps").arg(fps)));
     }
 
-    chroma_key_color_options_.clear();
-    chroma_key_color_options_.append(makeOption(static_cast<int>(WebcamChromaKeyColorMode::Green), tr("Green")));
-    chroma_key_color_options_.append(makeOption(static_cast<int>(WebcamChromaKeyColorMode::Blue), tr("Blue")));
-    chroma_key_color_options_.append(makeOption(static_cast<int>(WebcamChromaKeyColorMode::Magenta), tr("Magenta")));
+    QVariantList webcam_controls;
+    if (const auto ranges = webcam_control_ranges_.constFind(resolvedWebcamDeviceId());
+        ranges != webcam_control_ranges_.cend()) {
+        for (const WebcamControlRange& range : *ranges) {
+            QVariantMap entry;
+            entry.insert(QStringLiteral("control"), static_cast<int>(range.control));
+            entry.insert(QStringLiteral("label"), webcamControlLabel(range.control));
+            entry.insert(QStringLiteral("minimum"), static_cast<int>(range.minimum));
+            entry.insert(QStringLiteral("maximum"), static_cast<int>(range.maximum));
+            entry.insert(QStringLiteral("step"), static_cast<int>(range.step));
+            entry.insert(QStringLiteral("canAutomatic"), range.can_automatic);
+            entry.insert(QStringLiteral("canManual"), range.can_manual);
+            if (range.control == WebcamControl::PowerLineFrequency) {
+                QVariantList options;
+                const auto add = [&](WebcamPowerLineFrequency frequency, const QString& label) {
+                    const long value = static_cast<long>(frequency);
+                    if (value >= range.minimum && value <= range.maximum)
+                        options.append(makeOption(static_cast<int>(value), label));
+                };
+                add(WebcamPowerLineFrequency::Hz50, tr("50 Hz"));
+                add(WebcamPowerLineFrequency::Hz60, tr("60 Hz"));
+                add(WebcamPowerLineFrequency::Auto, tr("Automatic"));
+                add(WebcamPowerLineFrequency::Disabled, tr("Off"));
+                entry.insert(QStringLiteral("options"), options);
+            }
+            webcam_controls.append(entry);
+        }
+    }
+    if (webcam_controls != webcam_controls_) {
+        webcam_controls_ = std::move(webcam_controls);
+        emit webcamControlsChanged();
+    }
 }
 
 void SettingsAdapter::rebuildDerivedText() {
@@ -1024,7 +2127,7 @@ void SettingsAdapter::rebuildDerivedText() {
     const auto compat = capability::ContainerCompatRegistry::Query(out.container, out.video_codec, out.audio_codec);
     compat_notice_ = compat.level == capability::ContainerCompatLevel::Recommended
                          ? QString()
-                         : QString::fromUtf8(compat.reason.data(), static_cast<int>(compat.reason.size()));
+                         : QCoreApplication::translate("Capabilities", std::string(compat.reason).c_str());
 
     example_filename_ = fromWide(BuildFilename(out.naming_pattern, out.container, std::time(nullptr)));
     // The whole path a recording would land on, not the folder alone: the folder
@@ -1037,9 +2140,11 @@ void SettingsAdapter::rebuildDerivedText() {
                                QDir(QString::fromStdWString(out.output_folder.wstring())).filePath(example_filename_));
 
     const NormalizedFilenamePattern pattern = NormalizeFilenamePatternInput(out.naming_pattern);
-    pattern_validation_ = pattern.result == FilenamePatternPolicyResult::Ok
-                              ? QString()
-                              : fromWide(FilenamePatternPolicyMessage(pattern.result));
+    pattern_validation_ =
+        pattern.result == FilenamePatternPolicyResult::Ok
+            ? QString()
+            : QCoreApplication::translate("OutputSettings",
+                                          fromWide(FilenamePatternPolicyMessage(pattern.result)).toUtf8().constData());
 
     custom_resolution_validation_.clear();
     if (customResolutionActive()) {
@@ -1055,16 +2160,22 @@ void SettingsAdapter::rebuildDerivedText() {
     const SplitRecordingSettings& split = out.split;
     QStringList split_parts;
     if (split.mode != SplitRecordingMode::Off) {
-        split_parts.append(split.mode == SplitRecordingMode::Custom
-                               ? tr("every %1 min").arg(split.custom_minutes)
-                               : fromWide(SplitRecordingModeName(split.mode)).toLower());
+        split_parts.append(
+            split.mode == SplitRecordingMode::Custom
+                ? tr("every %1 min").arg(split.custom_minutes)
+                : QCoreApplication::translate("OutputSettings",
+                                              fromWide(SplitRecordingModeName(split.mode)).toUtf8().constData())
+                      .toLower());
     }
     if (split.size_mode != SplitSizeMode::Off) {
         split_parts.append(tr("every %1 MB").arg(split.custom_size_mb));
     }
     split_summary_ = split_parts.isEmpty() ? tr("Single file") : tr("New file %1").arg(split_parts.join(tr(" or ")));
 
-    output_summary_ = tr("%1 · %2").arg(fromWide(OutputResolutionModeName(out.resolution.mode)), split_summary_);
+    output_summary_ = tr("%1 · %2").arg(
+        QCoreApplication::translate("OutputSettings",
+                                    fromWide(OutputResolutionModeName(out.resolution.mode)).toUtf8().constData()),
+        split_summary_);
 
     const auto& audio = config_.audio;
     QStringList stages;
@@ -1164,7 +2275,7 @@ bool SettingsAdapter::expertMode() const noexcept {
     return app_settings_.expert_mode_enabled;
 }
 bool SettingsAdapter::controlsLocked() const noexcept {
-    return controls_locked_;
+    return controls_locked_ && !editing_next_recording_;
 }
 QString SettingsAdapter::encodeAdapterName() const {
     // Straight from the capability set the probe already produced at startup --
@@ -1253,6 +2364,124 @@ const QVariantList& SettingsAdapter::nvencPresetOptions() const noexcept {
 int SettingsAdapter::nvencPreset() const noexcept {
     return static_cast<int>(config_.output.nvenc_preset);
 }
+
+bool SettingsAdapter::nvencAdvancedRelevant() const noexcept {
+    return resolved_encoder_backend_ == exosnap::engine::EncoderBackend::Nvenc;
+}
+const QVariantList& SettingsAdapter::nvencBframesOptions() const noexcept {
+    return nvenc_bframes_options_;
+}
+int SettingsAdapter::nvencBframes() const noexcept {
+    return static_cast<int>(nvenc_tuning_resolution_.tuning.bframes);
+}
+QString SettingsAdapter::nvencBframesHint() const {
+    if (nvenc_tuning_resolution_.bframes_reason ==
+        "AV1 B-frame counts above 7 require hierarchical reference mode, which this SDK does not implement.")
+        return tr("AV1 B-frame counts above 7 require hierarchical reference mode, which this SDK does not implement.");
+    if (nvenc_tuning_resolution_.tuning.bframes != config_.output.nvenc_tuning.bframes)
+        return tr("Saved B-frame count is unavailable on this codec/device. The supported count is applied.");
+    if (!nvenc_tuning_resolution_.available)
+        return tr("NVENC support for this adapter and codec has not been confirmed.");
+    return nvenc_tuning_resolution_.max_bframes == 0 ? tr("The GPU/driver reports no B-frame support for this codec.")
+                                                     : QString();
+}
+const QVariantList& SettingsAdapter::nvencBRefOptions() const noexcept {
+    return nvenc_b_ref_options_;
+}
+int SettingsAdapter::nvencBRef() const noexcept {
+    return static_cast<int>(nvenc_tuning_resolution_.tuning.b_ref_mode);
+}
+bool SettingsAdapter::nvencBRefRelevant() const noexcept {
+    return nvencAdvancedRelevant() && nvenc_tuning_resolution_.tuning.bframes > 0;
+}
+QString SettingsAdapter::nvencBRefHint() const {
+    if (nvenc_tuning_resolution_.tuning.b_ref_mode != config_.output.nvenc_tuning.b_ref_mode)
+        return tr("Saved B-frame reference mode is unavailable on this codec/device.");
+    return nvenc_tuning_resolution_.b_ref_modes.size() <= 1
+               ? tr("No B-frame reference mode is supported for this count, codec and GPU.")
+               : QString();
+}
+QVariantList SettingsAdapter::nvencLookaheadOptions() const {
+    return {makeOption(0, tr("Auto")), makeOption(1, tr("Off")), makeOption(2, tr("On"), nvencLookaheadSupported())};
+}
+int SettingsAdapter::nvencLookaheadMode() const noexcept {
+    if (config_.output.nvenc_lookahead_policy == capability::NvencLookaheadPolicy::Auto)
+        return 0;
+    return config_.output.nvenc_tuning.lookahead ? 2 : 1;
+}
+void SettingsAdapter::setNvencLookaheadMode(int value) {
+    if (controlsLocked() || !nvencAdvancedRelevant() || value < 0 || value > 2 ||
+        (value == 2 && !nvencLookaheadSupported()) || nvencLookaheadMode() == value)
+        return;
+    config_.output.nvenc_lookahead_policy =
+        value == 0 ? capability::NvencLookaheadPolicy::Auto : capability::NvencLookaheadPolicy::Explicit;
+    if (value != 0)
+        config_.output.nvenc_tuning.lookahead = value == 2;
+    applyConfigEdit();
+}
+bool SettingsAdapter::nvencLookahead() const noexcept {
+    return nvencAdvancedRelevant() && nvenc_tuning_resolution_.tuning.lookahead;
+}
+bool SettingsAdapter::nvencLookaheadSupported() const noexcept {
+    return nvencAdvancedRelevant() && nvenc_tuning_resolution_.lookahead_supported;
+}
+QString SettingsAdapter::nvencLookaheadHint() const {
+    if (config_.output.nvenc_lookahead_policy == capability::NvencLookaheadPolicy::Auto) {
+        return nvencLookahead() ? tr("Auto: Lookahead 16 is enabled for AV1/VBR.")
+                                : tr("Auto: Off. Lookahead is enabled only for supported AV1/VBR.");
+    }
+    if (nvencAdvancedRelevant() && nvenc_tuning_resolution_.lookahead_max_depth == 0 &&
+        capability::IsSelectable(caps_.QueryLookahead(config_.output.video_codec)))
+        return tr("Reduce the B-frame count to enable Lookahead.");
+    if (config_.output.nvenc_tuning.lookahead && !nvencLookahead())
+        return tr("Saved Lookahead preference is unavailable on this codec/device.");
+    return nvencLookaheadSupported()
+               ? tr("Maximum Lookahead depth: %1 (limited to reduce encoder memory use).").arg(nvencLookaheadMaxDepth())
+               : tr("Lookahead support has not been confirmed for this codec/device.");
+}
+int SettingsAdapter::nvencLookaheadDepth() const noexcept {
+    return static_cast<int>(nvenc_tuning_resolution_.tuning.lookahead_depth);
+}
+int SettingsAdapter::nvencLookaheadMinDepth() const noexcept {
+    return static_cast<int>(nvenc_tuning_resolution_.lookahead_min_depth);
+}
+int SettingsAdapter::nvencLookaheadMaxDepth() const noexcept {
+    return static_cast<int>(nvenc_tuning_resolution_.lookahead_max_depth);
+}
+bool SettingsAdapter::nvencSpatialAq() const noexcept {
+    return nvenc_tuning_resolution_.tuning.spatial_aq;
+}
+bool SettingsAdapter::nvencSpatialAqSupported() const noexcept {
+    return nvencAdvancedRelevant() && nvenc_tuning_resolution_.spatial_aq_supported;
+}
+QString SettingsAdapter::nvencSpatialAqHint() const {
+    return nvencSpatialAqSupported() ? QString()
+                                     : tr("NVENC support for this adapter and codec has not been confirmed.");
+}
+bool SettingsAdapter::nvencTemporalAq() const noexcept {
+    return nvenc_tuning_resolution_.tuning.temporal_aq;
+}
+bool SettingsAdapter::nvencTemporalAqSupported() const noexcept {
+    return nvencAdvancedRelevant() && nvenc_tuning_resolution_.temporal_aq_supported;
+}
+QString SettingsAdapter::nvencTemporalAqHint() const {
+    if (config_.output.nvenc_tuning.temporal_aq && !nvencTemporalAq())
+        return tr("Saved Temporal AQ preference is unavailable on this codec/device.");
+    return nvencTemporalAqSupported() ? QString()
+                                      : tr("Temporal AQ support has not been confirmed for this codec/device.");
+}
+const QVariantList& SettingsAdapter::nvencMultipassOptions() const noexcept {
+    return nvenc_multipass_options_;
+}
+int SettingsAdapter::nvencMultipass() const noexcept {
+    return static_cast<int>(nvenc_tuning_resolution_.tuning.multipass);
+}
+bool SettingsAdapter::nvencMultipassRelevant() const noexcept {
+    return nvencAdvancedRelevant() && nvenc_tuning_resolution_.multipass_supported;
+}
+QString SettingsAdapter::nvencMultipassHint() const {
+    return nvencMultipassRelevant() ? QString() : tr("Multipass rate control is available with VBR or CBR.");
+}
 const QString& SettingsAdapter::formatSummary() const noexcept {
     return format_summary_;
 }
@@ -1287,6 +2516,17 @@ const QVariantList& SettingsAdapter::rateControlOptions() const noexcept {
 }
 int SettingsAdapter::rateControl() const noexcept {
     return static_cast<int>(config_.video.rate_control);
+}
+bool SettingsAdapter::constantQualityRelevant() const noexcept {
+    return config_.video.rate_control == exosnap::engine::RateControlMode::ConstantQuality;
+}
+QString SettingsAdapter::rateControlLabel() const {
+    for (const auto& option : rate_control_options_) {
+        const auto row = option.toMap();
+        if (row.value(QStringLiteral("value")).toInt() == rateControl())
+            return row.value(QStringLiteral("label")).toString();
+    }
+    return {};
 }
 bool SettingsAdapter::bitrateRelevant() const noexcept {
     return config_.video.rate_control == exosnap::engine::RateControlMode::VariableBitrate ||
@@ -1348,11 +2588,30 @@ const QString& SettingsAdapter::patternValidation() const noexcept {
 }
 
 QVariantList SettingsAdapter::filenameTokens() const {
+    const struct {
+        QString token;
+        QString label;
+    } entries[] = {
+        {QStringLiteral("{datetime}"), tr("Date and time")},
+        {QStringLiteral("{date}"), tr("Date")},
+        {QStringLiteral("{time}"), tr("Time")},
+        {QStringLiteral("{app}"), tr("Application")},
+        {QStringLiteral("{title}"), tr("Window title")},
+        {QStringLiteral("{display}"), tr("Display")},
+        {QStringLiteral("{codec}"), tr("Video codec")},
+        {QStringLiteral("{container}"), tr("Container")},
+    };
+    // Expanded by the same builder a recording uses, so the preview cannot
+    // disagree with the file name it describes.
+    const std::time_t now = std::time(nullptr);
     QVariantList tokens;
-    for (const auto& token : {QStringLiteral("{datetime}"), QStringLiteral("{date}"), QStringLiteral("{time}"),
-                              QStringLiteral("{app}"), QStringLiteral("{title}"), QStringLiteral("{display}"),
-                              QStringLiteral("{codec}"), QStringLiteral("{container}")}) {
-        tokens.append(token);
+    for (const auto& entry : entries) {
+        const std::filesystem::path expanded = BuildFilename(entry.token.toStdWString(), config_.output.container, now);
+        QVariantMap map;
+        map.insert(QStringLiteral("token"), entry.token);
+        map.insert(QStringLiteral("label"), entry.label);
+        map.insert(QStringLiteral("preview"), QString::fromStdWString(expanded.stem().wstring()));
+        tokens.append(map);
     }
     return tokens;
 }
@@ -1595,7 +2854,13 @@ void SettingsAdapter::rebuildAudioTargetStrings() {
                                : capture_target_name_;
 
     app_audio_hint_ = window_target ? tr("%1 only").arg(target) : QString();
-    system_audio_hint_ = window_target ? tr("Everything except %1").arg(target) : tr("Everything the computer plays");
+    // System audio always records Windows' default output device; naming it
+    // answers "which speakers?" without a selector that would only ever offer
+    // that one device.
+    system_audio_hint_ = window_target ? tr("Everything except %1").arg(target)
+                         : default_output_device_name_.isEmpty()
+                             ? tr("Everything the computer plays")
+                             : tr("Default output · %1").arg(default_output_device_name_);
 
     // The engine resolves rows into tracks; this reads that decision back rather
     // than re-deriving it, so the card can never disagree with the file.
@@ -1638,9 +2903,7 @@ void SettingsAdapter::rebuildAudioTargetStrings() {
     audio_target_summary_ =
         audio_track_rows_.isEmpty()
             ? tr("Recording %1 · no audio").arg(target)
-            : tr("Recording %1 · %2")
-                  .arg(target,
-                       audio_track_rows_.size() == 1 ? tr("1 track") : tr("%1 tracks").arg(audio_track_rows_.size()));
+            : tr("Recording %1 · %2").arg(target, tr("Tracks: %n", "", static_cast<int>(audio_track_rows_.size())));
 
     QStringList mic_parts;
     if (!microphoneConnected()) {
@@ -1672,6 +2935,10 @@ bool SettingsAdapter::showDiagnosticsOverlay() const noexcept {
 bool SettingsAdapter::showNotifications() const noexcept {
     return app_settings_.show_notifications;
 }
+
+bool SettingsAdapter::askAdminForDiagnostics() const noexcept {
+    return app_settings_.ask_admin_for_diagnostics;
+}
 bool SettingsAdapter::showQuickControls() const noexcept {
     return app_settings_.show_quick_controls;
 }
@@ -1682,10 +2949,6 @@ bool SettingsAdapter::minimizeToTray() const noexcept {
 bool SettingsAdapter::hideWindowFromCapture() const noexcept {
     return app_settings_.hide_window_from_capture;
 }
-bool SettingsAdapter::openEditorWhenFinished() const noexcept {
-    return app_settings_.open_editor_when_finished;
-}
-
 // ---- Overlay content ------------------------------------------------------
 //
 // Every accessor below resolves through models::OverlayContentPolicy rather than
@@ -1756,6 +3019,10 @@ bool SettingsAdapter::diagnosticsOverlayMutedSources() const {
     return resolvedDiagnosticsOverlayContent().muted_sources;
 }
 
+bool SettingsAdapter::diagnosticsOverlayHealth() const {
+    return resolvedDiagnosticsOverlayContent().health;
+}
+
 void SettingsAdapter::setRecordingOverlayElement(const QString& token, bool enabled) {
     models::RecordingOverlayContent content = resolvedRecordingOverlayContent();
     if (token == models::TokenFor(models::RecordingOverlayElement::Elapsed)) {
@@ -1793,6 +3060,8 @@ void SettingsAdapter::setDiagnosticsOverlayElement(const QString& token, bool en
         content.size = enabled;
     } else if (token == models::TokenFor(models::DiagnosticsOverlayElement::MutedSources)) {
         content.muted_sources = enabled;
+    } else if (token == models::TokenFor(models::DiagnosticsOverlayElement::Health)) {
+        content.health = enabled;
     } else {
         return;
     }
@@ -1812,6 +3081,20 @@ QVariantList SettingsAdapter::appearanceOptions() const {
     // Read from the canonical tables rather than restating ids here -- a
     // hand-written list silently offers values that do not exist.
     return QuickThemeTokens::appearanceOptions();
+}
+
+QVariantList SettingsAdapter::languageOptions() const {
+    return {makeOption(QStringLiteral("system"), tr("System")),
+            makeOption(QStringLiteral("en"), QStringLiteral("English")),
+            makeOption(QStringLiteral("de"), QStringLiteral("Deutsch"))};
+}
+
+QString SettingsAdapter::uiLanguage() const {
+    return app_settings_.ui_language;
+}
+
+bool SettingsAdapter::languageRestartNeeded() const {
+    return !startup_language_.isEmpty() && app_settings_.ui_language != startup_language_;
 }
 
 QString SettingsAdapter::appearanceId() const {
@@ -1877,7 +3160,7 @@ bool SettingsAdapter::updateActionEnabled() const noexcept {
     return update_action_enabled_ && !controls_locked_;
 }
 bool SettingsAdapter::updateAvailable() const noexcept {
-    return update_state_ == QLatin1String("available");
+    return update_state_ == QLatin1String("available") || update_state_ == QLatin1String("managed");
 }
 
 const QString& SettingsAdapter::updateAvailableVersion() const noexcept {
@@ -2004,6 +3287,58 @@ void SettingsAdapter::setNvencPreset(int value) {
         return;
     }
     config_.output.nvenc_preset = preset;
+    applyConfigEdit();
+}
+
+void SettingsAdapter::setNvencBframes(int value) {
+    if (controlsLocked() || !nvencAdvancedRelevant() || value < 0 || value > nvenc_tuning_resolution_.max_bframes ||
+        config_.output.nvenc_tuning.bframes == static_cast<uint32_t>(value))
+        return;
+    config_.output.nvenc_tuning.bframes = static_cast<uint32_t>(value);
+    applyConfigEdit();
+}
+void SettingsAdapter::setNvencBRef(int value) {
+    const auto mode = static_cast<exosnap::engine::NvencBRefMode>(value);
+    const auto& modes = nvenc_tuning_resolution_.b_ref_modes;
+    if (controlsLocked() || !nvencBRefRelevant() || std::find(modes.begin(), modes.end(), mode) == modes.end() ||
+        config_.output.nvenc_tuning.b_ref_mode == mode)
+        return;
+    config_.output.nvenc_tuning.b_ref_mode = mode;
+    applyConfigEdit();
+}
+void SettingsAdapter::setNvencLookahead(bool value) {
+    if (controlsLocked() || !nvencLookaheadSupported())
+        return;
+    setNvencLookaheadMode(value ? 2 : 1);
+}
+void SettingsAdapter::setNvencLookaheadDepth(int value) {
+    if (controlsLocked() || nvencLookaheadMode() != 2 || !nvencLookahead() || value < nvencLookaheadMinDepth() ||
+        value > nvencLookaheadMaxDepth() || config_.output.nvenc_tuning.lookahead_depth == static_cast<uint32_t>(value))
+        return;
+    config_.output.nvenc_tuning.lookahead_depth = static_cast<uint32_t>(value);
+    applyConfigEdit();
+}
+void SettingsAdapter::setNvencSpatialAq(bool value) {
+    if (controlsLocked() || !nvencSpatialAqSupported() || config_.output.nvenc_tuning.spatial_aq == value)
+        return;
+    config_.output.nvenc_tuning.spatial_aq = value;
+    applyConfigEdit();
+}
+void SettingsAdapter::setNvencTemporalAq(bool value) {
+    if (controlsLocked() || !nvencTemporalAqSupported() || config_.output.nvenc_tuning.temporal_aq == value)
+        return;
+    config_.output.nvenc_tuning.temporal_aq = value;
+    applyConfigEdit();
+}
+void SettingsAdapter::setNvencMultipass(int value) {
+    const auto mode = static_cast<exosnap::engine::NvencMultipass>(value);
+    if (controlsLocked() || !nvencMultipassRelevant() ||
+        (mode != exosnap::engine::NvencMultipass::SinglePass &&
+         mode != exosnap::engine::NvencMultipass::QuarterResolution &&
+         mode != exosnap::engine::NvencMultipass::FullResolution) ||
+        config_.output.nvenc_tuning.multipass == mode)
+        return;
+    config_.output.nvenc_tuning.multipass = mode;
     applyConfigEdit();
 }
 
@@ -2508,6 +3843,13 @@ void SettingsAdapter::setShowNotifications(bool value) {
     commitAppSettingsEdit();
 }
 
+void SettingsAdapter::setAskAdminForDiagnostics(bool value) {
+    if (app_settings_.ask_admin_for_diagnostics == value)
+        return;
+    app_settings_.ask_admin_for_diagnostics = value;
+    commitAppSettingsEdit();
+}
+
 void SettingsAdapter::setRecordingOverlayPreset(const QString& value) {
     // Normalised before the compare, so selecting the preset that is already in
     // effect never rewrites the settings file with a differently-spelled token.
@@ -2552,19 +3894,19 @@ void SettingsAdapter::setHideWindowFromCapture(bool value) {
     commitAppSettingsEdit();
 }
 
-void SettingsAdapter::setOpenEditorWhenFinished(bool value) {
-    if (app_settings_.open_editor_when_finished == value) {
-        return;
-    }
-    app_settings_.open_editor_when_finished = value;
-    commitAppSettingsEdit();
-}
-
 void SettingsAdapter::setAppearanceId(const QString& value) {
     if (app_settings_.appearance_id == value) {
         return;
     }
     app_settings_.appearance_id = value;
+    commitAppSettingsEdit();
+}
+
+void SettingsAdapter::setUiLanguage(const QString& value) {
+    const QString language = i18n::NormalizeLanguage(value);
+    if (app_settings_.ui_language == language)
+        return;
+    app_settings_.ui_language = language;
     commitAppSettingsEdit();
 }
 
@@ -2614,18 +3956,28 @@ void SettingsAdapter::setAutoUpdateCheck(bool value) {
 // ---------------------------------------------------------------------------
 
 void SettingsAdapter::selectPreset(const QString& id) {
+    if (controlsLocked())
+        return;
     emit presetSelected(id);
 }
 void SettingsAdapter::savePresetAs(const QString& name) {
+    if (controlsLocked())
+        return;
     emit savePresetAsRequested(name);
 }
 void SettingsAdapter::renamePreset(const QString& name) {
+    if (controlsLocked())
+        return;
     emit renamePresetRequested(name);
 }
 void SettingsAdapter::deletePreset() {
+    if (controlsLocked())
+        return;
     emit deletePresetRequested();
 }
 void SettingsAdapter::resetChanges() {
+    if (controlsLocked())
+        return;
     emit resetChangesRequested();
 }
 void SettingsAdapter::exportPresetToUrl(const QUrl& url) {
@@ -2635,6 +3987,8 @@ void SettingsAdapter::exportPresetToUrl(const QUrl& url) {
     emit exportPresetRequested(url.toLocalFile());
 }
 void SettingsAdapter::importPresetsFromUrl(const QUrl& url) {
+    if (controlsLocked())
+        return;
     if (!url.isLocalFile()) {
         return;
     }
@@ -2650,6 +4004,10 @@ void SettingsAdapter::checkForUpdates() {
     emit checkForUpdatesRequested();
 }
 void SettingsAdapter::runUpdatePrimaryAction() {
+    if (updateManaged()) {
+        emit checkForUpdatesRequested();
+        return;
+    }
     emit updatePrimaryActionRequested();
 }
 void SettingsAdapter::showWhatsNew() {

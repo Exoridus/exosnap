@@ -2,11 +2,52 @@
 
 #include <algorithm>
 
+#include "models/AudioRoutingMigration.h"
 #include "models/CaptureTargetPresentation.h"
 #include "viewmodels/RecordViewModel.h"
 
 namespace exosnap {
 namespace {
+
+TEST(RecordViewModelAudioTest, WindowSelectionPreservesSilentLegacyIntentForSubsequentSettingsEdits) {
+    RecordViewModel vm;
+    vm.audio_ui_state.source_rows.clear();
+    const engine::AudioIntent intent =
+        CreateLegacyAudioIntent(vm.audio_ui_state, engine::NewId<engine::PresetNamespaceId>());
+    const auto original = intent;
+    vm.audio_ui_state.selected_window_pid = 123;
+    vm.ApplyTargetKindPreservingAudio(capability::CaptureTargetKind::Window, &intent);
+    EXPECT_TRUE(vm.audio_ui_state.source_rows.empty());
+    EXPECT_EQ(vm.audio_ui_state.selected_window_pid, 123u);
+    EXPECT_EQ(vm.audio_ui_state.target_kind, capability::CaptureTargetKind::Window);
+    const auto synchronized =
+        SynchronizeLegacyAudioRows(std::get<engine::LegacyRows25Intent>(intent), vm.audio_ui_state);
+    ASSERT_TRUE(synchronized.succeeded());
+    EXPECT_EQ(*synchronized.value(), std::get<engine::LegacyRows25Intent>(original));
+    EXPECT_EQ(intent, original);
+    vm.ApplyTargetKindPreservingAudio(capability::CaptureTargetKind::Display, &intent);
+    EXPECT_FALSE(vm.audio_ui_state.selected_window_pid.has_value());
+    EXPECT_TRUE(vm.audio_ui_state.source_rows.empty());
+}
+
+TEST(RecordViewModelAudioTest, WindowSelectionPreservesNativeGraphRowsAndRoutePolicy) {
+    RecordViewModel vm;
+    auto graph = MakeDefaultAudioIntent();
+    for (auto& source : graph.sources)
+        source.participation = false;
+    graph.routes.front().muted = true;
+    graph.routes.front().gain_db = -6;
+    const engine::AudioIntent intent = graph;
+    ProjectNativeAudioIntent(graph, vm.audio_ui_state);
+    const auto expected_rows = vm.audio_ui_state.source_rows;
+    for (const auto kind : {capability::CaptureTargetKind::Window, capability::CaptureTargetKind::Display,
+                            capability::CaptureTargetKind::Window}) {
+        vm.ApplyTargetKindPreservingAudio(kind, &intent);
+        EXPECT_EQ(vm.audio_ui_state.source_rows, expected_rows);
+        EXPECT_EQ(vm.audio_ui_state.target_kind, kind);
+        EXPECT_EQ(std::get<engine::TrackGraph1Intent>(intent), graph);
+    }
+}
 
 // Helper: find a source row by kind.
 const exosnap::engine::AudioSourceRow* FindRow(const capability::AudioUiState& s, exosnap::engine::AudioSourceKind k) {
@@ -390,7 +431,7 @@ TEST(RecordViewModelAudioTest, RecordViewModel_UpdateMeterRms_MapsAppTrack) {
     RecordViewModel vm;
     vm.ApplyTargetKind(capability::CaptureTargetKind::Window);
 
-    std::array<float, 3> rms{0.6f, 0.0f, 0.0f};
+    std::array<float, exosnap::engine::kMaxAudioTracks> rms{0.6f, 0.0f, 0.0f};
     vm.UpdateMeterRms(rms);
 
     EXPECT_FLOAT_EQ(vm.audio_rms_app, 0.6f);
@@ -407,7 +448,7 @@ TEST(RecordViewModelAudioTest, RecordViewModel_UpdateMeterRms_MapsMicTrack) {
             r.enabled = true;
     vm.RebuildAudioPlan();
 
-    std::array<float, 3> rms{0.0f, 0.9f, 0.0f};
+    std::array<float, exosnap::engine::kMaxAudioTracks> rms{0.0f, 0.9f, 0.0f};
     vm.UpdateMeterRms(rms);
 
     EXPECT_FLOAT_EQ(vm.audio_rms_app, 0.0f);
@@ -421,7 +462,7 @@ TEST(RecordViewModelAudioTest, RecordViewModel_UpdateMeterRms_DoesNotAffectOther
     vm.elapsed_seconds = 42.0;
     vm.frames_captured = 123;
 
-    std::array<float, 3> rms{0.5f, 0.0f, 0.0f};
+    std::array<float, exosnap::engine::kMaxAudioTracks> rms{0.5f, 0.0f, 0.0f};
     vm.UpdateMeterRms(rms);
 
     // Elapsed and frame count must be untouched
@@ -439,7 +480,7 @@ TEST(RecordViewModelAudioTest, RecordViewModel_UpdateMeterRms_DisabledSourceStay
     vm.RebuildAudioPlan();
 
     // Track 0=app, track 1=mic; sys is not a preview track.
-    std::array<float, 3> rms{0.5f, 0.4f, 0.3f};
+    std::array<float, exosnap::engine::kMaxAudioTracks> rms{0.5f, 0.4f, 0.3f};
     vm.UpdateMeterRms(rms);
 
     EXPECT_FLOAT_EQ(vm.audio_rms_app, 0.5f);
@@ -459,7 +500,7 @@ TEST(RecordViewModelAudioTest, RecordViewModel_UpdateMeterRms_MergedTrackFillsAl
     }
     vm.RebuildAudioPlan();
 
-    std::array<float, 3> rms{0.4f, 0.0f, 0.0f};
+    std::array<float, exosnap::engine::kMaxAudioTracks> rms{0.4f, 0.0f, 0.0f};
     vm.UpdateMeterRms(rms);
 
     EXPECT_FLOAT_EQ(vm.audio_rms_app, 0.4f);
@@ -887,6 +928,19 @@ TEST(RecordViewModelAudioTest, RecordViewModel_DisplayDefault_OnlySysIsActive) {
 
 // ---------------------------------------------------------------------------
 
+TEST(RecordViewModelStateGuardTest, UnsupportedAudioConfigurationBlocksEveryStartableState) {
+    RecordViewModel vm;
+    vm.targets.push_back({});
+    vm.selected_target_index = 0;
+    vm.audio_configuration_valid = false;
+    for (const auto state : {UiRecordingState::Ready, UiRecordingState::Completed, UiRecordingState::Failed}) {
+        vm.state = state;
+        EXPECT_FALSE(vm.CanStart());
+    }
+    vm.audio_configuration_valid = true;
+    EXPECT_TRUE(vm.CanStart());
+}
+
 TEST(RecordViewModelStateGuardTest, CanStart_Ready_WithTargets_ReturnsTrue) {
     RecordViewModel vm;
     vm.SetState(UiRecordingState::Ready);
@@ -1114,6 +1168,15 @@ TEST(CaptureTargetFilter, WindowFilteringIsUnchangedBySharingThePredicate) {
     // Case-insensitive, as it always was.
     EXPECT_TRUE(
         CaptureTargetMatchesFilter(reference, exosnap::engine::CaptureTarget::Kind::Window, "OVERLAY REFERENCE"));
+}
+
+TEST(CaptureTargetFilter, ExactWindowHandleDisambiguatesIdenticalTitles) {
+    constexpr auto kind = exosnap::engine::CaptureTarget::Kind::Window;
+    const auto unrelated = MakeTarget(kind, "ExoSnap", 10);
+    const auto recorder = MakeTarget(kind, "ExoSnap", 11);
+    EXPECT_FALSE(CaptureTargetMatchesFilter(unrelated, kind, "", 11));
+    EXPECT_TRUE(CaptureTargetMatchesFilter(recorder, kind, "", 11));
+    EXPECT_FALSE(CaptureTargetMatchesFilter(recorder, kind, "", 12));
 }
 
 TEST(CaptureTargetFilter, TheKindIsCheckedBeforeTheText) {

@@ -1,5 +1,11 @@
 set(_nvenc_header "${CMAKE_SOURCE_DIR}/third_party/nvidia/nvEncodeAPI.h")
 
+# Compile public encoder contracts without private or capability include paths.
+add_library(engine_public_header_check OBJECT tests/test_public_encoder_headers.cpp)
+target_compile_features(engine_public_header_check PRIVATE cxx_std_20)
+target_include_directories(engine_public_header_check PRIVATE include ${PROJECT_SOURCE_DIR}/libs/gamepad/include)
+target_link_libraries(engine_public_header_check PRIVATE exosnap::warnings)
+
 if(NOT EXISTS "${_nvenc_header}")
     message(STATUS "exosnap_engine: nvEncodeAPI.h not found at ${_nvenc_header}")
     message(STATUS "  Place nvEncodeAPI.h in third_party/nvidia/ to enable the full exosnap_engine build")
@@ -10,9 +16,22 @@ if(NOT EXISTS "${_nvenc_header}")
         src/logging/logging.cpp
         src/audio_input_device.cpp
         src/audio_track_model.cpp
+        src/recording_media_types.cpp
+        src/committed_matroska_view.cpp
+        src/recording_media_index.cpp
+    src/clip_boundary_plan.cpp
+    src/recording_clip_job.cpp
+    src/clip_committed_packet_reader.cpp
+        src/audio_routing_model.cpp
+        src/audio_routing_resolver.cpp
+        src/audio_tee.cpp
+        src/audio_tee.h
+        src/shared_audio_capture.cpp
+        src/shared_audio_capture.h
         include/exosnap/engine/capture_hub_policy.h
         src/capture_hub_policy.cpp
         src/codec_private.cpp
+    src/codec_random_access.cpp
         include/exosnap/engine/audio_meter.h
         src/audio_meter.cpp
         src/opus_audio_encoder.cpp
@@ -24,9 +43,14 @@ if(NOT EXISTS "${_nvenc_header}")
         src/loopback_meter_service.cpp
         include/exosnap/engine/mp4_remuxer.h
         src/mp4_remuxer.cpp
+        include/exosnap/engine/edit_timeline_export.h
+        src/edit_timeline_export.cpp
     )
 
     target_include_directories(exosnap_engine PUBLIC include)
+    target_sources(exosnap_engine PRIVATE src/visual_scene_runtime.cpp src/gamepad_frame_sampler.cpp
+        src/visual_scene_consumer.cpp src/visual_gpu_lane.cpp src/preview_shared_texture.cpp)
+    target_link_libraries(exosnap_engine PUBLIC exosnap::gamepad PRIVATE d3d11.lib dxgi.lib runtimeobject.lib)
 
     set_target_properties(exosnap_engine PROPERTIES
         POSITION_INDEPENDENT_CODE ON
@@ -257,6 +281,13 @@ if(NOT EXISTS "${_nvenc_header}")
     )
     target_include_directories(test_remux_trim PRIVATE src)
 
+    exosnap_add_gtest(
+        NAME test_edit_timeline_export
+        TEST_PREFIX engine.
+        SOURCES tests/test_edit_timeline_export.cpp
+        LIBRARIES exosnap_engine FFmpeg::mux
+    )
+
     return()
 endif()
 
@@ -265,12 +296,17 @@ endif()
 # ---------------------------------------------------------------------------
 
 add_library(exosnap_engine STATIC
+    src/visual_scene_runtime.cpp
+    src/visual_gpu_lane.cpp
+    src/visual_scene_consumer.cpp
+    src/gamepad_frame_sampler.cpp
     src/version.cpp
     src/logging/logging.cpp
 
     src/recorder_session.cpp
     src/audio_input_device.cpp
     src/codec_private.cpp
+    src/codec_random_access.cpp
     include/exosnap/engine/audio_meter.h
     src/audio_meter.cpp
     src/wgc_capture.cpp
@@ -288,7 +324,8 @@ add_library(exosnap_engine STATIC
     src/hdr_bitstream_metadata.cpp
     src/ffmpeg_aac_encoder.cpp
     src/gpu_compositor.cpp
-    src/gpu_compositor.h
+    include/exosnap/engine/gpu_compositor.h
+    src/gpu_yuv_constants.h
     src/cursor_sprite.cpp
     src/device_generation.cpp
     include/exosnap/engine/cursor_sprite.h
@@ -344,6 +381,7 @@ add_library(exosnap_engine STATIC
     src/pipeline_diagnostics_aggregator.cpp
     src/pipeline_diagnostics_aggregator.h
     include/exosnap/engine/pipeline_diagnostics.h
+    include/exosnap/engine/visual_diagnostics.h
     include/exosnap/engine/pipeline_health.h
     src/pipeline_health.cpp
     src/video_thread.cpp
@@ -360,18 +398,51 @@ add_library(exosnap_engine STATIC
     src/annexb_to_avcc.cpp
     src/annexb_to_hvcc.cpp
     src/audio_track_model.cpp
+    src/recording_media_types.cpp
+    src/committed_matroska_view.cpp
+    src/recording_media_index.cpp
+    src/clip_boundary_plan.cpp
+    src/recording_clip_job.cpp
+    src/clip_committed_packet_reader.cpp
+    src/audio_routing_model.cpp
+    src/audio_routing_resolver.cpp
+    src/runtime_config_key.cpp
+    src/audio_runtime_graph.cpp
+    src/audio_media_manifest.cpp
+    src/media_identity_sidecar.cpp
+    src/production_runtime.cpp
+    src/production_runtime.h
+    src/file_output.cpp
+    src/file_output.h
+    src/audio_tee.cpp
+    src/audio_tee.h
+    src/shared_audio_capture.cpp
+    src/shared_audio_capture.h
+    src/logical_audio_source.cpp
+    src/logical_audio_source.h
+    src/track_audio_mixer.cpp
+    src/track_audio_mixer.h
     include/exosnap/engine/capture_hub_policy.h
     src/capture_hub_policy.cpp
     src/mic_meter_service.cpp
     src/loopback_meter_service.cpp
     include/exosnap/engine/mp4_remuxer.h
     src/mp4_remuxer.cpp
+    include/exosnap/engine/edit_timeline_export.h
+    src/edit_timeline_export.cpp
     include/exosnap/engine/edit_player_engine.h
     src/edit_player_engine.cpp
     src/edit_player_hw_decode.h
     src/edit_player_hw_decode.cpp
     include/exosnap/engine/edit_frame_gpu_converter.h
     src/edit_frame_gpu_converter.cpp
+    src/edit_timeline_compositor.cpp
+    src/edit_timeline_reader.cpp
+    src/edit_timeline_audio.cpp
+    src/edit_export_plan.cpp
+    src/edit_timeline_render.cpp
+    src/edit_hybrid_export.cpp
+    src/render_audio_manifest.cpp
     src/edit_audio_mix.h
     src/edit_audio_mix.cpp
     src/edit_playback_pacing.h
@@ -379,17 +450,16 @@ add_library(exosnap_engine STATIC
     src/playback_clock.cpp
     include/exosnap/engine/edit_player_session.h
     src/edit_player_session.cpp
+    include/exosnap/engine/media_cache_store.h
+    src/media_cache_store.cpp
+    include/exosnap/engine/waveform_cache.h
+    src/waveform_cache.cpp
 )
 
 target_include_directories(exosnap_engine
     PUBLIC  include
-            # Header-only: VideoEncoderFactory.h needs capability::AdapterVendor
-            # (adapter_enum.h, no compiled symbols). Include path only, deliberately
-            # NOT a target_link_libraries(exosnap_engine ... exosnap::capability) --
-            # exosnap_capability already links exosnap_engine PUBLICLY, so linking it
-            # back here would be a build-graph cycle.
-            "${CMAKE_SOURCE_DIR}/libs/capability/include"
     PRIVATE src
+            "${CMAKE_SOURCE_DIR}/libs/capability/include"
             "${CMAKE_SOURCE_DIR}/third_party/nvidia"
 )
 
@@ -398,6 +468,7 @@ set_target_properties(exosnap_engine PROPERTIES
 )
 
 target_link_libraries(exosnap_engine
+    PUBLIC exosnap::gamepad
     PRIVATE
         spdlog::spdlog
         nlohmann_json::nlohmann_json
@@ -454,16 +525,6 @@ exosnap_add_gtest(
     LIBRARIES exosnap_engine
 )
 
-# Capture-hub arbitration: consumer refcount, the held frame across loss and
-# unbounded reopen, and the release-before-the-engine-opens handover order that
-# the one-duplication-per-process constraint forces. Pure, GPU-free.
-exosnap_add_gtest(
-    NAME test_capture_hub_policy
-    TEST_PREFIX engine.
-    SOURCES tests/test_capture_hub_policy.cpp
-    LIBRARIES exosnap_engine
-)
-
 # What a running session may adopt from its display without being rebuilt: the
 # scalars every consumer holds as a GPU constant, against the colour-space
 # change none of them can follow. Pure, GPU-free.
@@ -479,7 +540,7 @@ exosnap_add_gtest(
 exosnap_add_gtest(
     NAME test_preview_tap_plan
     TEST_PREFIX engine.
-    SOURCES tests/test_preview_tap_plan.cpp
+    SOURCES tests/test_preview_tap_plan.cpp tests/test_render_demand.cpp
     LIBRARIES exosnap_engine
 )
 
@@ -510,34 +571,6 @@ exosnap_add_gtest(
     LIBRARIES exosnap_engine
 )
 
-exosnap_add_gtest(
-    NAME test_codec_private_readiness
-    TEST_PREFIX engine.
-    SOURCES tests/test_codec_private_readiness.cpp
-    LIBRARIES exosnap_engine
-)
-target_include_directories(test_codec_private_readiness PRIVATE src)
-
-# The AV1CodecConfigurationRecord written as V_AV1 CodecPrivate: fixed bytes
-# plus the Sequence Header OBU as configOBUs. Pure parsing, no hardware.
-exosnap_add_gtest(
-    NAME test_av1_codec_private
-    TEST_PREFIX engine.
-    SOURCES tests/test_av1_codec_private.cpp
-    LIBRARIES exosnap_engine
-)
-target_include_directories(test_av1_codec_private PRIVATE src)
-
-# Two-phase worker shutdown wait (worker_join.h): guards against the
-# max-recording-duration defect where the join budget started at recording
-# START instead of STOP. Header-only logic exercised with real std::threads.
-exosnap_add_gtest(
-    NAME test_worker_join
-    TEST_PREFIX engine.
-    SOURCES tests/test_worker_join.cpp
-    LIBRARIES exosnap_engine
-)
-target_include_directories(test_worker_join PRIVATE src)
 
 exosnap_add_gtest(
     NAME test_opus_encoder
@@ -548,13 +581,82 @@ exosnap_add_gtest(
 target_include_directories(test_opus_encoder PRIVATE src)
 
 # Audio v2 (0.6.0): PCM passthrough encoder (self-contained; no FFmpeg/NVENC).
+#
+# Audio DSP test pilot: five small, self-contained suites share one executable.
+# Each keeps its CTest name, phase and timeout and selects only its own suite,
+# so selection, filtering and the census are unchanged while one EXE, PDB and
+# ILK replace five. One suite per source file is what makes the filters exact.
 exosnap_add_gtest(
-    NAME test_pcm_audio_encoder
-    TEST_PREFIX engine.
-    SOURCES tests/test_pcm_audio_encoder.cpp
-            src/pcm_audio_encoder.cpp
+    NAME engine_audio_dsp_tests
+    NO_CTEST
+    SOURCES
+        tests/test_brickwall_limiter.cpp src/brickwall_limiter.cpp
+        tests/test_high_pass_filter.cpp src/high_pass_filter.cpp
+        tests/test_noise_gate.cpp src/noise_gate.cpp
+        tests/test_automatic_gain_control.cpp src/automatic_gain_control.cpp
+        tests/test_pcm_audio_encoder.cpp src/pcm_audio_encoder.cpp
+    TIMEOUT 300
 )
-target_include_directories(test_pcm_audio_encoder PRIVATE src include)
+target_include_directories(engine_audio_dsp_tests PRIVATE src include)
+foreach(_dsp_member IN ITEMS
+        "test_brickwall_limiter|BrickwallLimiter"
+        "test_high_pass_filter|HighPassFilter"
+        "test_noise_gate|NoiseGate"
+        "test_automatic_gain_control|AutomaticGainControl"
+        "test_pcm_audio_encoder|PcmAudioEncoder")
+  string(REPLACE "|" ";" _dsp_pair "${_dsp_member}")
+  list(GET _dsp_pair 0 _dsp_test)
+  list(GET _dsp_pair 1 _dsp_suite)
+  add_test(NAME "engine.${_dsp_test}"
+      COMMAND engine_audio_dsp_tests "--gtest_filter=${_dsp_suite}.*")
+  set_tests_properties("engine.${_dsp_test}" PROPERTIES
+      LABELS "phase.hermetic"
+      TIMEOUT 300
+      EXOSNAP_BUILD_TARGET engine_audio_dsp_tests)
+endforeach()
+
+# Ten pure engine-linked policy suites use one test executable, but keep
+# their original CTest names, one process per entry, and targeted build owners.
+# Each source has exactly one GoogleTest suite, so filters do not overlap.
+exosnap_add_gtest(
+    NAME engine_policy_tests
+    NO_CTEST
+    SOURCES
+        tests/test_capture_hub_policy.cpp
+        tests/test_codec_private_readiness.cpp
+        tests/test_av1_codec_private.cpp
+        tests/test_worker_join.cpp
+        tests/test_session_callback_gate.cpp
+        tests/test_hdr_native_reconcile.cpp
+        tests/test_audio_duration_stats.cpp
+        tests/test_audio_plan_validate.cpp
+        tests/test_webm_container_validation.cpp
+        tests/test_mp4_container_validation.cpp
+    LIBRARIES exosnap_engine
+)
+target_include_directories(engine_policy_tests PRIVATE src include)
+foreach(_policy_member IN ITEMS
+        "test_capture_hub_policy|CaptureHubPolicy"
+        "test_codec_private_readiness|CodecPrivateReadinessTest"
+        "test_av1_codec_private|Av1CodecPrivate"
+        "test_worker_join|WorkerJoinTest"
+        "test_session_callback_gate|SessionCallbackGate"
+        "test_hdr_native_reconcile|HdrNativeReconcileTest"
+        "test_audio_duration_stats|AudioDurationStatsTest"
+        "test_audio_plan_validate|AudioPlanValidateTest"
+        "test_webm_container_validation|WebMContainerValidationTest"
+        "test_mp4_container_validation|Mp4ValidationTest"
+)
+  string(REPLACE "|" ";" _policy_pair "${_policy_member}")
+  list(GET _policy_pair 0 _policy_test)
+  list(GET _policy_pair 1 _policy_suite)
+  add_test(NAME "engine.${_policy_test}"
+      COMMAND engine_policy_tests "--gtest_filter=${_policy_suite}.*")
+  set_tests_properties("engine.${_policy_test}" PROPERTIES
+      LABELS "phase.hermetic"
+      TIMEOUT 300
+      EXOSNAP_BUILD_TARGET engine_policy_tests)
+endforeach()
 
 # Audio v2 (0.6.0): FLAC lossless encoder (links libFLAC; not pure-logic).
 exosnap_add_gtest(
@@ -604,6 +706,24 @@ exosnap_add_gtest(
 )
 target_include_directories(test_mux_queue_backpressure PRIVATE src)
 
+exosnap_add_gtest(
+    NAME test_mux_queue
+    TEST_PREFIX engine.
+    PHASE cpu
+    SOURCES tests/test_mux_queue.cpp
+    LIBRARIES exosnap_engine
+)
+target_include_directories(test_mux_queue PRIVATE src)
+
+exosnap_add_gtest(
+    NAME test_session_synchronization
+    TEST_PREFIX engine.
+    PHASE cpu
+    SOURCES tests/test_session_synchronization.cpp
+    LIBRARIES exosnap_engine
+)
+target_include_directories(test_session_synchronization PRIVATE src)
+
 # Fresh-session stop_requested reset (session_stop_reset.h): a Stop() call that
 # races ahead of the next Record() call must not be silently discarded by
 # Record()'s own state reset. Pure logic against a plain SessionState — no
@@ -615,16 +735,6 @@ exosnap_add_gtest(
     LIBRARIES exosnap_engine
 )
 target_include_directories(test_session_stop_reset PRIVATE src)
-
-# The per-Record() gate that keeps an abandoned worker's late callback out of
-# the caller. Plain threads, no hardware.
-exosnap_add_gtest(
-    NAME test_session_callback_gate
-    TEST_PREFIX engine.
-    SOURCES tests/test_session_callback_gate.cpp
-    LIBRARIES exosnap_engine
-)
-target_include_directories(test_session_callback_gate PRIVATE src)
 
 # Worker teardown ownership: an abandoned (stalled/hung) worker keeps its
 # SessionState and capture source alive through the thread's shared ownership,
@@ -671,6 +781,31 @@ exosnap_add_gtest(
     LIBRARIES exosnap_engine
 )
 target_include_directories(test_video_thread_encoder_dispatch PRIVATE src)
+
+exosnap_add_gtest(
+    NAME test_encoder_packet_dispatch
+    TEST_PREFIX engine.
+    PHASE cpu
+    SOURCES tests/test_encoder_packet_dispatch.cpp
+)
+target_include_directories(test_encoder_packet_dispatch PRIVATE src include)
+
+exosnap_add_gtest(
+    NAME test_encoder_input_requirements
+    TEST_PREFIX engine.
+    SOURCES tests/test_encoder_input_requirements.cpp tests/test_encoder_input_slots.cpp tests/test_encoder_input_lifetime.cpp
+)
+target_include_directories(test_encoder_input_requirements PRIVATE src include)
+
+exosnap_add_gtest(
+    NAME test_d3d11_encoder_input
+    TEST_PREFIX engine.
+    PHASE gpu
+    SOURCES tests/test_d3d11_encoder_input.cpp
+    LIBRARIES d3d11.lib
+)
+target_include_directories(test_d3d11_encoder_input PRIVATE src include)
+target_compile_definitions(test_d3d11_encoder_input PRIVATE NOMINMAX)
 
 # test_nvenc_rc_params: pure unit tests for ComputeNvencRcParams (no GPU needed).
 exosnap_add_gtest(
@@ -790,17 +925,6 @@ exosnap_add_gtest(
 )
 target_include_directories(test_hdr_bitstream_metadata PRIVATE src include)
 
-# test_hdr_native_reconcile: coordinator-seam tests for the native HDR10 encode
-# reconcile (ApplyHdr10NativeEncode) — pins 10-bit and snaps 4:4:4 -> 4:2:0 so an
-# HDR-active display never turns a valid UI selection into a Validate() failure.
-exosnap_add_gtest(
-    NAME test_hdr_native_reconcile
-    TEST_PREFIX engine.
-    SOURCES tests/test_hdr_native_reconcile.cpp
-    LIBRARIES exosnap_engine
-)
-target_include_directories(test_hdr_native_reconcile PRIVATE src include)
-
 # test_nvenc_preset_guid: pure unit tests for NvencPresetToGuid (P1..P7 -> SDK
 # preset GUID mapping — no GPU needed).
 exosnap_add_gtest(
@@ -843,27 +967,6 @@ exosnap_add_gtest(
 target_include_directories(test_mic_channel_mapping PRIVATE src)
 
 exosnap_add_gtest(
-    NAME test_audio_plan_validate
-    TEST_PREFIX engine.
-    SOURCES tests/test_audio_plan_validate.cpp
-    LIBRARIES exosnap_engine
-)
-
-exosnap_add_gtest(
-    NAME test_webm_container_validation
-    TEST_PREFIX engine.
-    SOURCES tests/test_webm_container_validation.cpp
-    LIBRARIES exosnap_engine
-)
-
-exosnap_add_gtest(
-    NAME test_mp4_container_validation
-    TEST_PREFIX engine.
-    SOURCES tests/test_mp4_container_validation.cpp
-    LIBRARIES exosnap_engine
-)
-
-exosnap_add_gtest(
     NAME test_annexb_to_avcc
     TEST_PREFIX engine.
     SOURCES tests/test_annexb_to_avcc.cpp
@@ -886,14 +989,6 @@ exosnap_add_gtest(
     SOURCES tests/test_audio_source_semantics.cpp
     LIBRARIES exosnap_engine
 )
-
-exosnap_add_gtest(
-    NAME test_audio_duration_stats
-    TEST_PREFIX engine.
-    SOURCES tests/test_audio_duration_stats.cpp
-    LIBRARIES exosnap_engine
-)
-target_include_directories(test_audio_duration_stats PRIVATE src)
 
 # The recording clock's pause arithmetic. Reaches into src/ for the collector's
 # header, which is where the one function that answers "how long is this
@@ -930,40 +1025,10 @@ exosnap_add_gtest(
 )
 
 # Audio v2 (0.6.0): brickwall limiter DSP (self-contained; no FFmpeg/NVENC).
-exosnap_add_gtest(
-    NAME test_brickwall_limiter
-    TEST_PREFIX engine.
-    SOURCES tests/test_brickwall_limiter.cpp
-            src/brickwall_limiter.cpp
-)
-target_include_directories(test_brickwall_limiter PRIVATE src)
-
-# Audio v2 (0.6.0): mic high-pass filter DSP (self-contained; no FFmpeg/NVENC).
-exosnap_add_gtest(
-    NAME test_high_pass_filter
-    TEST_PREFIX engine.
-    SOURCES tests/test_high_pass_filter.cpp
-            src/high_pass_filter.cpp
-)
-target_include_directories(test_high_pass_filter PRIVATE src)
-
-# Audio v2 (0.6.0): mic noise gate DSP (self-contained; no FFmpeg/NVENC).
-exosnap_add_gtest(
-    NAME test_noise_gate
-    TEST_PREFIX engine.
-    SOURCES tests/test_noise_gate.cpp
-            src/noise_gate.cpp
-)
-target_include_directories(test_noise_gate PRIVATE src)
-
-# Audio v2 (0.6.0): mic automatic gain control DSP (self-contained; no FFmpeg/NVENC).
-exosnap_add_gtest(
-    NAME test_automatic_gain_control
-    TEST_PREFIX engine.
-    SOURCES tests/test_automatic_gain_control.cpp
-            src/automatic_gain_control.cpp
-)
-target_include_directories(test_automatic_gain_control PRIVATE src)
+#
+# The limiter, high-pass, noise-gate and gain-control suites live in the
+# consolidated engine_audio_dsp_tests binary; their entries are registered
+# beside it and select one suite each.
 
 # Audio v2 (0.6.0): RNNoise neural noise-suppression DSP (links rnnoise; not
 # pure-logic — exercises the real RNNoise default model).
@@ -1016,6 +1081,16 @@ exosnap_add_gtest(
     LIBRARIES exosnap_engine
 )
 target_include_directories(test_session_stats_meter PRIVATE src)
+
+exosnap_add_gtest(
+    NAME test_gpu_surface_inventory
+    TEST_PREFIX engine.
+    PHASE gpu
+    SOURCES tests/test_gpu_surface_inventory.cpp
+    LIBRARIES d3d11.lib
+)
+target_include_directories(test_gpu_surface_inventory PRIVATE include)
+target_compile_definitions(test_gpu_surface_inventory PRIVATE NOMINMAX)
 
 exosnap_add_gtest(
     NAME test_gpu_compositor
@@ -1421,7 +1496,8 @@ exosnap_add_gtest(
             src/yuv_to_bgra.cpp
     LIBRARIES exosnap_engine FFmpeg::mux
 )
-target_include_directories(test_edit_player_engine PRIVATE src include)
+target_include_directories(test_edit_player_engine PRIVATE src include
+    "${CMAKE_SOURCE_DIR}/libs/capability/include")
 target_compile_definitions(test_edit_player_engine PRIVATE EXOSNAP_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
 
 # Hardware-decode readback: semi-planar (NV12/P010) -> planar de-interleave,
@@ -1449,6 +1525,15 @@ exosnap_add_gtest(
 )
 target_include_directories(test_edit_audio_mix PRIVATE src)
 
+exosnap_add_gtest(
+    NAME test_edit_timeline_audio
+    TEST_PREFIX engine.
+    SOURCES tests/test_edit_timeline_audio.cpp
+    LIBRARIES exosnap_engine FFmpeg::mux
+)
+target_include_directories(test_edit_timeline_audio PRIVATE src include)
+target_compile_definitions(test_edit_timeline_audio PRIVATE NOMINMAX)
+
 # EditPlayerSession: the top-level orchestrator's lifecycle safety (no real
 # file/device touched -- real playback is user-live-verified, see the plan's
 # Task 11). Links the full exosnap_engine library, which now includes
@@ -1461,6 +1546,17 @@ exosnap_add_gtest(
 )
 target_include_directories(test_edit_player_session PRIVATE src include)
 
+# EditPlayerSession audio-clocked presentation against the real default output
+# endpoint, played silently. Live: hosted runners have no audio device.
+exosnap_add_gtest(
+    NAME test_edit_player_av_sync
+    TEST_PREFIX engine.
+    LABELS live
+    SOURCES tests/test_edit_player_av_sync.cpp
+    LIBRARIES exosnap_engine FFmpeg::mux
+)
+target_include_directories(test_edit_player_av_sync PRIVATE src include)
+
 # EditFrameGpuConverter (editor-playback GPU render path): WARP-backed proof that
 # the YUV->BGRA shader renders every DecodedPixelFormat exactly like the CPU
 # converters (yuv_to_bgra.cpp) for both the BT.709 and BT.601 matrices, and that
@@ -1471,12 +1567,24 @@ exosnap_add_gtest(
     TEST_PREFIX engine.
     SOURCES tests/test_edit_frame_gpu_converter.cpp
             src/edit_frame_gpu_converter.cpp
+            src/edit_timeline_compositor.cpp
             src/yuv_to_bgra.cpp
             src/hdr_preview.cpp
     LIBRARIES d3d11.lib dxgi.lib d3dcompiler.lib
 )
 target_include_directories(test_edit_frame_gpu_converter PRIVATE src include)
 target_compile_definitions(test_edit_frame_gpu_converter PRIVATE NOMINMAX)
+
+exosnap_add_gtest(
+    NAME test_edit_timeline_render
+    TEST_PREFIX engine.
+    PHASE gpu
+    LABELS live
+    SOURCES tests/test_edit_timeline_render.cpp
+    LIBRARIES exosnap_engine FFmpeg::mux
+)
+target_include_directories(test_edit_timeline_render PRIVATE include)
+target_compile_definitions(test_edit_timeline_render PRIVATE NOMINMAX)
 
 # Producer-side shared GPU texture for the WYSIWYG preview tap: create the
 # NT-handle keyed-mutex texture, publish a synthetic frame, open the handle on
@@ -1682,6 +1790,14 @@ exosnap_add_gtest(
 )
 target_include_directories(test_visual_generations PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
 
+# Overlay sprite mapping, change detection and per-frame observation: pure, no D3D.
+exosnap_add_gtest(
+    NAME test_overlay_sprites
+    TEST_PREFIX engine.
+    SOURCES tests/test_overlay_sprites.cpp
+)
+target_include_directories(test_overlay_sprites PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include src)
+
 # Retained-frame plan: separates DXGI cursor-only acquires from real desktop
 # presents (CV-CURSOR-001) — pure logic, no D3D/NVENC.
 exosnap_add_gtest(
@@ -1772,3 +1888,164 @@ exosnap_add_gtest(
 )
 target_include_directories(test_fake_audio_capture_source
     PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/tests)
+
+exosnap_add_gtest(
+    NAME test_edit_timeline_export
+    TEST_PREFIX engine.
+    SOURCES tests/test_edit_timeline_export.cpp
+    LIBRARIES exosnap_engine FFmpeg::mux
+)
+
+# Persistent media caches: store envelope/atomicity/budget, waveform pyramid,
+# keys and analysis. One case decodes the red/blue fixtures named by
+# EXOSNAP_EDIT_RENDER_FIXTURES and skips without them.
+exosnap_add_gtest(
+    NAME test_media_caches
+    TEST_PREFIX engine.
+    SOURCES tests/test_media_cache_store.cpp tests/test_waveform_cache.cpp
+    LIBRARIES exosnap_engine
+)
+
+exosnap_add_gtest(
+    NAME test_audio_routing_model
+    TEST_PREFIX engine.
+    SOURCES tests/test_audio_routing_model.cpp
+    LIBRARIES exosnap_engine
+)
+
+exosnap_add_gtest(
+    NAME test_committed_media_read
+    TEST_PREFIX engine.
+    SOURCES tests/test_committed_media_read.cpp
+    LIBRARIES exosnap_engine EBML::ebml Matroska::matroska FFmpeg::mux
+)
+target_include_directories(test_committed_media_read PRIVATE src)
+
+exosnap_add_gtest(
+    NAME test_audio_tee
+    TEST_PREFIX engine.
+    SOURCES tests/test_audio_tee.cpp tests/test_physical_audio_clock.cpp
+    LIBRARIES exosnap_engine FFmpeg::swresample ole32.lib
+)
+target_include_directories(test_audio_tee PRIVATE src)
+target_compile_definitions(test_audio_tee PRIVATE NOMINMAX)
+
+exosnap_add_gtest(
+    NAME test_production_runtime_lifetime
+    TEST_PREFIX engine.
+    SOURCES tests/test_production_runtime_lifetime.cpp
+    LIBRARIES exosnap_engine
+)
+target_include_directories(test_production_runtime_lifetime PRIVATE src)
+target_compile_definitions(test_production_runtime_lifetime PRIVATE NOMINMAX)
+
+exosnap_add_gtest(
+    NAME test_audio_source_routes
+    TEST_PREFIX engine.
+    SOURCES tests/test_audio_source_routes.cpp
+    LIBRARIES exosnap_engine FFmpeg::swresample
+)
+target_include_directories(test_audio_source_routes PRIVATE src)
+target_compile_definitions(test_audio_source_routes PRIVATE NOMINMAX)
+
+exosnap_add_gtest(
+    NAME test_audio_metadata_roundtrip
+    TEST_PREFIX engine.
+    SOURCES tests/test_audio_metadata_roundtrip.cpp
+    LIBRARIES exosnap_engine EBML::ebml Matroska::matroska FFmpeg::mux
+)
+target_include_directories(test_audio_metadata_roundtrip PRIVATE src)
+target_link_libraries(test_audio_metadata_roundtrip PRIVATE nlohmann_json::nlohmann_json)
+target_compile_definitions(test_audio_metadata_roundtrip PRIVATE NOMINMAX)
+
+exosnap_add_gtest(
+    NAME test_render_audio_manifest
+    TEST_PREFIX engine.
+    SOURCES tests/test_render_audio_manifest.cpp
+    LIBRARIES exosnap_engine FFmpeg::mux
+)
+target_include_directories(test_render_audio_manifest PRIVATE src)
+target_compile_definitions(test_render_audio_manifest PRIVATE NOMINMAX)
+set_tests_properties(engine.test_render_audio_manifest PROPERTIES ENVIRONMENT "EXOSNAP_EDIT_SOFTWARE_DECODE=1")
+
+exosnap_add_gtest(
+    NAME test_editor_export_plan
+    TEST_PREFIX engine.
+    SOURCES tests/test_editor_export_plan.cpp
+    LIBRARIES exosnap_engine
+)
+
+exosnap_add_gtest(
+    NAME test_editor_audio_mix
+    TEST_PREFIX engine.
+    SOURCES tests/test_editor_audio_mix.cpp
+    LIBRARIES exosnap_engine FFmpeg::mux
+)
+
+exosnap_add_gtest(
+    NAME test_editor_export_media
+    TEST_PREFIX engine.
+    SOURCES tests/test_editor_export_media.cpp
+    LIBRARIES exosnap_engine FFmpeg::mux
+)
+
+exosnap_add_gtest(
+    NAME test_edit_hard_cut_render
+    TEST_PREFIX engine.
+    SOURCES tests/test_edit_hard_cut_render.cpp
+    LIBRARIES exosnap_engine FFmpeg::mux
+)
+target_include_directories(test_edit_hard_cut_render PRIVATE src)
+target_compile_definitions(test_edit_hard_cut_render PRIVATE NOMINMAX)
+set_tests_properties(engine.test_edit_hard_cut_render PROPERTIES ENVIRONMENT "EXOSNAP_EDIT_SOFTWARE_DECODE=1")
+
+exosnap_add_gtest(
+    NAME test_segment_media_mapping
+    TEST_PREFIX engine.
+    SOURCES tests/test_segment_media_mapping.cpp
+    LIBRARIES exosnap_engine EBML::ebml Matroska::matroska FFmpeg::mux
+)
+target_include_directories(test_segment_media_mapping PRIVATE src)
+target_compile_definitions(test_segment_media_mapping PRIVATE NOMINMAX)
+
+exosnap_add_gtest(
+    NAME test_audio_runtime_graph
+    TEST_PREFIX engine.
+    SOURCES tests/test_audio_runtime_graph.cpp
+    LIBRARIES exosnap_engine
+)
+target_include_directories(test_audio_runtime_graph PRIVATE src)
+target_compile_definitions(test_audio_runtime_graph PRIVATE NOMINMAX)
+
+exosnap_add_gtest(
+    NAME test_recording_clip
+    TEST_PREFIX engine.
+    SOURCES tests/test_recording_clip.cpp
+    LIBRARIES exosnap_engine FFmpeg::mux
+)
+target_include_directories(test_recording_clip PRIVATE src)
+
+exosnap_add_gtest(
+    NAME visual_runtime_tests
+    TEST_PREFIX visual.runtime.
+    SOURCES tests/test_visual_scene_runtime.cpp tests/test_gamepad_frame_sampler.cpp
+        tests/test_visual_scene_consumer.cpp
+        tests/visual_allocation_probe.cpp
+        src/visual_scene_runtime.cpp src/gamepad_frame_sampler.cpp src/visual_scene_consumer.cpp
+        src/visual_gpu_lane.cpp src/preview_shared_texture.cpp
+    LIBRARIES exosnap::gamepad d3d11.lib dxgi.lib runtimeobject.lib
+)
+target_include_directories(visual_runtime_tests PRIVATE include src)
+target_compile_definitions(visual_runtime_tests PRIVATE NOMINMAX)
+
+exosnap_add_gtest(
+    NAME visual_image_cache_tests
+    TEST_PREFIX visual.gpu.
+    PHASE gpu
+    SOURCES tests/test_visual_image_cache.cpp tests/test_visual_gpu_lane.cpp tests/visual_allocation_probe.cpp
+        src/gpu_compositor.cpp src/visual_scene_runtime.cpp src/gamepad_frame_sampler.cpp src/visual_scene_consumer.cpp
+        src/visual_gpu_lane.cpp src/preview_shared_texture.cpp
+    LIBRARIES exosnap::gamepad d3d11.lib dxgi.lib d3dcompiler.lib runtimeobject.lib
+)
+target_include_directories(visual_image_cache_tests PRIVATE include src ${PROJECT_SOURCE_DIR}/libs/capability/include)
+target_compile_definitions(visual_image_cache_tests PRIVATE NOMINMAX)

@@ -1,11 +1,14 @@
 #pragma once
 
+#include <exosnap/engine/audio_limits.h>
+
 // Internal per-session aggregator for live pipeline diagnostics.
 // Worker threads feed cheap counters/timers; the stats collector calls BuildSnapshot
 // (~5 Hz) to produce an immutable RecordingDiagnosticsSnapshot. Time is injected
 // (steady_clock::time_point) so aggregation/cadence/expiry are deterministically testable
 // without sleeps. Not part of the public API.
 
+#include "mux_queue.h"
 #include "perf_histogram.h"
 
 #include <exosnap/engine/pipeline_diagnostics.h>
@@ -229,7 +232,8 @@ struct DiagnosticsStaticConfig {
     std::string output_target; // drive / root only
     uint32_t audio_track_count = 0;
     bool audio_present = false;
-    uint32_t video_queue_capacity = 0; // 0 == unbounded
+    uint32_t video_queue_capacity = 0;
+    std::optional<uint64_t> video_queue_byte_capacity;
     uint32_t audio_queue_capacity = 0; // premux bound (bounded)
 };
 
@@ -321,7 +325,8 @@ struct PerfWindowSample {
     uint64_t dropped_backpressure = 0;
     uint64_t dropped_processing_failure = 0;
     uint64_t dropped_ring_eviction = 0;
-    uint64_t duplicated_frames = 0;       // CFR duplicate output frames
+    uint64_t duplicated_frames = 0; // CFR duplicate output frames
+    uint64_t vfr_encoder_heartbeats = 0;
     uint64_t slot_stalls = 0;             // subset of backpressure
     uint64_t queue_saturation_events = 0; // rising-edge crossings of a queue's critical threshold
 };
@@ -352,6 +357,7 @@ struct PerfSessionSummary {
     uint64_t dropped_processing_failure = 0;
     uint64_t dropped_ring_eviction = 0;
     uint64_t duplicated_frames = 0;
+    uint64_t vfr_encoder_heartbeats = 0;
     uint64_t slot_stalls = 0;
     uint64_t queue_saturation_events = 0;
     EncoderInitInfo encoder_init;
@@ -428,6 +434,7 @@ class PipelineDiagnosticsAggregator {
     // A CFR duplicate output frame was emitted (the last real frame re-submitted
     // to fill a scheduled output slot that produced no new source frame).
     void OnFrameDuplicated() noexcept;
+    void OnVfrEncoderHeartbeat() noexcept;
     // Adapter roles are recorded separately: capture-side, processing-side and
     // encoder-side facts must stay attributable to the role they describe.
     void SetCaptureAdapter(int64_t luid, uint32_t vendor_id) noexcept;
@@ -442,6 +449,7 @@ class PipelineDiagnosticsAggregator {
     // Retained-frame reuse (CV-RETAIN-001..004, CV-CURSOR-001..003, CV-PACING-001).
     void OnScreenGenerationChanged() noexcept;
     void OnWebcamGenerationChanged() noexcept;
+    void OnVisualHistorySample(bool busy, bool missing) noexcept;
     void OnCursorOnlyCaptureEventIgnored() noexcept;   // Ignorable-classified OD acquire
     void OnPhaseRingCursorOnlyEventIgnored() noexcept; // CursorOnly-classified: no ring entry made
     void OnFullComposition() noexcept;                 // a real composite+convert ran
@@ -492,7 +500,7 @@ class PipelineDiagnosticsAggregator {
     void OnAudioSourceHealth(uint32_t track_id, uint32_t degraded_sources, uint32_t total_sources,
                              uint32_t degraded_source_kinds = 0, bool endpoint_in_use = false) noexcept;
     // Queues
-    void OnVideoQueueDepth(uint32_t depth) noexcept;  // post-encode mux queue
+    void OnMuxQueueDepth(const MuxQueue::Measurements& queue) noexcept;
     void OnAudioPremuxDepth(uint32_t depth) noexcept; // bounded premux
     // Mux / Disk (MuxThread)
     void OnMuxPacket(uint64_t bytes) noexcept;
@@ -615,12 +623,14 @@ class PipelineDiagnosticsAggregator {
     uint64_t forced_keyframes_ = 0;
     uint64_t slot_stalls_ = 0;
     uint64_t frames_duplicated_ = 0;
+    uint64_t vfr_encoder_heartbeats_ = 0;
     uint64_t output_ts_mismatches_ = 0;
     uint64_t keyframe_prediction_mismatches_ = 0;
 
     // Retained-frame reuse counters
     uint64_t screen_generation_changes_ = 0;
     uint64_t webcam_generation_changes_ = 0;
+    std::optional<VisualSamplerCounters> visual_sampler_;
     uint64_t cursor_only_capture_events_ignored_ = 0;
     uint64_t phase_ring_cursor_only_events_ignored_ = 0;
     uint64_t full_compositions_ = 0;
@@ -646,14 +656,16 @@ class PipelineDiagnosticsAggregator {
     uint32_t audio_discontinuity_frames_longest_ = 0;
     // Per-track degraded/total capture-source counts. Array size
     // mirrors CodecPrivateData::kMaxAudioTracks; summed in BuildSnapshot.
-    std::array<uint32_t, 3> audio_degraded_sources_{};
-    std::array<uint32_t, 3> audio_degraded_source_kinds_{};
-    std::array<bool, 3> audio_endpoint_in_use_{};
-    std::array<uint32_t, 3> audio_total_sources_{};
+    std::array<uint32_t, exosnap::engine::kMaxAudioTracks> audio_degraded_sources_{};
+    std::array<uint32_t, exosnap::engine::kMaxAudioTracks> audio_degraded_source_kinds_{};
+    std::array<bool, exosnap::engine::kMaxAudioTracks> audio_endpoint_in_use_{};
+    std::array<uint32_t, exosnap::engine::kMaxAudioTracks> audio_total_sources_{};
 
     // Queues
     uint32_t video_queue_depth_ = 0;
     uint32_t video_queue_peak_ = 0;
+    std::optional<uint64_t> mux_queue_bytes_;
+    std::optional<uint64_t> mux_queue_peak_bytes_;
     uint32_t audio_premux_depth_ = 0;
     uint32_t audio_premux_peak_ = 0;
     // Queue-saturation event counter: cumulative rising-edge crossings of a
@@ -701,8 +713,6 @@ class PipelineDiagnosticsAggregator {
     // Classifier sustained-condition counters
     int sustain_capture_ = 0;
     int sustain_compositor_ = 0;
-    int sustain_gpu_ = 0;
-    double gpu_exec_p99_ms_ = 0.0; // refreshed by BuildSnapshot before Classify
     int sustain_encoder_ = 0;
     int sustain_audio_ = 0;
     int sustain_muxer_ = 0;
@@ -713,14 +723,14 @@ class PipelineDiagnosticsAggregator {
     // A/V clock slaving: latest per-track raw drift, residual (raw minus applied
     // compensation) and compensation rate (ppm). Array size mirrors
     // CodecPrivateData::kMaxAudioTracks. Protected by mutex_.
-    std::array<double, 3> audio_clock_raw_ms_{};
-    std::array<double, 3> audio_clock_residual_ms_{};
-    std::array<double, 3> audio_clock_ppm_{};
-    std::array<bool, 3> audio_clock_valid_{};
+    std::array<double, exosnap::engine::kMaxAudioTracks> audio_clock_raw_ms_{};
+    std::array<double, exosnap::engine::kMaxAudioTracks> audio_clock_residual_ms_{};
+    std::array<double, exosnap::engine::kMaxAudioTracks> audio_clock_ppm_{};
+    std::array<bool, exosnap::engine::kMaxAudioTracks> audio_clock_valid_{};
     // Latched per track: this track's drift figures are known-invalid, so the
     // snapshot must say so instead of publishing them as measurements.
-    std::array<bool, 3> audio_clock_faulted_{};
-    std::array<bool, 3> audio_clock_saturated_{};
+    std::array<bool, exosnap::engine::kMaxAudioTracks> audio_clock_faulted_{};
+    std::array<bool, exosnap::engine::kMaxAudioTracks> audio_clock_saturated_{};
 
     // Peak |av_drift_ms| (residual) this session (running maximum). Single source
     // of truth for both the live UI and the session report.

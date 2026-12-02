@@ -14,8 +14,10 @@
 #include <QVariantMap>
 #include <QtQmlIntegration/qqmlintegration.h>
 
+#include <exosnap/engine/overlay_shader.h>
 #include <exosnap/engine/preview_tap.h>
 #include <exosnap/engine/recorder_session.h>
+#include <exosnap/engine/visual_scene_runtime.h>
 
 #include <atomic>
 #include <functional>
@@ -127,6 +129,9 @@ class RecordPreviewAdapter : public QObject {
     Q_INVOKABLE void resetMetrics();
 
     void attachPreviewItem(ExoPreviewItem* item);
+    void setVisualRuntime(std::shared_ptr<exosnap::engine::VisualSceneRuntime>,
+                          exosnap::engine::SceneItemId placement_item);
+    void visualContentChanged();
     void detachPreviewItem(ExoPreviewItem* item);
     void bindRecordingCoordinator(RecordingCoordinator* coordinator);
     void setPreviewTarget(const exosnap::engine::CaptureTarget& target);
@@ -162,7 +167,8 @@ class RecordPreviewAdapter : public QObject {
     void updateMetrics();
     void setStatus(QString status);
     void setError(QString error);
-    void acceptRecordingTexture(void* handle, uint32_t width, uint32_t height, exosnap::engine::PreviewTapDesc tap);
+    void acceptRecordingTexture(void* handle, uint32_t width, uint32_t height,
+                                const exosnap::engine::PreviewTapDesc& tap);
     // Hands the current engine source to the item as a duplicate handle, or
     // records that it is being held until one is available. Idempotent, so every
     // event that can make a consumer appear may simply call it.
@@ -182,6 +188,8 @@ class RecordPreviewAdapter : public QObject {
     std::unique_ptr<WgcCaptureHubService> wgc_source_;
     std::optional<exosnap::engine::CaptureTarget> selected_target_;
     QPointer<ExoPreviewItem> item_;
+    std::shared_ptr<exosnap::engine::VisualSceneRuntime> visual_runtime_;
+    exosnap::engine::SceneItemId placement_item_;
     QTimer metrics_timer_;
     QTimer preview_update_timer_;
     QElapsedTimer last_preview_update_;

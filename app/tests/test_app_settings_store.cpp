@@ -8,14 +8,86 @@
 
 #include <string>
 
-#include "services/ElevatedRelaunch.h"
 #include "settings/AppSettingsStore.h"
+#include "settings/ConfigPaths.h"
 
 namespace exosnap {
 namespace {
 
 QString TempSettingsPath(const QTemporaryDir& temp_dir) {
     return QDir(temp_dir.path()).filePath(QStringLiteral("settings.ini"));
+}
+
+class PortableDataDirectoryTest : public ::testing::Test {
+  protected:
+    void SetUp() override {
+        qunsetenv("EXOSNAP_CONFIG_DIR");
+        ASSERT_TRUE(package_.isValid());
+        const QDir root(package_.path());
+        ASSERT_TRUE(root.mkdir(QStringLiteral("runtime")));
+        runtime_ = root.filePath(QStringLiteral("runtime"));
+        QFile launcher(root.filePath(QStringLiteral("ExoSnap.exe")));
+        ASSERT_TRUE(launcher.open(QIODevice::WriteOnly));
+    }
+
+    void TearDown() override {
+        EXPECT_TRUE(settings::InitializePortableDataDir({}).isEmpty());
+        if (original_override_.isNull())
+            qunsetenv("EXOSNAP_CONFIG_DIR");
+        else
+            qputenv("EXOSNAP_CONFIG_DIR", original_override_);
+    }
+
+    void WriteMarker(const QByteArray& contents) {
+        QFile marker(QDir(package_.path()).filePath(QStringLiteral("portable.toml")));
+        ASSERT_TRUE(marker.open(QIODevice::WriteOnly | QIODevice::Truncate));
+        EXPECT_EQ(marker.write(contents), contents.size());
+    }
+
+    QByteArray original_override_ = qgetenv("EXOSNAP_CONFIG_DIR");
+    QTemporaryDir package_;
+    QString runtime_;
+};
+
+TEST_F(PortableDataDirectoryTest, RelativeDataIsResolvedFromLauncherAndKeepsItsFormat) {
+    ASSERT_TRUE(settings::InitializePortableDataDir(runtime_).isEmpty());
+    EXPECT_TRUE(settings::ResolvePersistenceOverride().isEmpty());
+    WriteMarker("data_path = \"./data\"\n");
+    ASSERT_TRUE(settings::InitializePortableDataDir(runtime_).isEmpty());
+    const QString data = QDir(package_.path()).filePath(QStringLiteral("data"));
+    EXPECT_EQ(settings::ResolveAppConfigDir(), data);
+    EXPECT_EQ(settings::ResolveAppDataDir(), data);
+    EXPECT_EQ(settings::ResolveAppCacheDir(), QDir(data).filePath(QStringLiteral("cache")));
+    EXPECT_TRUE(QFileInfo::exists(data));
+}
+
+TEST_F(PortableDataDirectoryTest, AbsolutePathIsSupportedAndRuntimeCannotOwnData) {
+    const QTemporaryDir external;
+    ASSERT_TRUE(external.isValid());
+    WriteMarker("data_path = '" + external.path().toUtf8() + "'\n");
+    ASSERT_TRUE(settings::InitializePortableDataDir(runtime_).isEmpty());
+    EXPECT_EQ(settings::ResolvePersistenceOverride(), external.path());
+
+    WriteMarker("data_path = \"./runtime/data\"\n");
+    EXPECT_FALSE(settings::InitializePortableDataDir(runtime_).isEmpty());
+    EXPECT_FALSE(QFileInfo::exists(QDir(runtime_).filePath(QStringLiteral("data"))));
+    EXPECT_TRUE(settings::ResolvePersistenceOverride().isEmpty());
+    WriteMarker("data_path = \"./runtime.old/data\"\n");
+    EXPECT_FALSE(settings::InitializePortableDataDir(runtime_).isEmpty());
+    EXPECT_FALSE(QFileInfo::exists(QDir(package_.path()).filePath(QStringLiteral("runtime.old"))));
+    WriteMarker("data_path = \"./runtime.new.hoist/data\"\n");
+    EXPECT_FALSE(settings::InitializePortableDataDir(runtime_).isEmpty());
+}
+
+TEST_F(PortableDataDirectoryTest, InvalidOrUnwritableMarkerFailsUnlessToolingOverridesIt) {
+    WriteMarker("data_path = \"./ExoSnap.exe\"\n");
+    EXPECT_FALSE(settings::InitializePortableDataDir(runtime_).isEmpty());
+    WriteMarker("data_path = false\n");
+    EXPECT_FALSE(settings::InitializePortableDataDir(runtime_).isEmpty());
+
+    qputenv("EXOSNAP_CONFIG_DIR", "tooling-profile");
+    EXPECT_TRUE(settings::InitializePortableDataDir(runtime_).isEmpty());
+    EXPECT_EQ(settings::ResolvePersistenceOverride(), QStringLiteral("tooling-profile"));
 }
 
 } // namespace
@@ -43,6 +115,8 @@ TEST(AppSettingsStoreTest, AppSettingsStore_LoadMissingFile_ReturnsDefaults) {
 
     AppSettingsStore store(TempSettingsPath(temp_dir));
     const PersistedAppSettings loaded = store.Load();
+    EXPECT_FALSE(loaded.ask_admin_for_diagnostics);
+    EXPECT_EQ(loaded.developer_log_level, QStringLiteral("Info"));
 
     // Every hotkey ships unset; no action has a non-empty factory default.
     EXPECT_TRUE(loaded.hotkey_bindings[0].isEmpty());
@@ -73,6 +147,23 @@ TEST(AppSettingsStoreTest, AppSettingsStore_SaveAndLoad_HotkeyBindings) {
     EXPECT_EQ(loaded.hotkey_bindings[1], QStringLiteral("Ctrl+Shift+F11"));
     EXPECT_EQ(loaded.hotkey_bindings[2], QStringLiteral("Alt+F8"));
     EXPECT_EQ(loaded.hotkey_bindings[3], QStringLiteral("Ctrl+Alt+M"));
+}
+
+TEST(AppSettingsStoreTest, DiagnosticsElevationRequiresAnExplicitOptIn) {
+    QTemporaryDir temp_dir;
+    ASSERT_TRUE(temp_dir.isValid());
+    const QString path = TempSettingsPath(temp_dir);
+    AppSettingsStore store(path);
+
+    PersistedAppSettings settings;
+    settings.ask_admin_for_diagnostics = true;
+    ASSERT_TRUE(store.Save(settings));
+    EXPECT_TRUE(store.Load().ask_admin_for_diagnostics);
+
+    QSettings raw(path, QSettings::IniFormat);
+    raw.setValue(QStringLiteral("developer/ask_admin_for_diagnostics"), QStringLiteral("invalid"));
+    raw.sync();
+    EXPECT_FALSE(store.Load().ask_admin_for_diagnostics);
 }
 
 TEST(AppSettingsStoreTest, AppSettingsStore_SaveAndLoad_WindowGeometry) {
@@ -358,59 +449,32 @@ TEST(AppSettingsStoreTest, AppSettingsStore_MissingShowNotifications_DefaultsToT
     EXPECT_TRUE(loaded.show_notifications);
 }
 
-// open_editor_when_finished round-trip tests. Was a debug-only
-// roadmap-dummy toggle (no engine setting backed it, no Release row existed);
-// now a real, persisted preference: default ON (recording completion opens
-// the Edit overlay directly), OFF falls back to a notification toast
-// offering Edit/Show-in-folder instead.
-TEST(AppSettingsStoreTest, AppSettingsStore_DefaultOpenEditorWhenFinishedIsTrue) {
-    PersistedAppSettings settings;
-    EXPECT_TRUE(settings.open_editor_when_finished);
+TEST(AppSettingsStoreTest, ObsoleteEditorPreferenceIsIgnored) {
+    for (bool old_value : {false, true}) {
+        QTemporaryDir temp_dir;
+        ASSERT_TRUE(temp_dir.isValid());
+        const QString settings_path = TempSettingsPath(temp_dir);
+        {
+            QSettings settings(settings_path, QSettings::IniFormat);
+            settings.setValue(QStringLiteral("editor/open_editor_when_finished"), old_value);
+            settings.sync();
+        }
+        AppSettingsStore store(settings_path);
+        const PersistedAppSettings loaded = store.Load();
+        EXPECT_TRUE(loaded.show_notifications);
+        EXPECT_FALSE(loaded.minimize_to_tray);
+        ASSERT_TRUE(store.Save(loaded));
+    }
 }
 
-TEST(AppSettingsStoreTest, AppSettingsStore_SaveAndLoad_OpenEditorWhenFinished_True) {
-    QTemporaryDir temp_dir;
-    ASSERT_TRUE(temp_dir.isValid());
-
-    AppSettingsStore store(TempSettingsPath(temp_dir));
-    PersistedAppSettings settings;
-    settings.open_editor_when_finished = true;
-    ASSERT_TRUE(store.Save(settings));
-
-    const PersistedAppSettings loaded = store.Load();
-    EXPECT_TRUE(loaded.open_editor_when_finished);
-}
-
-TEST(AppSettingsStoreTest, AppSettingsStore_SaveAndLoad_OpenEditorWhenFinished_False) {
-    QTemporaryDir temp_dir;
-    ASSERT_TRUE(temp_dir.isValid());
-
-    AppSettingsStore store(TempSettingsPath(temp_dir));
-    PersistedAppSettings settings;
-    settings.open_editor_when_finished = false;
-    ASSERT_TRUE(store.Save(settings));
-
-    const PersistedAppSettings loaded = store.Load();
-    EXPECT_FALSE(loaded.open_editor_when_finished);
-}
-
-TEST(AppSettingsStoreTest, AppSettingsStore_MissingOpenEditorWhenFinished_DefaultsToTrue) {
+TEST(AppSettingsStoreTest, FreshSettingsDoNotPersistEditorPreference) {
     QTemporaryDir temp_dir;
     ASSERT_TRUE(temp_dir.isValid());
     const QString settings_path = TempSettingsPath(temp_dir);
-
-    // Write a file without the open_editor_when_finished key in [editor].
-    {
-        QSettings s(settings_path, QSettings::IniFormat);
-        s.beginGroup(QStringLiteral("overlay"));
-        s.setValue(QStringLiteral("show_recording_overlay"), true);
-        s.endGroup();
-        s.sync();
-    }
-
     AppSettingsStore store(settings_path);
-    const PersistedAppSettings loaded = store.Load();
-    EXPECT_TRUE(loaded.open_editor_when_finished);
+    ASSERT_TRUE(store.Save({}));
+    QSettings settings(settings_path, QSettings::IniFormat);
+    EXPECT_FALSE(settings.contains(QStringLiteral("editor/open_editor_when_finished")));
 }
 
 TEST(AppSettingsStoreTest, AppSettingsStore_Save_RemovesLegacyGroups) {
@@ -994,4 +1058,56 @@ TEST(AppSettingsStoreTest, AppSettingsStore_SaveRemovesTheLegacyThemeIdKey) {
     s.endGroup();
 }
 
+} // namespace exosnap
+
+namespace exosnap {
+TEST(AppSettingsStoreTest, LanguagePreferenceRoundTripsStableTokensAndRejectsUnknownValues) {
+    QTemporaryDir directory;
+    ASSERT_TRUE(directory.isValid());
+    AppSettingsStore store(TempSettingsPath(directory));
+    EXPECT_EQ(store.Load().ui_language, QStringLiteral("system"));
+    for (const QString& token : {QStringLiteral("system"), QStringLiteral("en"), QStringLiteral("de")}) {
+        PersistedAppSettings settings;
+        settings.ui_language = token;
+        ASSERT_TRUE(store.Save(settings));
+        EXPECT_EQ(store.Load().ui_language, token);
+    }
+    QSettings raw(TempSettingsPath(directory), QSettings::IniFormat);
+    raw.setValue(QStringLiteral("appearance/ui_language"), QStringLiteral("Deutsch"));
+    raw.sync();
+    EXPECT_EQ(store.Load().ui_language, QStringLiteral("system"));
+}
+} // namespace exosnap
+namespace exosnap {
+TEST(AppSettingsStoreTest, HiddenWindowRulesRoundTripWithoutSessionState) {
+    QTemporaryDir directory;
+    ASSERT_TRUE(directory.isValid());
+    AppSettingsStore store(directory.filePath(QStringLiteral("settings.ini")));
+    PersistedAppSettings settings;
+    HiddenCaptureRule title;
+    title.id = QStringLiteral("title-rule");
+    title.text = QStringLiteral("Document");
+    title.title_match = HiddenCaptureTitleMatch::Equals;
+    title.case_sensitive = true;
+    title.application_scope = QStringLiteral("application");
+    title.enabled = false;
+    HiddenCaptureRule application;
+    application.id = QStringLiteral("app-rule");
+    application.kind = HiddenCaptureRuleKind::Application;
+    application.application_scope = QStringLiteral("application");
+    settings.hidden_window_rules = {title, application};
+    ASSERT_TRUE(store.Save(settings));
+    const auto loaded = store.Load();
+    ASSERT_EQ(loaded.hidden_window_rules.size(), 2);
+    EXPECT_EQ(loaded.hidden_window_rules[0].id, title.id);
+    EXPECT_EQ(loaded.hidden_window_rules[0].text, title.text);
+    EXPECT_EQ(loaded.hidden_window_rules[0].title_match, HiddenCaptureTitleMatch::Equals);
+    EXPECT_TRUE(loaded.hidden_window_rules[0].case_sensitive);
+    EXPECT_FALSE(loaded.hidden_window_rules[0].enabled);
+    EXPECT_EQ(loaded.hidden_window_rules[1].kind, HiddenCaptureRuleKind::Application);
+    EXPECT_EQ(loaded.hidden_window_rules[1].application_scope, application.application_scope);
+    settings.hidden_window_rules.clear();
+    ASSERT_TRUE(store.Save(settings));
+    EXPECT_TRUE(store.Load().hidden_window_rules.empty());
+}
 } // namespace exosnap

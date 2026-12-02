@@ -1,207 +1,202 @@
-import QtQuick
-import QtQuick.Controls
-import QtQuick.Shapes
+pragma ComponentBehavior: Bound
 
-// Player frame of the Edit surface: the decoded picture, a floating play/pause
-// toggle, and the clip's own meta line in the corner.
-//
-// The picture is ExoEditPlayerItem, a scene-graph item — there is no native
-// child window anywhere in this component, so the toggle and the meta line are
-// ordinary QML items composited over it rather than siblings fighting a HWND.
+import QtQuick
+import QtQuick.Controls.Basic
+import QtQuick.Layouts
+
 Rectangle {
     id: root
-
     required property EditPlayerAdapter player
     required property EditSessionAdapter session
-
-    color: ExoTheme.surfaceRaised
+    signal openMedia()
+    signal chooseAudioRequested()
+    objectName: "editViewer"
+    color: ExoTheme.overlaySurface
+    radius: ExoTheme.radiusMd
     border.width: 1
-    border.color: ExoTheme.line
-    radius: ExoTheme.radiusLg
+    border.color: ExoTheme.overlayLine
     clip: true
 
-    gradient: Gradient {
-        GradientStop {
-            position: 0.0
-            color: ExoTheme.surfaceRaised
-        }
-
-        GradientStop {
-            position: 1.0
-            color: ExoTheme.background
+    readonly property var clipDetails: session.selectedClipDetails
+    readonly property var videoValues: session.videoProperties(clipDetails.id || 0, session.positionUs)
+    property real rotationPointerAngle: 0
+    property real rotationAccumulated: 0
+    property real rotationOrigin: 0
+    function beginRotation(initialDegrees: real, pointerRadians: real): void {
+        rotationOrigin = initialDegrees;
+        rotationPointerAngle = pointerRadians;
+        rotationAccumulated = 0;
+    }
+    function rotationAt(pointerRadians: real): real {
+        const delta = pointerRadians - rotationPointerAngle;
+        rotationAccumulated += Math.atan2(Math.sin(delta), Math.cos(delta));
+        rotationPointerAngle = pointerRadians;
+        return rotationOrigin + rotationAccumulated * 180 / Math.PI;
+    }
+    activeFocusOnTab: true
+    Keys.onPressed: event => {
+        if (event.key === Qt.Key_K && event.modifiers === Qt.NoModifier && !event.isAutoRepeat) {
+            root.session.autoKey = !root.session.autoKey;
+            event.accepted = true;
+        } else if (event.key === Qt.Key_Escape && root.session.dragActive) {
+            root.session.cancelClipDrag();
+            event.accepted = true;
         }
     }
-
     ExoEditPlayerItem {
         id: surface
-
-        anchors {
-            fill: parent
-            margins: ExoTheme.spacingSm
-        }
-        playerAdapter: root.player
+        objectName: "editViewerSurface"
+        anchors.fill: parent
+        visible: root.player.harnessStillSource.toString().length === 0
+        playerAdapter: visible ? root.player : null
         cornerRadius: ExoTheme.radiusMd
     }
-
+    Image {
+        id: harnessStill
+        objectName: "editHarnessStill"
+        anchors.fill: parent
+        source: root.player.harnessStillSource
+        sourceSize: Qt.size(width, height)
+        fillMode: Image.PreserveAspectFit
+        visible: source.toString().length > 0
+        Accessible.ignored: true
+    }
+    Item {
+        id: outputBox
+        anchors.centerIn: parent
+        width: Math.min(root.width, root.height * (root.clipDetails.outputAspect || 1))
+        height: width / (root.clipDetails.outputAspect || 1)
+        visible: (root.clipDetails.video ?? false) && root.session.selectedClipIds.length === 1 && root.session.positionUs >= (root.clipDetails.startUs || 0) && root.session.positionUs < (root.clipDetails.endUs || 0)
+        enabled: !root.session.trackLocked(root.clipDetails.trackId || 0)
+        Item {
+            id: transformBox
+            readonly property real baseWidth: Math.min(outputBox.width, outputBox.height * (root.clipDetails.sourceAspect || 1))
+            readonly property real baseHeight: baseWidth / (root.clipDetails.sourceAspect || 1)
+            property real draftX: 0
+            property real draftY: 0
+            property real draftScale: 1
+            property real draftRotation: 0
+            readonly property bool dragging: transformMouse.pressed && root.session.videoPreviewActive
+            width: baseWidth * (dragging ? draftScale : (root.videoValues[2]?.value ?? 1))
+            height: baseHeight * (dragging ? draftScale : (root.videoValues[2]?.value ?? 1))
+            x: (outputBox.width - width) / 2 + outputBox.width * (dragging ? draftX : (root.videoValues[0]?.value ?? 0))
+            y: (outputBox.height - height) / 2 + outputBox.height * (dragging ? draftY : (root.videoValues[1]?.value ?? 0))
+            rotation: dragging ? draftRotation : (root.videoValues[3]?.value ?? 0)
+            Rectangle { anchors.fill: parent; color: "transparent"; border.color: ExoTheme.accent; border.width: root.activeFocus ? 2 : 1; Accessible.ignored: true }
+            Rectangle { width: 12; height: 12; anchors.right: parent.right; anchors.bottom: parent.bottom; color: ExoTheme.accent; Accessible.ignored: true }
+            Rectangle { width: 12; height: 12; radius: 6; anchors.right: parent.right; anchors.top: parent.top; color: ExoTheme.accent; Accessible.ignored: true }
+            MouseArea {
+                id: transformMouse
+                anchors.fill: parent
+                cursorShape: Qt.SizeAllCursor
+                property point origin
+                property var initial: []
+                property int operation: 0
+                onPressed: mouse => {
+                    root.forceActiveFocus();
+                    root.player.setPlaying(false);
+                    initial = root.videoValues.map(row => row.value);
+                    origin = mapToItem(outputBox, mouse.x, mouse.y);
+                    root.beginRotation(initial[3], Math.atan2(origin.y - outputBox.height * (0.5 + initial[1]), origin.x - outputBox.width * (0.5 + initial[0])));
+                    operation = mouse.x > width - 24 ? (mouse.y < 24 ? 2 : mouse.y > height - 24 ? 1 : 0) : 0;
+                    transformBox.draftX = initial[0];
+                    transformBox.draftY = initial[1];
+                    transformBox.draftScale = initial[2];
+                    transformBox.draftRotation = initial[3];
+                    mouse.accepted = root.session.beginVideoTransformDrag(root.clipDetails.id || 0);
+                }
+                onPositionChanged: mouse => {
+                    if (!pressed || !root.session.dragActive)
+                        return;
+                    const point = mapToItem(outputBox, mouse.x, mouse.y);
+                    if (operation === 0) {
+                        transformBox.draftX = initial[0] + (point.x - origin.x) / outputBox.width;
+                        transformBox.draftY = initial[1] + (point.y - origin.y) / outputBox.height;
+                    } else {
+                        const centerX = outputBox.width * (0.5 + initial[0]);
+                        const centerY = outputBox.height * (0.5 + initial[1]);
+                        if (operation === 1)
+                            transformBox.draftScale = initial[2] * Math.hypot(point.x - centerX, point.y - centerY) / Math.max(1, Math.hypot(origin.x - centerX, origin.y - centerY));
+                        else
+                            transformBox.draftRotation = root.rotationAt(Math.atan2(point.y - centerY, point.x - centerX));
+                    }
+                    root.session.updateVideoTransformDrag(transformBox.draftX, transformBox.draftY, transformBox.draftScale, transformBox.draftRotation);
+                }
+                onReleased: if (root.session.dragActive) root.session.commitClipDrag()
+                onCanceled: root.session.cancelClipDrag()
+            }
+        }
+    }
+    ColumnLayout {
+        anchors.centerIn: parent
+        width: Math.min(440, root.width - 32)
+        spacing: ExoTheme.spacingSm
+        visible: root.session.durationMs === 0
+        Label {
+            objectName: "editEmptyViewerTitle"
+            Layout.fillWidth: true
+            text: qsTr("No media in the timeline yet")
+            color: ExoTheme.overlayInk
+            font.family: ExoTheme.sansFamily
+            font.pixelSize: ExoTheme.fontBody
+            horizontalAlignment: Text.AlignHCenter
+            wrapMode: Text.Wrap
+        }
+        Label {
+            Layout.fillWidth: true
+            text: qsTr("Add a recording or drag a file onto the timeline.")
+            color: ExoTheme.overlayInkSecondary
+            horizontalAlignment: Text.AlignHCenter
+            wrapMode: Text.Wrap
+        }
+        ExoButton {
+            objectName: "editOpenMedia"
+            Layout.alignment: Qt.AlignHCenter
+            leadingGlyph: ExoGlyph.Folder
+            text: qsTr("Open media")
+            onClicked: root.openMedia()
+        }
+    }
     Label {
         anchors.centerIn: parent
-        text: surface.errorText !== "" ? surface.errorText : root.player.placeholderText
+        width: Math.min(440, root.width - 32)
+        objectName: "editViewerReason"
+        visible: root.session.durationMs > 0 && !surface.hasFrame && !harnessStill.visible
+        text: surface.errorText.length > 0 ? qsTr("Preview unavailable. Export options are checked separately.") : root.player.placeholderText
         textFormat: Text.PlainText
         horizontalAlignment: Text.AlignHCenter
-        wrapMode: Text.WordWrap
-        visible: !surface.hasFrame && (surface.errorText !== "" || root.player.placeholderText !== "")
-        width: parent.width - 2 * ExoTheme.spacingXl
-        color: ExoTheme.textMuted
-        font {
-            family: ExoTheme.sansFamily
-            pixelSize: ExoTheme.fontBody
+        wrapMode: Text.Wrap
+        color: ExoTheme.overlayInkMuted
+    }
+    Rectangle {
+        anchors.top: parent.top
+        anchors.horizontalCenter: parent.horizontalCenter
+        anchors.topMargin: ExoTheme.spacingSm
+        width: Math.min(parent.width - 24, 440)
+        height: stateLabel.implicitHeight + 16
+        radius: ExoTheme.radiusSm
+        color: ExoTheme.overlaySurface
+        border.color: ExoTheme.overlayLine
+        objectName: "editViewerStateBadge"
+        visible: (surface.hasFrame || harnessStill.visible) && (root.player.seekPending || root.player.previewState === EditPlayerAdapter.Degraded || root.player.previewState === EditPlayerAdapter.Failed)
+        Label {
+            id: stateLabel
+            anchors.fill: parent
+            anchors.margins: 8
+            text: root.player.seekPending ? qsTr("Preview pending") : root.player.placeholderText
+            wrapMode: Text.Wrap
+            horizontalAlignment: Text.AlignHCenter
+            color: ExoTheme.overlayInk
+            Accessible.role: Accessible.AlertMessage
         }
     }
-
-    // QCR-504. This was a Rectangle with a MouseArea that CLAIMED
-    // Accessible.Button: the editor's central transport control was mouse-only,
-    // not in the tab order, and inert to Enter/Space. An AbstractButton keeps
-    // the drawing exactly as it was and makes the claim true; the timeline
-    // below adds the rest of the keyboard contract.
-    AbstractButton {
-        id: playToggle
-
-        objectName: "editPlayerToggle"
-        anchors.centerIn: parent
-        implicitWidth: 60
-        implicitHeight: 60
-        // Nothing to transport without a decodable clip — and the toggle would
-        // otherwise sit on top of the placeholder that says so.
-        //
-        // Deliberately still bound to clipOpen alone, NOT to the fade below.
-        // QCR-504 made this a real control in the tab order, reachable by
-        // Enter/Space; `visible: false` would take it back out of both. The
-        // opacity does the hiding, and hover brings it back before any pointer
-        // can reach it, so a faded toggle is never an unmarked hit target.
-        visible: root.player.clipOpen
-        // The picture is the subject of this surface; the transport is not. It
-        // stands while the preview is paused (the surface has to say how to
-        // start it), while the pointer or the keyboard is on it, and for a
-        // moment after a transport change so the new state is legible before it
-        // clears. A scrub hides it outright: the drag is aimed at the frame
-        // under the playhead, which is exactly what an overlay would cover.
-        opacity: root.player.scrubbing ? 0.0
-                 : (!root.player.playing || playToggle.hovered || playToggle.visualFocus
-                    || transportHold.running) ? 1.0 : 0.0
-        hoverEnabled: true
-        focusPolicy: Qt.StrongFocus
-        Accessible.role: Accessible.Button
-        Accessible.name: root.player.playing ? qsTr("Pause preview") : qsTr("Play preview")
-        onClicked: root.player.togglePlay()
-
-        Behavior on opacity {
-            NumberAnimation {
-                duration: ExoTheme.animMedium
-                easing.type: Easing.OutCubic
-            }
-        }
-
-        HoverHandler {
-            cursorShape: Qt.PointingHandCursor
-        }
-
-        // The confirmation half of the contract: pressing play swaps the glyph
-        // to pause, and that swap has to be seen before the toggle clears.
-        Timer {
-            id: transportHold
-
-            interval: 900
-        }
-
-        Connections {
-            target: root.player
-
-            function onPlayingChanged(): void {
-                // Not for the pause and resume a scrub performs on its own. The
-                // adapter clears `scrubbing` only after that resume, so this
-                // sees the drag still in progress and stays quiet — otherwise
-                // every scrub of a playing clip ended in a pause glyph fading
-                // out over the frame the user just went looking for.
-                if (!root.player.scrubbing)
-                    transportHold.restart();
-            }
-        }
-
-        background: Rectangle {
-            radius: 30
-            color: playToggle.hovered ? ExoTheme.surfaceHover : ExoTheme.surface
-            opacity: 0.85
-            // The focus ring is the same `text` hairline every other control
-            // uses; at rest the toggle keeps its own quiet boundary.
-            border.width: playToggle.visualFocus ? 2 : 1
-            border.color: playToggle.visualFocus ? ExoTheme.text : ExoTheme.lineStrong
-        }
-
-        contentItem: Item {
-            Shape {
-                anchors.centerIn: parent
-                width: 20
-                height: 22
-                visible: !root.player.playing
-                preferredRendererType: Shape.CurveRenderer
-
-                ShapePath {
-                    fillColor: ExoTheme.text
-                    strokeWidth: -1
-                    startX: 3
-                    startY: 0
-
-                    PathLine {
-                        x: 20
-                        y: 11
-                    }
-
-                    PathLine {
-                        x: 3
-                        y: 22
-                    }
-
-                    PathLine {
-                        x: 3
-                        y: 0
-                    }
-                }
-            }
-
-            Row {
-                anchors.centerIn: parent
-                spacing: 6
-                visible: root.player.playing
-
-                Rectangle {
-                    width: 5
-                    height: 22
-                    radius: 1
-                    color: ExoTheme.text
-                }
-
-                Rectangle {
-                    width: 5
-                    height: 22
-                    radius: 1
-                    color: ExoTheme.text
-                }
-            }
-        }
-    }
-
-    Label {
-        anchors {
-            right: parent.right
-            bottom: parent.bottom
-            margins: ExoTheme.spacingMd
-        }
-        text: root.session.playerMetaText
-        textFormat: Text.PlainText
-        color: ExoTheme.textDim
-        font {
-            family: ExoTheme.sansFamily
-            pixelSize: ExoTheme.fontCaption
-        }
+    ExoButton {
+        objectName: "editViewerAudioChoice"
+        anchors.bottom: parent.bottom
+        anchors.horizontalCenter: parent.horizontalCenter
+        anchors.bottomMargin: ExoTheme.spacingMd
+        visible: root.session.sourceAudioChoices.length > 0
+        text: qsTr("Choose source audio")
+        onClicked: root.chooseAudioRequested()
     }
 }

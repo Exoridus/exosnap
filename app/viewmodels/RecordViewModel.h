@@ -1,5 +1,7 @@
 #pragma once
 
+#include <exosnap/engine/audio_limits.h>
+
 #include <algorithm>
 #include <array>
 #include <cctype>
@@ -50,9 +52,9 @@ enum class UiRecordingState {
 };
 
 [[nodiscard]] inline bool IsWebcamOverlayEditable(UiRecordingState state) noexcept {
-    return state == UiRecordingState::Ready || state == UiRecordingState::Countdown ||
-           state == UiRecordingState::Recording || state == UiRecordingState::Paused ||
-           state == UiRecordingState::ArmedFromRecovery;
+    return state == UiRecordingState::Ready || state == UiRecordingState::Completed ||
+           state == UiRecordingState::Countdown || state == UiRecordingState::Recording ||
+           state == UiRecordingState::Paused || state == UiRecordingState::ArmedFromRecovery;
 }
 
 // After recording ends, the WYSIWYG preview must leave "pushed" mode (the engine
@@ -155,10 +157,13 @@ struct UiRecordingResult {
 // which. An empty filter still matches everything, so a caller that does not care
 // is unaffected.
 [[nodiscard]] inline bool CaptureTargetMatchesFilter(const exosnap::engine::CaptureTarget& target,
-                                                     exosnap::engine::CaptureTarget::Kind kind,
-                                                     std::string_view filter) {
+                                                     exosnap::engine::CaptureTarget::Kind kind, std::string_view filter,
+                                                     uintptr_t hwnd = 0) {
     if (target.kind != kind) {
         return false;
+    }
+    if (hwnd != 0) {
+        return kind == exosnap::engine::CaptureTarget::Kind::Window && target.native_id == hwnd;
     }
     if (filter.empty()) {
         return true;
@@ -188,6 +193,7 @@ class RecordViewModel {
     std::uint64_t targets_revision = 0;
     std::vector<std::wstring> target_display_names;
     int selected_target_index = -1;
+    bool audio_configuration_valid = true;
     capability::AudioUiState audio_ui_state;
     capability::AudioPlanResult audio_plan;
     std::vector<capability::AudioTrackPreview> audio_track_preview;
@@ -302,7 +308,7 @@ class RecordViewModel {
     void SetState(UiRecordingState new_state);
     void UpdateStats(const exosnap::engine::SessionStats& stats);
     // Update only the audio meter RMS fields — used by the high-cadence recording meter path.
-    void UpdateMeterRms(const std::array<float, 3>& per_track_rms);
+    void UpdateMeterRms(const std::array<float, exosnap::engine::kMaxAudioTracks>& per_track_rms);
     void SetResult(const UiRecordingResult& result);
     void ResetStats();
     void ClearCompletedResult();
@@ -324,7 +330,8 @@ class RecordViewModel {
     void ClearRecentRecordings();
     [[nodiscard]] bool HasRecentRecordings() const noexcept;
     void ApplyTargetKind(capability::CaptureTargetKind kind);
-    void ApplyTargetKindPreservingAudio(capability::CaptureTargetKind kind);
+    void ApplyTargetKindPreservingAudio(capability::CaptureTargetKind kind,
+                                        const engine::AudioIntent* intent = nullptr);
     void RebuildAudioPlan();
 
     // Formatting helpers

@@ -1,4 +1,7 @@
+#include <exosnap/engine/audio_track_model.h>
 #include <gtest/gtest.h>
+#include <optional>
+#include <string>
 
 #include "mic_meter_service.h"
 

@@ -20,6 +20,20 @@ Atomic save uses a temporary sibling and commit/rename. A failed save is a repor
 
 `settings.ini` load distinguishes absence, successful read and an existing unreadable file. Automatic housekeeping must not overwrite an unreadable file with defaults. The first explicit user change may move the unreadable file aside to `settings.ini.corrupt` and write a fresh state. Window geometry or a one-time startup flag is not such consent.
 
+## Editable projects
+
+The editor owns user-selected `.exoproj` documents and its separate local recovery directory. Timeline content and source bindings do not belong to recording presets, the history database or editor layout preferences. See [editable projects](edit-and-export.md#editable-projects) for the file, revision, recovery and media identity contracts.
+
+## Visual configuration
+
+`RecordingPresetConfig::visual_scene` is the sole editable authority for visual sources and ordered scene items. Webcam and gamepad settings are typed projections for existing callers. Descriptor edits update the scene through pure codecs; provider state and availability never become a second saved configuration. Node operations are host-owned pure edits on one item: moving it to the front or back renumbers every item's `order` densely in the current stable stacking order, hiding sets its `output_visible`, and removal deletes the item and disables its source when no item references it any longer. The host addresses a source without items with a null item ID; projecting it reports default presentation and editing it creates one new item on top. Source and item IDs survive save/load and native imports. Legacy conversion chooses one identity mapping per document or import transaction so an unchanged selected preset still matches live state.
+
+Schema 27 stores the visual contract alongside the existing recording fields. Supported legacy webcam and gamepad fields migrate into source settings and item properties. Unknown types, settings versions and fields remain round-trippable but inactive. An unsupported whole visual contract is read-only and starts no visual providers. Invalid supported settings fail validation instead of being silently replaced. Read-only documents retain their original data.
+
+Settings actions carry the current source/item identity and edit scope. Device choices are cached discovery snapshots; stale or unavailable choices cannot be submitted as new selections. Runtime actions also require the current incarnation. Switching between active-recording and next-recording editing invalidates old controls before rebinding them.
+
+Save validates before replacement, holds the store lock and verifies that the existing bytes have not changed before committing the atomic write. A migration backup preserves the previous document. Unknown data is merged into the serialized supported fields without restoring deliberately removed known controls or sources.
+
 ## Display identity
 
 Saved displays carry a composite `StableDisplayId`: device path, EDID vendor/product, optional serial, and fallback/display labels. Resolution is ranked: exact device path, matching nonempty serial with model identity, an unambiguous model match, and only for a degraded identity lacking a path, the runtime GDI-name fallback.
@@ -39,6 +53,8 @@ An unresolved saved display can be restored when it returns, unless the user del
 ## Other identity and local state
 
 Hotkey storage distinguishes never-configured from deliberately cleared. A sentinel preserves an unset binding across launches instead of reintroducing the default. Startup conflicts can clear a binding; user-chosen losses are reported, while an unavailable shipped default can be logged without a first-run alarm.
+
+The UI-language preference uses stable tokens system, en and de. Translation is installed before product UI construction in both executables. The compiled German QM catalogue is embedded in each executable, including the separately staged updater. English source strings are the fallback. Changing the persisted preference does not replace the running translator. The app passes its effective language to the updater through the presentation-only --ui-language argument; language is not part of the signed handoff or update authorization.
 
 Appearance is a pair of appearance/accent preferences, migrated by defined mappings. Unknown input has a deterministic default. Session-only state, including in-depth diagnostics and verification reinstall, is not saved as a setting. Update-check results also belong to a channel/request generation and are invalidated when the channel changes.
 

@@ -9,6 +9,7 @@
 #include "live_verify/LiveVerifyAutomationState.h"
 #include "live_verify/LiveVerifyCommandPolicy.h"
 #include "live_verify/LiveVerifyProtocol.h"
+#include "models/RecordingCapabilities.h"
 
 #include <gtest/gtest.h>
 
@@ -101,6 +102,32 @@ QVector<AutomationState> InterestingStates() {
     popups_open.notification_hub_open = true;
     states.append(popups_open);
 
+    // The editor in use: on its own page, with a selection, history, monitoring
+    // waiting for a decision and an export outcome up for review.
+    AutomationState editing = EditOpenOnRecord();
+    editing.page = QString::fromLatin1(page_name::kEdit);
+    editing.edit_media_count = 2;
+    editing.edit_clip_count = 4;
+    editing.edit_selected_clip = 3;
+    editing.edit_can_undo = true;
+    editing.edit_monitoring_track_count = 2;
+    editing.edit_monitoring_confirmation_required = true;
+    editing.edit_export_state = QStringLiteral("review");
+    editing.edit_details_panel = QStringLiteral("open");
+    states.append(editing);
+    AutomationState transition_selected = editing;
+    transition_selected.edit_selected_clip = 0;
+    transition_selected.edit_selected_transition = 3;
+    transition_selected.edit_can_redo = true;
+    transition_selected.edit_export_state = QStringLiteral("completed");
+    states.append(transition_selected);
+    // Everything deleted: no session, but the deletion itself can be undone.
+    AutomationState emptied = Ready();
+    emptied.page = QString::fromLatin1(page_name::kEdit);
+    emptied.edit_can_undo = true;
+    emptied.edit_media_count = 1;
+    states.append(emptied);
+
     return states;
 }
 
@@ -162,12 +189,18 @@ TEST(LiveVerifyPolicy, ARefusalAlwaysNamesItsCauseOnBothSides) {
     }
 }
 
-TEST(LiveVerifyPolicy, APreconditionOnlyEverAnswersInvalidStateOrBlocked) {
+TEST(LiveVerifyPolicy, APreconditionDistinguishesStateFromUnavailableProductCapability) {
     for (const AutomationState& state : InterestingStates()) {
         for (const CommandDescriptor& command : AllCommands()) {
             const PreconditionVerdict verdict = Evaluate(command, state);
             if (verdict.allowed())
                 continue;
+            if constexpr (!exosnap::product::kRecordingClipsAvailable) {
+                if (command.name == QLatin1String("clip.request") || command.name == QLatin1String("clip.confirm")) {
+                    EXPECT_EQ(verdict.code, QLatin1String(error_code::kUnavailable));
+                    continue;
+                }
+            }
             EXPECT_TRUE(verdict.code == QLatin1String(error_code::kInvalidState) ||
                         verdict.code == QLatin1String(error_code::kBlocked))
                 << command.name.toStdString() << ": " << verdict.code.toStdString();
@@ -199,6 +232,34 @@ TEST(LiveVerifyPolicy, AnOpenEditSessionOffersTheWholeEditSurface) {
           QStringLiteral("edit.close"), QStringLiteral("ui.navigate")}) {
         EXPECT_TRUE(actions.contains(expected)) << expected.toStdString();
     }
+}
+
+TEST(LiveVerifyPolicy, ReviewActionsRequireTheirVisibleLoadedSurface) {
+    auto state = Ready();
+    EXPECT_FALSE(AvailableActions(state).contains(QStringLiteral("review.edit")));
+    state.review_active = true;
+    auto actions = AvailableActions(state);
+    EXPECT_FALSE(actions.contains(QStringLiteral("review.edit")));
+    EXPECT_FALSE(actions.contains(QStringLiteral("review.playPause")));
+    EXPECT_FALSE(actions.contains(QStringLiteral("review.seek")));
+    state.review_can_play = true;
+    state.review_can_seek = true;
+    state.review_can_edit = true;
+    actions = AvailableActions(state);
+    EXPECT_TRUE(actions.contains(QStringLiteral("review.edit")));
+    EXPECT_TRUE(actions.contains(QStringLiteral("review.playPause")));
+    EXPECT_TRUE(actions.contains(QStringLiteral("review.seek")));
+    const auto snapshot = StateToJson(state, 1);
+    EXPECT_TRUE(snapshot.value(QStringLiteral("reviewActive")).toBool());
+    EXPECT_TRUE(snapshot.value(QStringLiteral("reviewCanPlay")).toBool());
+    EXPECT_TRUE(snapshot.value(QStringLiteral("reviewCanSeek")).toBool());
+    state.page = QString::fromLatin1(page_name::kEdit);
+    EXPECT_FALSE(AvailableActions(state).contains(QStringLiteral("review.edit")));
+    state.page = QString::fromLatin1(page_name::kRecord);
+    state.blocking_surface = QString::fromLatin1(blocking_surface_name::kRecordingError);
+    EXPECT_FALSE(AvailableActions(state).contains(QStringLiteral("review.playPause")));
+    EXPECT_FALSE(AvailableActions(state).contains(QStringLiteral("review.seek")));
+    EXPECT_FALSE(AvailableActions(state).contains(QStringLiteral("review.edit")));
 }
 
 TEST(LiveVerifyPolicy, ABlockingSurfaceShrinksTheListWithoutEmptyingTheTransport) {
@@ -257,6 +318,7 @@ TEST(LiveVerifyPolicy, SettingsAndProfilesAreLockedWhileARecordingIsInFlight) {
     AutomationState ready = Ready();
     ready.profile_id = QStringLiteral("preset.mine");
     EXPECT_TRUE(Evaluate(*FindCommand(QStringLiteral("settings.set")), ready).allowed());
+    EXPECT_TRUE(Evaluate(*FindCommand(QStringLiteral("audio.routing.setTrackRecordEnabled")), ready).allowed());
     EXPECT_TRUE(Evaluate(*FindCommand(QStringLiteral("profiles.select")), ready).allowed());
 
     for (const char* live : {"Countdown", "Preparing", "Recording", "Paused", "Stopping", "Saving"}) {
@@ -269,6 +331,7 @@ TEST(LiveVerifyPolicy, SettingsAndProfilesAreLockedWhileARecordingIsInFlight) {
         // controls do while the transport is live.
         EXPECT_EQ(verdict.code, QString::fromLatin1(error_code::kBlocked)) << live;
         EXPECT_FALSE(AvailableActions(state).contains(QStringLiteral("settings.set"))) << live;
+        EXPECT_FALSE(AvailableActions(state).contains(QStringLiteral("audio.routing.setTrackRecordEnabled"))) << live;
     }
 
     // Reading is never refused. An observation a product state can turn off is
@@ -423,6 +486,111 @@ TEST(LiveVerifyPolicy, SetInDepthIsRefusedWhereverTheSwitchItselfIsDisabled) {
     EXPECT_FALSE(Evaluate(*command, blocked).allowed());
 }
 
+TEST(LiveVerifyEditPolicy, TheTimelineOffersWhatItsSelectionAllows) {
+    AutomationState state = EditOpenOnRecord();
+    state.page = QString::fromLatin1(page_name::kEdit);
+    state.edit_media_count = 1;
+    const auto offered = [&state]() { return AvailableActions(state); };
+
+    // Nothing selected and no history: content edits that need a target are
+    // not offered, the ones that act at the playhead are.
+    QStringList actions = offered();
+    EXPECT_TRUE(actions.contains(QStringLiteral("edit.split")));
+    EXPECT_TRUE(actions.contains(QStringLiteral("edit.appendMedia")));
+    EXPECT_TRUE(actions.contains(QStringLiteral("edit.setPanel")));
+    EXPECT_FALSE(actions.contains(QStringLiteral("edit.delete")));
+    EXPECT_FALSE(actions.contains(QStringLiteral("edit.removeTransition")));
+    EXPECT_FALSE(actions.contains(QStringLiteral("edit.undo")));
+    EXPECT_FALSE(actions.contains(QStringLiteral("edit.closeGap")));
+
+    state.edit_selected_clip = 2;
+    state.edit_can_undo = true;
+    actions = offered();
+    EXPECT_TRUE(actions.contains(QStringLiteral("edit.delete")));
+    EXPECT_TRUE(actions.contains(QStringLiteral("edit.undo")));
+    EXPECT_FALSE(actions.contains(QStringLiteral("edit.redo")));
+
+    state.edit_selected_clip = 0;
+    state.edit_selected_transition = 2;
+    actions = offered();
+    EXPECT_TRUE(actions.contains(QStringLiteral("edit.removeTransition")));
+    EXPECT_TRUE(actions.contains(QStringLiteral("edit.setJunctionCurve")));
+    EXPECT_FALSE(actions.contains(QStringLiteral("edit.delete")));
+
+    state.edit_gap_selected = true;
+    actions = offered();
+    EXPECT_TRUE(actions.contains(QStringLiteral("edit.closeGap")));
+    EXPECT_TRUE(actions.contains(QStringLiteral("edit.delete")));
+}
+
+TEST(LiveVerifyEditPolicy, ABlockingSurfaceFreezesTheWholeEditor) {
+    AutomationState state = EditOpenOnRecord();
+    state.page = QString::fromLatin1(page_name::kEdit);
+    state.edit_selected_clip = 1;
+    state.edit_can_undo = true;
+    state.edit_media_count = 1;
+    state.blocking_surface = QString::fromLatin1(blocking_surface_name::kCrashReport);
+    for (const QString& action : AvailableActions(state)) {
+        EXPECT_FALSE(action.startsWith(QStringLiteral("edit.")) && action != QStringLiteral("edit.playPause") &&
+                     action != QStringLiteral("edit.seek") && action != QStringLiteral("edit.setTrimIn") &&
+                     action != QStringLiteral("edit.setTrimOut") && action != QStringLiteral("edit.timelineHome") &&
+                     action != QStringLiteral("edit.timelineEnd") && action != QStringLiteral("edit.close") &&
+                     action != QStringLiteral("edit.open"))
+            << action.toStdString();
+    }
+}
+
+TEST(LiveVerifyEditPolicy, PlaybackWaitsForMonitoringConfirmation) {
+    AutomationState state = EditOpenOnRecord();
+    state.edit_monitoring_confirmation_required = true;
+    const auto* play = FindCommand(QStringLiteral("edit.play"));
+    ASSERT_NE(play, nullptr);
+    const auto verdict = Evaluate(*play, state);
+    EXPECT_FALSE(verdict.allowed());
+    EXPECT_EQ(verdict.code, QString::fromLatin1(error_code::kBlocked));
+    EXPECT_FALSE(AvailableActions(state).contains(QStringLiteral("edit.play")));
+    EXPECT_TRUE(AvailableActions(state).contains(QStringLiteral("edit.pause")));
+    state.edit_monitoring_confirmation_required = false;
+    EXPECT_TRUE(Evaluate(*play, state).allowed());
+    state.edit_playback = QStringLiteral("none");
+    EXPECT_FALSE(Evaluate(*play, state).allowed());
+}
+
+TEST(LiveVerifyEditPolicy, HistoryCommandsDescribeTheirRevisionGuard) {
+    for (const char* name : {"edit.undo", "edit.redo"}) {
+        const auto* command = FindCommand(QString::fromLatin1(name));
+        ASSERT_NE(command, nullptr);
+        bool found = false;
+        for (const auto& parameter : command->parameters)
+            if (parameter.name == QStringLiteral("expectedRevision")) {
+                found = true;
+                EXPECT_EQ(parameter.type, QStringLiteral("int"));
+                EXPECT_FALSE(parameter.required);
+            }
+        EXPECT_TRUE(found) << name;
+    }
+}
+
+TEST(LiveVerifyEditPolicy, PanelsAreOfferedOnlyOnTheEditPage) {
+    AutomationState state = EditOpenOnRecord();
+    EXPECT_FALSE(AvailableActions(state).contains(QStringLiteral("edit.setPanel")));
+    state.page = QString::fromLatin1(page_name::kEdit);
+    EXPECT_TRUE(AvailableActions(state).contains(QStringLiteral("edit.setPanel")));
+    EXPECT_TRUE(AvailableActions(state).contains(QStringLiteral("edit.setSourceTab")));
+}
+
+TEST(LiveVerifyEditPolicy, TheExportReviewIsAnsweredOnlyWhileItIsUp) {
+    AutomationState state = EditOpenOnRecord();
+    for (const char* export_state : {"idle", "preparing", "exporting", "completed", "failed"}) {
+        state.edit_export_state = QString::fromLatin1(export_state);
+        EXPECT_FALSE(AvailableActions(state).contains(QStringLiteral("export.confirm"))) << export_state;
+        EXPECT_FALSE(AvailableActions(state).contains(QStringLiteral("export.discard"))) << export_state;
+    }
+    state.edit_export_state = QStringLiteral("review");
+    EXPECT_TRUE(AvailableActions(state).contains(QStringLiteral("export.confirm")));
+    EXPECT_TRUE(AvailableActions(state).contains(QStringLiteral("export.discard")));
+}
+
 TEST(LiveVerifyPolicy, NoCommandIsListedTwiceAndEveryOneIsFindable) {
     QStringList names;
     for (const CommandDescriptor& command : AllCommands()) {
@@ -472,13 +640,27 @@ TEST(LiveVerifyUpdatePolicy, ApplyNeedsAnOfferedUpdate) {
     EXPECT_TRUE(Evaluate(*FindCommand(QStringLiteral("update.apply")), UpdateOffered()).allowed());
 
     for (const QString& card : {QStringLiteral("unchecked"), QStringLiteral("uptodate"), QStringLiteral("checking"),
-                                QStringLiteral("scoop"), QStringLiteral("pending"), QStringLiteral("error")}) {
+                                QStringLiteral("managed"), QStringLiteral("pending"), QStringLiteral("error")}) {
         AutomationState state = UpdateOffered();
         state.update_state = card;
         const PreconditionVerdict verdict = Evaluate(*FindCommand(QStringLiteral("update.apply")), state);
         EXPECT_EQ(verdict.code, QString::fromLatin1(error_code::kInvalidState)) << card.toStdString();
         EXPECT_EQ(verdict.actual.value(QStringLiteral("updateState")).toString(), card);
         EXPECT_FALSE(AvailableActions(state).contains(QStringLiteral("update.apply"))) << card.toStdString();
+    }
+}
+
+TEST(LiveVerifyUpdatePolicy, ExternalOwnersCannotApplyEvenIfCardClaimsAnOffer) {
+    namespace upd = exosnap::update;
+    for (const auto mode : {upd::InstallMode::Installed, upd::InstallMode::Portable}) {
+        for (const auto owner : {upd::DistributionOwner::WinGet, upd::DistributionOwner::Chocolatey,
+                                 upd::DistributionOwner::Scoop, upd::DistributionOwner::UnknownManaged}) {
+            AutomationState state = UpdateOffered();
+            state.update_distribution = {mode, owner};
+            EXPECT_FALSE(Evaluate(*FindCommand(QStringLiteral("update.apply")), state).allowed());
+            EXPECT_FALSE(AvailableActions(state).contains(QStringLiteral("update.apply")));
+            EXPECT_TRUE(Evaluate(*FindCommand(QStringLiteral("update.check")), state).allowed());
+        }
     }
 }
 
@@ -557,4 +739,59 @@ TEST(LiveVerifyUpdatePolicy, TheStateSnapshotCarriesTheUpdateFacts) {
     const QJsonObject empty = StateToJson(none, 1).value(QStringLiteral("update")).toObject();
     EXPECT_TRUE(empty.value(QStringLiteral("availableVersion")).isNull())
         << "an empty string is a value; null is \"there is none\"";
+}
+
+TEST(LiveVerifyPolicy, ClipRequestsUseMeasuredAvailabilityAndRespectBlockingSurfaces) {
+    const auto* command = FindCommand(QStringLiteral("clip.request"));
+    ASSERT_NE(command, nullptr);
+    auto state = Ready();
+    state.can_request_clip = false;
+    EXPECT_FALSE(Evaluate(*command, state).allowed());
+    state.can_request_clip = true;
+    EXPECT_EQ(Evaluate(*command, state).allowed(), exosnap::product::kRecordingClipsAvailable);
+    state.blocking_surface = QString::fromLatin1(blocking_surface_name::kRecovery);
+    EXPECT_FALSE(Evaluate(*command, state).allowed());
+    EXPECT_FALSE(Evaluate(*FindCommand(QStringLiteral("clip.confirm")), state).allowed());
+}
+
+TEST(LiveVerifyPolicy, RecordingClipCreationIsUnavailableEvenWithStalePositiveState) {
+    if constexpr (exosnap::product::kRecordingClipsAvailable) {
+        GTEST_SKIP() << "covers the disabled product capability";
+    } else {
+        for (auto state : InterestingStates()) {
+            state.can_request_clip = true;
+            for (const auto* name : {"clip.request", "clip.confirm"}) {
+                const auto* command = FindCommand(QString::fromLatin1(name));
+                ASSERT_NE(command, nullptr);
+                const auto result = Evaluate(*command, state);
+                EXPECT_FALSE(result.allowed());
+                EXPECT_EQ(result.code, QString::fromLatin1(error_code::kUnavailable));
+                EXPECT_EQ(result.message, QStringLiteral("Recording Clips are unavailable in this product version"));
+                EXPECT_FALSE(AvailableActions(state).contains(QString::fromLatin1(name)));
+            }
+            EXPECT_TRUE(Evaluate(*FindCommand(QStringLiteral("clip.snapshot")), state).allowed());
+        }
+    }
+}
+
+TEST(LiveVerifyPolicy, GamepadObservationIsReadOnlyAndSelectionsKeepSettingsGuards) {
+    const auto* snapshot = FindCommand(QStringLiteral("gamepad.snapshot"));
+    ASSERT_NE(snapshot, nullptr);
+    EXPECT_FALSE(snapshot->mutating);
+    for (const auto& state : InterestingStates())
+        EXPECT_TRUE(Evaluate(*snapshot, state).allowed());
+    for (const auto* name : {"gamepad.selectDevice", "gamepad.selectLayout"}) {
+        const auto* command = FindCommand(QString::fromLatin1(name));
+        ASSERT_NE(command, nullptr);
+        EXPECT_TRUE(command->mutating);
+        EXPECT_TRUE(Evaluate(*command, Ready()).allowed());
+        for (const auto* transport : {"Preparing", "Countdown", "Recording", "Paused", "Stopping", "Saving"}) {
+            auto state = Ready();
+            state.recording_state = QString::fromLatin1(transport);
+            EXPECT_FALSE(Evaluate(*command, state).allowed()) << transport;
+        }
+        auto blocked = Ready();
+        blocked.blocking_surface = QString::fromLatin1(blocking_surface_name::kRecovery);
+        EXPECT_FALSE(Evaluate(*command, blocked).allowed());
+    }
 }

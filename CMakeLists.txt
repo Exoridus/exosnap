@@ -4,7 +4,7 @@ cmake_minimum_required(VERSION 3.27)
 # only accepts numeric X.Y.Z, so prerelease identity cannot live here. Every
 # other version form is derived from PROJECT_VERSION plus EXOSNAP_RELEASE_VERSION
 # below — do not duplicate either elsewhere.
-project(exosnap VERSION 0.10.1 LANGUAGES C CXX)
+project(exosnap VERSION 0.11.0 LANGUAGES C CXX)
 
 # Full release identity. Official release builds pass the complete release
 # version (e.g. -DEXOSNAP_RELEASE_VERSION=0.9.0-rc4), derived from the validated
@@ -65,31 +65,110 @@ if(MSVC)
     add_link_options("$<$<CONFIG:Release>:/DEBUG>" "$<$<CONFIG:Release>:/OPT:REF>" "$<$<CONFIG:Release>:/OPT:ICF>")
 endif()
 
+# Worktree-shared local sccache may replay MSVC /showIncludes paths from the
+# producer checkout into the consumer's Ninja deps. With both worktrees present,
+# changing a header in the consumer can leave its object and tests stale.
+# Keep local caching opt-in. A managed local launcher scopes cache keys to
+# the build tree, while hosted CI keeps its stable checkout layout.
 option(EXOSNAP_USE_SCCACHE "Use sccache as the C++ compiler launcher when it is available." OFF)
+# A cache and server of its own per build tree cannot replay another checkout's
+# include paths. It also cannot share objects with another worktree, which is
+# the trade-off a local cache stays correct with.
+option(EXOSNAP_SCCACHE_ISOLATED
+    "Give this build tree its own sccache cache directory and server port." OFF)
+set(EXOSNAP_SCCACHE_PORT "" CACHE STRING
+    "Fixed sccache server port for this build tree. Empty derives one from the build directory; set it explicitly when two build trees derive the same port.")
 set(EXOSNAP_COMPILER_LAUNCHER "" CACHE STRING "Optional C++ compiler launcher executable, such as sccache.")
+set(_exosnap_local_msvc_ninja OFF)
+if(WIN32 AND MSVC AND CMAKE_GENERATOR MATCHES "^Ninja" AND NOT "$ENV{GITHUB_ACTIONS}" STREQUAL "true")
+    set(_exosnap_local_msvc_ninja ON)
+endif()
+unset(EXOSNAP_SCCACHE_SCOPED CACHE)
+
+include(cmake/exosnap_sccache.cmake)
 
 if(EXOSNAP_COMPILER_LAUNCHER)
     set(CMAKE_CXX_COMPILER_LAUNCHER "${EXOSNAP_COMPILER_LAUNCHER}")
+    string(TOLOWER "${EXOSNAP_COMPILER_LAUNCHER}" _exosnap_launcher_lower)
+    if(_exosnap_launcher_lower MATCHES "sccache")
+        exosnap_record_sccache_history("compiler launcher ${EXOSNAP_COMPILER_LAUNCHER}")
+    endif()
 elseif(EXOSNAP_USE_SCCACHE)
     find_program(EXOSNAP_SCCACHE_EXE NAMES sccache)
     if(EXOSNAP_SCCACHE_EXE)
-        set(CMAKE_CXX_COMPILER_LAUNCHER "${EXOSNAP_SCCACHE_EXE}")
-        message(STATUS "Compiler launcher: sccache (${EXOSNAP_SCCACHE_EXE})")
+        exosnap_record_sccache_history("sccache option")
+        if(EXOSNAP_SCCACHE_ISOLATED)
+            # The launcher itself carries the isolation, so it applies to every
+            # compile regardless of how ninja or the IDE was started.
+            set(EXOSNAP_SCCACHE_LOCAL_DIR "${CMAKE_BINARY_DIR}/sccache")
+            if(EXOSNAP_SCCACHE_PORT)
+                set(_exosnap_sccache_port "${EXOSNAP_SCCACHE_PORT}")
+            else()
+                # Derived from the build directory, not the source directory, so
+                # Debug and Release of one worktree are separate servers. The
+                # range stays below the Windows dynamic range (49152-65535).
+                string(SHA256 _exosnap_sccache_id "${CMAKE_BINARY_DIR}")
+                string(SUBSTRING "${_exosnap_sccache_id}" 0 8 _exosnap_sccache_hex)
+                math(EXPR _exosnap_sccache_port "0x${_exosnap_sccache_hex} % 8000 + 41000")
+            endif()
+            # A client that finds another server on its port uses that server's
+            # cache and ignores SCCACHE_DIR, so the pairing is proven here before
+            # any compile can rely on it. A foreign listener blocks the query, and
+            # a foreign sccache answers with its own cache location; both fail.
+            execute_process(
+                COMMAND "${CMAKE_COMMAND}" -E env
+                    "SCCACHE_DIR=${EXOSNAP_SCCACHE_LOCAL_DIR}"
+                    "SCCACHE_SERVER_PORT=${_exosnap_sccache_port}"
+                    "${EXOSNAP_SCCACHE_EXE}" --show-stats --stats-format=json
+                TIMEOUT 15
+                RESULT_VARIABLE _exosnap_sccache_query
+                OUTPUT_VARIABLE _exosnap_sccache_stats
+                ERROR_VARIABLE _exosnap_sccache_query_error
+                OUTPUT_STRIP_TRAILING_WHITESPACE)
+            if(NOT _exosnap_sccache_query MATCHES "^0$")
+                message(FATAL_ERROR
+                    "sccache on port ${_exosnap_sccache_port} did not answer: ${_exosnap_sccache_query} ${_exosnap_sccache_query_error}\n"
+                    "Port ${_exosnap_sccache_port} may be in use. Refusing to configure a compiler cache that another process would serve. "
+                    "Re-run with -DEXOSNAP_SCCACHE_PORT=<free port> or configure a different build directory.")
+            endif()
+            exosnap_sccache_location(_exosnap_sccache_reported "${_exosnap_sccache_stats}")
+            exosnap_sccache_normalized_path(_exosnap_sccache_reported_lower "${_exosnap_sccache_reported}")
+            exosnap_sccache_normalized_path(_exosnap_sccache_local_lower "${EXOSNAP_SCCACHE_LOCAL_DIR}")
+            if(_exosnap_sccache_reported STREQUAL "")
+                message(FATAL_ERROR "sccache did not report a cache location: ${_exosnap_sccache_stats}")
+            endif()
+            if(NOT _exosnap_sccache_reported_lower STREQUAL _exosnap_sccache_local_lower)
+                message(FATAL_ERROR
+                    "sccache on port ${_exosnap_sccache_port} serves cache '${_exosnap_sccache_reported}' instead of '${EXOSNAP_SCCACHE_LOCAL_DIR}'. "
+                    "Another build tree derived the same port. Refusing to share a compiler cache between build trees; "
+                    "re-run with -DEXOSNAP_SCCACHE_PORT=<free port>.")
+            endif()
+            set(CMAKE_CXX_COMPILER_LAUNCHER
+                "${CMAKE_COMMAND};-E;env;SCCACHE_DIR=${EXOSNAP_SCCACHE_LOCAL_DIR};SCCACHE_SERVER_PORT=${_exosnap_sccache_port};${EXOSNAP_SCCACHE_EXE}")
+            message(STATUS
+                "Compiler launcher: sccache ${EXOSNAP_SCCACHE_EXE}, isolated cache ${EXOSNAP_SCCACHE_LOCAL_DIR} on port ${_exosnap_sccache_port}")
+        else()
+            set(CMAKE_CXX_COMPILER_LAUNCHER "${EXOSNAP_SCCACHE_EXE}")
+            message(STATUS "Compiler launcher: sccache (${EXOSNAP_SCCACHE_EXE})")
+        endif()
+        if(_exosnap_local_msvc_ninja)
+            exosnap_scope_sccache_launcher()
+        endif()
     else()
         message(WARNING "EXOSNAP_USE_SCCACHE is ON, but sccache was not found. Configure continues without a compiler launcher.")
     endif()
 endif()
-
+if(_exosnap_local_msvc_ninja)
+    string(TOLOWER "${CMAKE_C_COMPILER_LAUNCHER}" _exosnap_c_launcher_lower)
+    string(TOLOWER "${CMAKE_CXX_COMPILER_LAUNCHER}" _exosnap_cxx_launcher_lower)
+    if(_exosnap_c_launcher_lower MATCHES "sccache"
+       OR (NOT EXOSNAP_SCCACHE_SCOPED AND _exosnap_cxx_launcher_lower MATCHES "sccache"))
+        message(FATAL_ERROR
+            "An explicit sccache launcher can replay another worktree's /showIncludes paths. "
+            "Clear the launcher override and use EXOSNAP_USE_SCCACHE=ON to scope the cache keys.")
+    endif()
+endif()
 enable_testing()
-
-# A test that is not registered cannot fail. Every tool below is present on a
-# normal developer machine and on CI, so a missing one is an environment defect
-# and not a reason to configure a smaller suite: the run that follows would
-# report a clean pass over a suite quietly missing entire categories, and
-# nothing downstream could tell that from a real one. Turn this OFF only for a
-# deliberately reduced tree, and never for a tree a gate reads.
-option(EXOSNAP_REQUIRE_TEST_TOOLS
-    "Fail configuration when a tool required to register tests is missing" ON)
 
 # Must come before any add_subdirectory(): it edits the global compile/link flags
 # so every translation unit — third_party included — is instrumented.
@@ -97,6 +176,14 @@ include(cmake/exosnap_asan.cmake)
 
 include(cmake/exosnap_warnings.cmake)
 include(cmake/exosnap_testing.cmake)
+
+# Pins the sccache 0.19 `cache_location` shape the isolation check relies on.
+add_test(NAME build.sccache_location_parse
+    COMMAND ${CMAKE_COMMAND}
+        -P ${CMAKE_SOURCE_DIR}/cmake/tests/assert_sccache_location_parse.cmake)
+set_tests_properties(build.sccache_location_parse PROPERTIES
+    LABELS "phase.hermetic"
+    TIMEOUT 60)
 include(cmake/exosnap_layering.cmake)
 
 # libebml/libmatroska ship cmake_minimum_required() floors below CMake's
@@ -207,19 +294,28 @@ set(CMAKE_FIND_PACKAGE_TARGETS_GLOBAL ON)
 # Overridable as before: an explicit Qt6_DIR or CMAKE_PREFIX_PATH wins, because this
 # only fills in when nothing else has.
 if(NOT Qt6_DIR)
-    list(APPEND CMAKE_PREFIX_PATH "C:/Qt/6.11.2/msvc2022_64")
+    list(APPEND CMAKE_PREFIX_PATH "C:/Qt/6.12.0/msvc2022_64")
 endif()
 
 add_subdirectory(libs/engine)
 add_subdirectory(libs/capability)
 add_subdirectory(libs/crash_capture)
 add_subdirectory(libs/update)
+add_subdirectory(libs/gamepad)
 # Before app/ and apps/updater/: both link the shared control-channel layer and
 # the shared update-handoff document (one schema, two processes).
 add_subdirectory(libs/control)
 add_subdirectory(libs/update_handoff)
+if(EXOSNAP_WITH_PRESENTMON)
+    add_subdirectory(apps/diagnostics)
+endif()
 add_subdirectory(app)
 add_subdirectory(apps/updater)
+add_subdirectory(apps/setup)
+if(EXOSNAP_WITH_PRESENTMON)
+    add_dependencies(exosnap exosnap_diagnostics)
+endif()
+add_subdirectory(packaging/msi)
 add_subdirectory(tests)
 
 # crashpad_handler.exe staging lives in app/CMakeLists.txt, where the exosnap
@@ -268,3 +364,69 @@ add_subdirectory(tools/envctl)
 # ---------------------------------------------------------------------------
 exosnap_assert_no_ui_dependency(exosnap_engine)
 exosnap_assert_no_ui_dependency(exosnap_capability)
+exosnap_assert_no_private_engine_headers(exosnap_gamepad)
+
+if(TARGET exosnap_updater)
+    find_package(Qt6 6.12 REQUIRED COMPONENTS Core LinguistTools)
+    exosnap_add_gtest(
+        NAME translation_tests
+        TEST_PREFIX i18n.
+        SOURCES app/tests/test_translation.cpp
+        LIBRARIES Qt6::Core
+    )
+    target_include_directories(translation_tests PRIVATE "${PROJECT_SOURCE_DIR}/app"
+        "${PROJECT_SOURCE_DIR}/libs/engine/include")
+    exosnap_add_gtest(
+        NAME language_fallback_tests
+        TEST_PREFIX i18n.
+        SOURCES app/tests/test_language_fallback.cpp
+        LIBRARIES Qt6::Core
+    )
+    target_include_directories(language_fallback_tests PRIVATE "${PROJECT_SOURCE_DIR}/app")
+    qt_add_resources(translation_tests translation_source
+        PREFIX /exosnap/i18n
+        BASE "${PROJECT_SOURCE_DIR}/app/i18n"
+        FILES app/i18n/exosnap_de.ts
+    )
+    set(_translation_targets exosnap_updater translation_tests)
+    set(_translation_sources exosnap_updater exosnap_updater_logic)
+    if(TARGET exosnap_setup_ui)
+        list(APPEND _translation_targets exosnap_setup_ui)
+        list(APPEND _translation_sources exosnap_setup_ui exosnap_setup_logic)
+    endif()
+    if(TARGET exosnap)
+        list(APPEND _translation_targets exosnap)
+        list(APPEND _translation_sources exosnap)
+    endif()
+    if(TARGET record_controls_qml_tests)
+        list(APPEND _translation_targets record_controls_qml_tests)
+    endif()
+    qt_add_translations(
+        TARGETS ${_translation_targets}
+        SOURCE_TARGETS ${_translation_sources}
+        TS_FILES app/i18n/exosnap_de.ts
+        RESOURCE_PREFIX /exosnap/i18n
+        LUPDATE_TARGET exosnap_lupdate
+        LRELEASE_TARGET exosnap_lrelease
+        LUPDATE_OPTIONS -no-obsolete -locations relative
+            -tr-function-alias QT_TRANSLATE_NOOP+=EXOSNAP_TRANSLATABLE
+        SOURCES
+            libs/capability/src/capability_builder.cpp
+            libs/capability/src/container_compat_registry.cpp
+            libs/capability/src/encoder_device_resolver.cpp
+            libs/engine/src/edit_timeline_reader.cpp
+            libs/engine/src/render_audio_manifest.cpp
+            libs/engine/src/edit_timeline_export.cpp
+            libs/engine/src/edit_export_plan.cpp
+            app/diagnostics/RecommendationEngine.cpp
+            app/extensions/BuiltinVisualSettings.cpp
+            app/diagnostics/DiagnosticsController.cpp
+            app/quick/ExoSnap/Quick/EditRenderText.h
+            app/quick/ExoSnap/Quick/EditExportText.h
+            app/models/OutputSettingsModel.cpp
+            app/models/OutputPathPolicy.cpp
+            app/models/OutputPathValidator.cpp
+            app/ui/theme/ExoSnapThemes.h
+        LRELEASE_OPTIONS -fail-on-unfinished
+    )
+endif()

@@ -1,31 +1,40 @@
 #include <gtest/gtest.h>
 
+#include "annexb_to_avcc.h"
 #include "matroska_stream_writer.h"
+#include "mux_audio_hold.h"
+#include "mux_queue.h"
+#include "mux_thread.h"
+#include "premux_state.h"
+#include "session_internal.h"
+#include <exosnap/engine/codec_types.h>
+#include <exosnap/engine/packet_types.h>
+#include <exosnap/engine/pipeline_diagnostics.h>
 #include <exosnap/engine/recorder_session.h>
+#include <exosnap/engine/split_trigger_source.h>
 
+#include <array>
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <ios>
+#include <memory>
+#include <mutex>
+#include <optional>
 #include <string>
 #include <system_error>
+#include <thread>
+#include <utility>
 #include <vector>
 
 #include "test_unique_temp.h"
 
-// These tests exercise the SPLIT-RECORDING-R1 engine primitives that are
-// testable without a live GPU session:
-//   - DeriveSegmentPath: naming + collision policy (pure function)
-//   - The segment-transition pattern the mux thread uses: finalize the current
-//     MatroskaStreamWriter, then open the next from a fresh segment-local zero
-//     timeline. Each segment must be an independently valid container, and a
-//     failure opening segment N must not touch segments 1..N-1.
-//
-// The full per-thread coordination (VideoThread arming, SplitSentinel routing)
-// runs only under a real capture/encode session and is covered by the practical
-// media-validation pass, not by these host-only unit tests.
+// Host tests cover naming, writer isolation, and queued mux transitions without
+// a GPU. Real encoder output still requires hardware and decoder validation.
 
 namespace {
 
@@ -35,6 +44,83 @@ using exosnap::engine::MatroskaStreamWriter;
 using exosnap::engine::MuxPacket;
 using exosnap::engine::SegmentPathExistsProbe;
 using exosnap::engine::SegmentPathResult;
+
+exosnap::engine::EncodedAudioPacket AudioPacket(uint64_t pts_ns, uint8_t marker, uint32_t track = 0) {
+    return {{marker}, pts_ns, track};
+}
+
+TEST(MuxAudioHoldTest, ReorderedVideoProgressRetainsBoundaryAudio) {
+    exosnap::engine::MuxAudioHold hold;
+    ASSERT_TRUE(hold.Push(AudioPacket(200, 2)));
+    ASSERT_TRUE(hold.Push(AudioPacket(100, 1)));
+    hold.AdvanceVideo(100);
+    EXPECT_FALSE(hold.PopEligible());
+    hold.AdvanceVideo(80);
+    EXPECT_FALSE(hold.PopEligible());
+    hold.AdvanceVideo(200);
+    hold.AdvanceVideo(80);
+    ASSERT_TRUE(hold.PopEligible());
+    EXPECT_FALSE(hold.PopEligible());
+    EXPECT_FALSE(hold.PopBefore(200));
+    auto next_segment = hold.Pop();
+    ASSERT_TRUE(next_segment);
+    EXPECT_EQ(next_segment->pts_ns, 200u);
+    EXPECT_EQ(hold.bytes(), 0u);
+}
+
+TEST(MuxAudioHoldTest, BytesAndMediaTimeFailClosedWithoutLosingHeldPackets) {
+    const size_t one_packet = 1;
+    exosnap::engine::MuxAudioHold hold({one_packet, 60});
+    hold.AdvanceVideo(100);
+    EXPECT_FALSE(hold.Push(AudioPacket(161, 3)));
+    ASSERT_TRUE(hold.Push(AudioPacket(150, 1)));
+    EXPECT_FALSE(hold.Push(AudioPacket(151, 2)));
+    EXPECT_EQ(hold.bytes(), one_packet);
+    auto kept = hold.Pop();
+    ASSERT_TRUE(kept);
+    EXPECT_EQ(kept->bytes.front(), 1);
+    EXPECT_EQ(hold.bytes(), 0u);
+}
+
+TEST(MuxAudioHoldTest, AdmissionCountsRetainedCapacityAndPopReleasesTheCharge) {
+    exosnap::engine::MuxAudioHold hold;
+    exosnap::engine::EncodedAudioPacket packet;
+    packet.bytes.reserve(32u * 1024 * 1024);
+    packet.bytes.push_back(7);
+    ASSERT_TRUE(hold.Push(std::move(packet)));
+    EXPECT_EQ(hold.bytes(), 32u * 1024 * 1024);
+    EXPECT_FALSE(hold.Push({{8}, 0, 0}));
+    const auto popped = hold.Pop();
+    ASSERT_TRUE(popped.has_value());
+    EXPECT_EQ(popped->bytes.front(), 7);
+    EXPECT_EQ(hold.bytes(), 0u);
+    EXPECT_TRUE(hold.Push({{8}, 0, 0}));
+}
+
+TEST(MuxAudioHoldTest, PacketLimitRejectsPressureWithoutDiscardingEarlierAudio) {
+    exosnap::engine::MuxAudioHold hold;
+    for (uint32_t frame = 0; frame < 1200; ++frame) {
+        for (uint32_t track = 0; track < 8; ++track)
+            ASSERT_TRUE(hold.Push(AudioPacket(static_cast<uint64_t>(frame) * 2500000, 1, track)));
+    }
+    EXPECT_FALSE(hold.Push(AudioPacket(2997500000, 2)));
+    auto first = hold.Pop();
+    ASSERT_TRUE(first);
+    EXPECT_EQ(first->bytes.front(), 1);
+}
+
+TEST(MuxAudioHoldTest, ThreeSecondMediaHorizonRejectsAStalledVideoProducer) {
+    exosnap::engine::MuxAudioHold hold;
+    hold.AdvanceVideo(0);
+    EXPECT_FALSE(hold.Push(AudioPacket(3000000001, 1)));
+}
+
+TEST(MuxAudioHoldTest, BudgetCoversMaximumSupportedPcmAudioForThreeSeconds) {
+    const exosnap::engine::MuxAudioHold::Limits limits;
+    const uint64_t pcm_bytes = 96000ull * 2 * 4 * exosnap::engine::CodecPrivateData::kMaxAudioTracks * 3;
+    EXPECT_GT(limits.bytes, pcm_bytes);
+    EXPECT_EQ(limits.duration_ns, 3000000000ull);
+}
 
 // Convenience: most call sites in these tests only care about the derived
 // path in the success case (naming/collision-policy assertions). Fails loudly
@@ -119,6 +205,7 @@ constexpr uint64_t kIdTracks = 0x1654AE6BULL;
 constexpr uint64_t kIdCues = 0x1C53BB6BULL;
 constexpr uint64_t kIdCluster = 0x1F43B675ULL;
 constexpr uint64_t kIdDuration = 0x4489ULL;
+constexpr uint64_t kIdTimestampScale = 0x2AD7B1ULL;
 
 std::vector<EbmlNode> SegmentChildren(const std::vector<uint8_t>& d) {
     const auto top = ParseChildren(d, 0, d.size());
@@ -143,6 +230,24 @@ int CountClusters(const std::vector<uint8_t>& d) {
     return n;
 }
 
+uint64_t ReadTimestampScaleNs(const std::vector<uint8_t>& d) {
+    for (const auto& c : SegmentChildren(d)) {
+        if (c.id != kIdInfo)
+            continue;
+        for (const auto& e : ParseChildren(d, c.data_off, c.data_off + c.data_size)) {
+            if (e.id != kIdTimestampScale)
+                continue;
+            if (e.data_size == 0 || e.data_size > 8)
+                return 0;
+            uint64_t scale = 0;
+            for (size_t i = 0; i < e.data_size; ++i)
+                scale = (scale << 8) | d[e.data_off + i];
+            return scale;
+        }
+    }
+    return 1'000'000;
+}
+
 double ReadDurationMs(const std::vector<uint8_t>& d) {
     for (const auto& c : SegmentChildren(d)) {
         if (c.id != kIdInfo)
@@ -158,7 +263,7 @@ double ReadDurationMs(const std::vector<uint8_t>& d) {
                 bits = (bits << 8) | d[e.data_off + static_cast<size_t>(i)];
             double val = 0.0;
             std::memcpy(&val, &bits, sizeof(val));
-            return val;
+            return val * static_cast<double>(ReadTimestampScaleNs(d)) / 1'000'000.0;
         }
     }
     return -1.0;
@@ -175,6 +280,319 @@ bool SegmentSizeIsFinite(const std::vector<uint8_t>& d) {
         off += static_cast<size_t>(size);
     }
     return false;
+}
+
+using AudioMarkers = std::array<std::vector<std::pair<uint8_t, int64_t>>, 2>;
+
+AudioMarkers ReadAudioMarkers(const std::filesystem::path& path) {
+    const auto bytes = ReadFile(path.string());
+    const auto timestamp_scale_ns = ReadTimestampScaleNs(bytes);
+    AudioMarkers markers;
+    for (const auto& cluster : SegmentChildren(bytes)) {
+        if (cluster.id != kIdCluster)
+            continue;
+        const auto blocks = ParseChildren(bytes, cluster.data_off, cluster.data_off + cluster.data_size);
+        int64_t cluster_ticks = 0;
+        for (const auto& block : blocks) {
+            if (block.id == 0xE7) {
+                for (size_t i = 0; i < block.data_size; ++i)
+                    cluster_ticks = (cluster_ticks << 8) | bytes[block.data_off + i];
+            }
+        }
+        for (const auto& block : blocks) {
+            if (block.id != 0xA3 || block.data_size < 5)
+                continue;
+            const uint8_t track = bytes[block.data_off] & 0x7F;
+            if (track < 2 || track > 3)
+                continue;
+            const auto relative_ticks =
+                static_cast<int16_t>((bytes[block.data_off + 1] << 8) | bytes[block.data_off + 2]);
+            const auto timestamp_ms =
+                (cluster_ticks + relative_ticks) * static_cast<int64_t>(timestamp_scale_ns) / 1'000'000;
+            markers[track - 2].emplace_back(bytes[block.data_off + 4], timestamp_ms);
+        }
+    }
+    return markers;
+}
+
+std::vector<uint8_t> SplitAccessUnit() {
+    return {0, 0, 0, 1, 0x67, 0x42, 0xC0, 0x28, 0, 0, 0, 1, 0x68, 0xCE, 0x3C, 0x80, 0, 0, 0, 1, 0x65, 0x11, 0x22, 0x33};
+}
+
+std::shared_ptr<exosnap::engine::SessionState>
+MakeSplitState(const std::filesystem::path& output, std::vector<exosnap::engine::CompletedSegment>& segments) {
+    using namespace exosnap::engine;
+    auto state = std::make_shared<SessionState>();
+    state->config.output_path = output;
+    state->config.container = Container::Matroska;
+    state->config.video_codec = VideoCodec::H264;
+    state->config.audio_codec = AudioCodec::Aac;
+    state->audio_track_count = 2;
+    state->encode_width = 640;
+    state->encode_height = 360;
+    state->session_start_qpc_100ns = 1000000;
+    state->video_epoch_qpc_100ns.store(1000000);
+    const auto access_unit = SplitAccessUnit();
+    std::vector<uint8_t> sps_pps;
+    EXPECT_TRUE(annexb::ExtractH264SpsAndPps(access_unit.data(), access_unit.size(), sps_pps));
+    state->premux.PublishVideo(VideoCodec::H264, std::move(sps_pps));
+    state->segment_callback = [&](const auto& segment) { segments.push_back(segment); };
+    for (uint32_t track = 0; track < 2; ++track) {
+        state->premux.PublishAudio(track, {{0x11, 0x90}, 0});
+        state->audio_epoch_qpc_100ns[track].store(1000000 + 200000 * (track + 1));
+    }
+    return state;
+}
+
+TEST(MuxSplitAudioTest, PublishesAlignedTrackEndsBeforeFinalDrain) {
+    using namespace exosnap::engine;
+    using namespace std::chrono_literals;
+    const auto output = exosnap_test::UniqueTempPath("mux_live_aligned_audio.mkv");
+    auto segments = std::make_shared<std::vector<CompletedSegment>>();
+    auto state = MakeSplitState(output, *segments);
+    state->segment_callback = [segments](const auto& segment) { segments->push_back(segment); };
+    const auto video = [&](uint64_t pts_ns) {
+        EncodedVideoPacket packet;
+        packet.bytes = SplitAccessUnit();
+        packet.pts_ns = pts_ns;
+        packet.keyframe = true;
+        ASSERT_EQ(state->PushMuxItem(MuxItem{std::move(packet)}), MuxQueueWait::Ready);
+    };
+    video(0);
+    ASSERT_EQ(state->PushMuxItem(MuxItem{AudioPacket(50'000'000, 1, 0)}), MuxQueueWait::Ready);
+    ASSERT_EQ(state->PushMuxItem(MuxItem{AudioPacket(50'000'000, 2, 1)}), MuxQueueWait::Ready);
+    video(500'000'000);
+
+    auto mux = std::make_shared<MuxThread>(state);
+    mux->Start();
+    const auto deadline = std::chrono::steady_clock::now() + 5s;
+    bool drained = false;
+    while (std::chrono::steady_clock::now() < deadline) {
+        if (state->diagnostics.SamplePerfWindow(std::chrono::steady_clock::now()).mux_process.samples > 0) {
+            drained = true;
+            break;
+        }
+        std::this_thread::sleep_for(5ms);
+    }
+    EXPECT_TRUE(drained);
+    {
+        std::lock_guard lock(state->stats_mutex);
+        EXPECT_EQ(state->stats.aligned_audio_duration_ns[0], 70'000'000u);
+        EXPECT_EQ(state->stats.aligned_audio_duration_ns[1], 90'000'000u);
+    }
+
+    state->mux_queue.PushSentinel(VideoEosSentinel{});
+    state->mux_queue.PushSentinel(AudioEosSentinel{0});
+    state->mux_queue.PushSentinel(AudioEosSentinel{1});
+    ASSERT_TRUE(mux->Join(10000));
+    EXPECT_FALSE(state->HasFailure());
+    for (const auto& segment : *segments) {
+        std::error_code ignored;
+        std::filesystem::remove(segment.path, ignored);
+    }
+}
+
+TEST(MuxSplitAudioTest, DelayedKeyframePartitionsAlignedAudioAndEosDrainsBothTracks) {
+    using namespace exosnap::engine;
+    const auto output = exosnap_test::UniqueTempPath("mux_split_delayed_audio.mkv");
+    std::vector<CompletedSegment> segments;
+    auto state = MakeSplitState(output, segments);
+    const auto access_unit = SplitAccessUnit();
+    int64_t decode_ns = -40000000;
+    const auto video = [&](uint64_t pts_ms, bool key, std::optional<SplitSentinel> split = std::nullopt) {
+        EncodedVideoPacket packet;
+        packet.bytes = access_unit;
+        packet.pts_ns = pts_ms * 1000000;
+        packet.dts_ns = decode_ns;
+        decode_ns += 40000000;
+        packet.keyframe = key;
+        ASSERT_EQ(state->PushMuxItem(MuxItem{std::move(packet)}, split), MuxQueueWait::Ready);
+    };
+    video(0, true);
+    for (uint32_t track = 0; track < 2; ++track) {
+        uint8_t marker = 0;
+        for (const uint64_t aligned_ms : {50u, 150u, 199u, 200u, 250u, 450u}) {
+            const uint64_t raw_ms = aligned_ms - 20 * (track + 1);
+            ASSERT_EQ(state->PushMuxItem(MuxItem{AudioPacket(raw_ms * 1000000, ++marker, track)}), MuxQueueWait::Ready);
+        }
+    }
+    video(100, false);
+    video(80, false);
+    video(200, true, SplitSentinel{1, SplitTriggerSource::ManualButton});
+    video(300, false);
+    state->mux_queue.PushSentinel(VideoEosSentinel{});
+    for (uint32_t track = 0; track < 2; ++track) {
+        const uint64_t raw_ms = 500 - 20 * (track + 1);
+        ASSERT_EQ(state->PushMuxItem(MuxItem{AudioPacket(raw_ms * 1000000, 7, track)}), MuxQueueWait::Ready);
+        state->mux_queue.PushSentinel(AudioEosSentinel{track});
+    }
+    auto mux = std::make_shared<MuxThread>(state);
+    mux->Start();
+    ASSERT_TRUE(mux->Join(10000));
+    ASSERT_FALSE(state->HasFailure());
+    ASSERT_EQ(segments.size(), 2u);
+    ASSERT_TRUE(segments[0].succeeded);
+    ASSERT_TRUE(segments[1].succeeded);
+    const auto old_audio = ReadAudioMarkers(segments[0].path);
+    const auto new_audio = ReadAudioMarkers(segments[1].path);
+    const std::vector<std::pair<uint8_t, int64_t>> expected_old = {{1, 50}, {2, 150}, {3, 199}};
+    const std::vector<std::pair<uint8_t, int64_t>> expected_new = {{4, 0}, {5, 50}, {6, 250}, {7, 300}};
+    for (size_t track = 0; track < 2; ++track) {
+        EXPECT_EQ(old_audio[track], expected_old);
+        EXPECT_EQ(new_audio[track], expected_new);
+    }
+    for (const auto& segment : segments) {
+        std::error_code ignored;
+        std::filesystem::remove(segment.path, ignored);
+    }
+}
+
+TEST(MuxSplitTest, CountsFinalizedOutputAfterOwnershipTransfer) {
+    using namespace exosnap::engine;
+    const auto output = exosnap_test::UniqueTempPath("mux_split_handoff.mkv");
+    const auto delivered = exosnap_test::UniqueTempPath("mux_split_handoff_delivered.mkv");
+    const auto occupied = DeriveSegmentPath(output, 1).path;
+    {
+        std::ofstream existing(occupied, std::ios::binary);
+        ASSERT_TRUE(existing << "unrelated");
+    }
+    std::vector<CompletedSegment> segments;
+    auto state = MakeSplitState(output, segments);
+    state->segment_callback = [&](const CompletedSegment& segment) {
+        segments.push_back(segment);
+        if (!segment.session_end) {
+            std::error_code error;
+            std::filesystem::rename(segment.path, delivered, error);
+            EXPECT_FALSE(error);
+        }
+    };
+    const auto video = [&](uint64_t pts_ns, std::optional<SplitSentinel> split = std::nullopt) {
+        EncodedVideoPacket packet;
+        packet.bytes = SplitAccessUnit();
+        packet.pts_ns = pts_ns;
+        packet.keyframe = true;
+        ASSERT_EQ(state->PushMuxItem(MuxItem{std::move(packet)}, split), MuxQueueWait::Ready);
+    };
+    video(0);
+    video(200'000'000, SplitSentinel{1, SplitTriggerSource::AutomaticDuration});
+    video(300'000'000);
+    state->mux_queue.PushSentinel(VideoEosSentinel{});
+    state->mux_queue.PushSentinel(AudioEosSentinel{0});
+    state->mux_queue.PushSentinel(AudioEosSentinel{1});
+
+    auto mux = std::make_shared<MuxThread>(state);
+    mux->Start();
+    ASSERT_TRUE(mux->Join(10000));
+    ASSERT_FALSE(state->HasFailure());
+    ASSERT_EQ(segments.size(), 2u);
+    EXPECT_EQ(segments[0].next_path, segments[1].path);
+    EXPECT_NE(segments[0].next_path, occupied);
+    EXPECT_TRUE(segments[1].next_path.empty());
+    ASSERT_GT(segments[0].file_size_bytes, 0u);
+    ASSERT_GT(segments[1].file_size_bytes, 0u);
+    EXPECT_EQ(state->stats.output_file_bytes, segments[0].file_size_bytes + segments[1].file_size_bytes);
+
+    std::error_code ignored;
+    std::filesystem::remove(occupied, ignored);
+    std::filesystem::remove(delivered, ignored);
+    std::filesystem::remove(segments[1].path, ignored);
+}
+
+TEST(MuxSplitAudioTest, StaticVfrProgressKeepsAudioBoundedBeyondOneMinuteUntilDelayedSplit) {
+    using namespace exosnap::engine;
+    using namespace std::chrono_literals;
+    const auto output = exosnap_test::UniqueTempPath("mux_split_static_vfr_audio.mkv");
+    std::vector<CompletedSegment> segments;
+    auto state = MakeSplitState(output, segments);
+    state->config.cfr = false;
+    const auto video = [&](uint64_t pts_ns, std::optional<SplitSentinel> split = std::nullopt) {
+        EncodedVideoPacket packet;
+        packet.bytes = SplitAccessUnit();
+        packet.pts_ns = pts_ns;
+        packet.keyframe = true;
+        ASSERT_EQ(state->PushMuxItem(MuxItem{std::move(packet)}, split), MuxQueueWait::Ready);
+    };
+    const auto audio = [&](uint64_t aligned_ns, uint8_t marker) {
+        for (uint32_t track = 0; track < 2; ++track) {
+            const uint64_t raw_ns = aligned_ns - 20000000 * (track + 1);
+            ASSERT_EQ(state->PushMuxItem(MuxItem{AudioPacket(raw_ns, marker, track)}), MuxQueueWait::Ready);
+        }
+    };
+    video(0);
+    video(1'000'000'000);
+    state->stats.video_duration_ns = 1'000'000'000;
+    state->stats.encoded_video_packets = 2;
+    state->stats.cfr = false;
+    std::vector<std::pair<uint8_t, int64_t>> expected_old;
+    for (uint8_t second = 1; second < 70; ++second) {
+        const uint64_t progress_ns = second * 1000000000ull;
+        state->mux_queue.PushSentinel(VideoProgressSentinel{progress_ns});
+        audio(progress_ns + 500000000, second);
+        expected_old.emplace_back(second, second * 1000 + 500);
+    }
+    audio(69'990'000'000, 73);
+    expected_old.emplace_back(73, 69990);
+    state->mux_queue.PushSentinel(VideoProgressSentinel{70'000'000'000});
+    audio(70'500'000'000, 70);
+    expected_old.emplace_back(70, 70500);
+
+    auto mux = std::make_shared<MuxThread>(state);
+    mux->Start();
+    const auto live_snapshot = [&](uint64_t audio_end_ns, double elapsed_seconds) {
+        const auto deadline = std::chrono::steady_clock::now() + 5s;
+        SessionStats stats;
+        do {
+            {
+                std::lock_guard lock(state->stats_mutex);
+                stats = state->stats;
+            }
+            if (stats.aligned_audio_duration_ns[0] == audio_end_ns &&
+                stats.aligned_audio_duration_ns[1] == audio_end_ns)
+                break;
+            std::this_thread::sleep_for(5ms);
+        } while (std::chrono::steady_clock::now() < deadline);
+        EXPECT_EQ(stats.aligned_audio_duration_ns[0], audio_end_ns);
+        EXPECT_EQ(stats.aligned_audio_duration_ns[1], audio_end_ns);
+        return state->diagnostics.BuildSnapshot(std::chrono::steady_clock::now(), stats,
+                                                DiagnosticsLifecycle::Recording, elapsed_seconds);
+    };
+    const auto aligned = live_snapshot(69'990'000'000, 70);
+    EXPECT_EQ(aligned.duration_skew_availability, MetricAvailability::Available);
+    EXPECT_DOUBLE_EQ(aligned.duration_skew_ms, 10.0);
+    EXPECT_EQ(aligned.health, PipelineHealth::Good);
+
+    state->mux_queue.PushSentinel(VideoProgressSentinel{70'800'000'000});
+    const auto audio_short = live_snapshot(70'500'000'000, 70.8);
+    EXPECT_EQ(audio_short.duration_skew_availability, MetricAvailability::Available);
+    EXPECT_DOUBLE_EQ(audio_short.duration_skew_ms, 300.0);
+    EXPECT_EQ(audio_short.health, PipelineHealth::Warning);
+
+    audio(70999000000ull, 71);
+    expected_old.emplace_back(71, 70999);
+    audio(71000000000ull, 72);
+    video(71000000000ull, SplitSentinel{1, SplitTriggerSource::ManualButton});
+    audio(71'400'000'000, 74);
+    state->mux_queue.PushSentinel(VideoEosSentinel{});
+    const auto video_short = live_snapshot(71'400'000'000, 71.4);
+    EXPECT_EQ(video_short.duration_skew_availability, MetricAvailability::Available);
+    EXPECT_DOUBLE_EQ(video_short.duration_skew_ms, 400.0);
+    EXPECT_EQ(video_short.health, PipelineHealth::Warning);
+    for (uint32_t track = 0; track < 2; ++track)
+        state->mux_queue.PushSentinel(AudioEosSentinel{track});
+    ASSERT_TRUE(mux->Join(10000));
+    ASSERT_FALSE(state->HasFailure());
+    ASSERT_EQ(segments.size(), 2u);
+    const auto old_audio = ReadAudioMarkers(segments[0].path);
+    const auto new_audio = ReadAudioMarkers(segments[1].path);
+    const std::vector<std::pair<uint8_t, int64_t>> expected_new = {{72, 0}, {74, 400}};
+    for (size_t track = 0; track < 2; ++track) {
+        EXPECT_EQ(old_audio[track], expected_old);
+        EXPECT_EQ(new_audio[track], expected_new);
+    }
+    for (const auto& segment : segments) {
+        std::error_code ignored;
+        std::filesystem::remove(segment.path, ignored);
+    }
 }
 
 std::vector<uint8_t> FakeH264Cp() {

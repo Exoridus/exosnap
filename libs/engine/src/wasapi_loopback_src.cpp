@@ -1,6 +1,12 @@
 #include "wasapi_loopback_src.h"
 
 #include "discontinuity_gap.h"
+#include "exosnap/engine/interfaces/IAudioCaptureSource.h"
+#include "wasapi_device_timing.h"
+#include <cstdint>
+#include <exosnap/engine/logging/logging.h>
+#include <optional>
+#include <string>
 
 namespace exosnap::engine {
 
@@ -10,7 +16,7 @@ WasapiLoopbackSrc::~WasapiLoopbackSrc() {
 
 bool WasapiLoopbackSrc::Init(std::string& out_error) {
     last_capture_hr_ = 0;
-    return wasapi_.Init(out_error);
+    return wasapi_.Init(out_error, endpoint_id_, native_format_);
 }
 
 uint32_t WasapiLoopbackSrc::PendingFrameCount() {
@@ -58,8 +64,15 @@ bool WasapiLoopbackSrc::AcquireBuffer(RawAudioBuffer& out_buf, std::string& out_
 
     // Device-clock timing for the A/V clock-drift metric. qpcPos is in 100 ns
     // units; 0 means the engine did not attribute a timestamp to this packet.
-    last_timing_valid_ = (qpcPos != 0);
+    if (!last_timing_valid_ || (captureFlags & AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR) != 0) {
+        const logging::LogField fields[] = {{"flags", std::to_string(captureFlags)},
+                                            {"device_position", std::to_string(devicePos)},
+                                            {"qpc_100ns", std::to_string(qpcPos)}};
+        logging::log(logging::LogLevel::Info, "wasapi.system_loopback", "capture timestamp reference", fields);
+    }
+    last_timing_valid_ = HasReliableWasapiTimestamp(captureFlags, qpcPos);
     last_device_position_ns_ = DeviceFramesToNs(devicePos, SampleRate());
+    last_device_position_frames_ = devicePos;
     last_qpc_position_ns_ = qpcPos * 100ULL;
 
     out_buf.bytes = reinterpret_cast<const uint8_t*>(data);
@@ -78,16 +91,20 @@ void WasapiLoopbackSrc::ReleaseBuffer() {
     last_frames_ = 0;
 }
 
+std::optional<uint64_t> WasapiLoopbackSrc::MaxCaptureLatencyNs() const {
+    return wasapi_.MaxCaptureLatencyNs();
+}
+
 uint32_t WasapiLoopbackSrc::SampleRate() const {
-    return 48000;
+    return wasapi_.Format().sample_rate;
 }
 
 uint32_t WasapiLoopbackSrc::Channels() const {
-    return 2;
+    return wasapi_.Format().channels;
 }
 
 AudioSampleFormat WasapiLoopbackSrc::SampleFormat() const {
-    return AudioSampleFormat::Float32;
+    return wasapi_.Format().sample_format;
 }
 
 const std::string& WasapiLoopbackSrc::EndpointName() const {
@@ -104,6 +121,8 @@ bool WasapiLoopbackSrc::LastBufferDeviceTiming(AudioDeviceTiming& out_timing) co
     }
     out_timing.device_position_ns = last_device_position_ns_;
     out_timing.qpc_position_ns = last_qpc_position_ns_;
+    out_timing.device_position_frames = last_device_position_frames_;
+    out_timing.device_position_frames_valid = true;
     return true;
 }
 
@@ -111,6 +130,7 @@ void WasapiLoopbackSrc::Shutdown() {
     ReleaseBuffer();
     last_timing_valid_ = false;
     last_device_position_ns_ = 0;
+    last_device_position_frames_ = 0;
     last_qpc_position_ns_ = 0;
     wasapi_.Shutdown();
 }

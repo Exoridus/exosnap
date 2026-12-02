@@ -4,11 +4,11 @@
 #include "observability/ProtocolNames.h"
 
 #include <QJsonArray>
+#include <exosnap/engine/visual_diagnostics.h>
 
 namespace exosnap::observability {
 namespace {
 
-using exosnap::engine::MetricAvailability;
 using exosnap::engine::RecordingDiagnosticsSnapshot;
 
 QJsonObject SummaryJson(const RecordingDiagnosticsSnapshot& s) {
@@ -42,6 +42,7 @@ QJsonObject CaptureJson(const exosnap::engine::CaptureDiagnostics& c) {
     json.insert(QStringLiteral("processingFailures"), Count(c.frames_dropped_processing_failure));
 
     json.insert(QStringLiteral("duplicates"), Count(c.frames_duplicated));
+    json.insert(QStringLiteral("vfrEncoderHeartbeats"), Count(c.vfr_encoder_heartbeats));
 
     // Both derived from frames_captured, and the only fields here that answer
     // "is the capture producing anything right now". `actualFps` cannot: it is
@@ -107,9 +108,10 @@ QJsonObject CaptureTimingJson(const exosnap::engine::CaptureDiagnostics& c) {
 QJsonObject CompositorJson(const exosnap::engine::CompositorDiagnostics& c) {
     QJsonObject json;
     json.insert(QStringLiteral("active"), c.active);
-    json.insert(QStringLiteral("latestMs"), Metric(c.latest_ms, c.active));
-    json.insert(QStringLiteral("averageMs"), Metric(c.average_ms, c.active));
-    json.insert(QStringLiteral("peakMs"), Metric(c.peak_ms, c.active));
+    json.insert(QStringLiteral("latestMs"), Metric(c.latest_ms, c.timing_availability));
+    json.insert(QStringLiteral("averageMs"), Metric(c.average_ms, c.timing_availability));
+    json.insert(QStringLiteral("peakMs"), Metric(c.peak_ms, c.timing_availability));
+    json.insert(QStringLiteral("availability"), AvailabilityKey(c.timing_availability));
     json.insert(QStringLiteral("framesComposed"), Count(c.frames_composed));
 
     json.insert(QStringLiteral("vpBltLatestMs"), Metric(c.vpblt_latest_ms, c.vpblt_availability));
@@ -117,24 +119,18 @@ QJsonObject CompositorJson(const exosnap::engine::CompositorDiagnostics& c) {
     json.insert(QStringLiteral("vpBltPeakMs"), Metric(c.vpblt_peak_ms, c.vpblt_availability));
     json.insert(QStringLiteral("vpBltAvailability"), AvailabilityKey(c.vpblt_availability));
 
-    json.insert(QStringLiteral("overlayOmitted"), c.overlay_omitted);
-    // The one thing a reader must not get wrong about these numbers. There is no
-    // GPU timestamp query in this pipeline, so nothing here is GPU execution
-    // time, and no field may ever be renamed to suggest that it is.
     json.insert(QStringLiteral("timingSemantics"), QStringLiteral("cpuSubmission"));
     return json;
 }
 
 QJsonObject EncoderJson(const exosnap::engine::EncoderDiagnostics& e) {
     QJsonObject json;
-    const bool sampled = e.frames_encoded > 0;
-    json.insert(QStringLiteral("latestMs"), Metric(e.latest_ms, sampled));
-    json.insert(QStringLiteral("averageMs"), Metric(e.average_ms, sampled));
-    json.insert(QStringLiteral("peakMs"), Metric(e.peak_ms, sampled));
-    json.insert(QStringLiteral("p50Ms"), Metric(e.p50_ms, sampled));
-    json.insert(QStringLiteral("p99Ms"), Metric(e.p99_ms, sampled));
-    json.insert(QStringLiteral("availability"),
-                QString::fromLatin1(sampled ? availability::kAvailable : availability::kUnavailable));
+    json.insert(QStringLiteral("latestMs"), Metric(e.latest_ms, e.timing_availability));
+    json.insert(QStringLiteral("averageMs"), Metric(e.average_ms, e.timing_availability));
+    json.insert(QStringLiteral("peakMs"), Metric(e.peak_ms, e.timing_availability));
+    json.insert(QStringLiteral("p50Ms"), Metric(e.p50_ms, e.timing_availability));
+    json.insert(QStringLiteral("p99Ms"), Metric(e.p99_ms, e.timing_availability));
+    json.insert(QStringLiteral("availability"), AvailabilityKey(e.timing_availability));
     json.insert(QStringLiteral("outputFps"), e.output_fps);
     json.insert(QStringLiteral("framesSubmitted"), Count(e.frames_submitted));
     json.insert(QStringLiteral("framesEncoded"), Count(e.frames_encoded));
@@ -164,6 +160,7 @@ QJsonObject EncoderInitJson(const exosnap::engine::EncoderInitInfo& init) {
     if (!init.valid)
         return json;
     json.insert(QStringLiteral("codec"), ui::videoCodecLabel(init.codec));
+    json.insert(QStringLiteral("backendId"), QString::fromUtf8(init.backend_id));
     json.insert(QStringLiteral("preset"),
                 QString::fromUtf8(init.backend_preset.data(), static_cast<qsizetype>(init.backend_preset.size())));
     json.insert(QStringLiteral("rateControl"), RateControlName(init.rc_mode));
@@ -172,6 +169,10 @@ QJsonObject EncoderInitJson(const exosnap::engine::EncoderInitInfo& init) {
     json.insert(QStringLiteral("cq"), static_cast<double>(init.cq));
     json.insert(QStringLiteral("gopLength"), static_cast<double>(init.gop_length));
     json.insert(QStringLiteral("bframes"), static_cast<double>(init.bframes));
+    json.insert(QStringLiteral("backendBRefMode"), QString::fromUtf8(init.backend_b_ref_mode));
+    json.insert(QStringLiteral("backendMultipass"), QString::fromUtf8(init.backend_multipass));
+    json.insert(QStringLiteral("inputSlots"), static_cast<double>(init.input_slots));
+    json.insert(QStringLiteral("outputDepth"), static_cast<double>(init.output_depth));
     json.insert(QStringLiteral("lookaheadFrames"), static_cast<double>(init.lookahead_frames));
     json.insert(QStringLiteral("temporalAQ"), init.temporal_aq);
     json.insert(QStringLiteral("spatialAQ"), init.spatial_aq);
@@ -257,28 +258,37 @@ QJsonObject AvTimingJson(const exosnap::engine::RecordingDiagnosticsSnapshot& s)
     return json;
 }
 
-QJsonObject QueueJson(const exosnap::engine::QueueDiagnostics& q) {
+QJsonObject QueueJson(const exosnap::engine::QueueDiagnostics& q, const char* identity) {
     const bool available = IsAvailable(q.availability);
     QJsonObject json;
+    json.insert(QStringLiteral("identity"), QString::fromLatin1(identity));
     json.insert(QStringLiteral("currentDepth"), Metric(static_cast<double>(q.current_depth), available));
     json.insert(QStringLiteral("peakDepth"), Metric(static_cast<double>(q.peak_depth), available));
     json.insert(QStringLiteral("capacity"), static_cast<double>(q.capacity));
     json.insert(QStringLiteral("bounded"), q.bounded);
+    json.insert(QStringLiteral("retainedBytes"),
+                Metric(static_cast<double>(q.retained_bytes.value_or(0)), available && q.retained_bytes.has_value()));
+    json.insert(QStringLiteral("peakRetainedBytes"), Metric(static_cast<double>(q.peak_retained_bytes.value_or(0)),
+                                                            available && q.peak_retained_bytes.has_value()));
+    json.insert(QStringLiteral("byteCapacity"),
+                Metric(static_cast<double>(q.byte_capacity.value_or(0)), q.byte_capacity.has_value()));
     json.insert(QStringLiteral("droppedItems"), Count(q.dropped_items));
     json.insert(QStringLiteral("availability"), AvailabilityKey(q.availability));
     return json;
 }
 
-QJsonObject MuxJson(const exosnap::engine::MuxDiagnostics& m) {
+QJsonObject MuxJson(const exosnap::engine::RecordingDiagnosticsSnapshot& s) {
+    const auto& m = s.mux;
     const bool available = IsAvailable(m.availability);
     QJsonObject json;
     json.insert(QStringLiteral("packetsProcessed"), Count(m.packets_processed));
     json.insert(QStringLiteral("bytesWritten"), Count(m.bytes_written));
     json.insert(QStringLiteral("throughputMiBs"), m.throughput_mib_s);
 
-    json.insert(QStringLiteral("latestWriteMs"), Metric(m.latest_write_ms, available));
-    json.insert(QStringLiteral("averageWriteMs"), Metric(m.average_write_ms, available));
-    json.insert(QStringLiteral("peakWriteMs"), Metric(m.peak_write_ms, available));
+    json.insert(QStringLiteral("latestWriteMs"), Metric(m.latest_write_ms, s.disk.latency_availability));
+    json.insert(QStringLiteral("averageWriteMs"), Metric(m.average_write_ms, s.disk.latency_availability));
+    json.insert(QStringLiteral("peakWriteMs"), Metric(m.peak_write_ms, s.disk.latency_availability));
+    json.insert(QStringLiteral("writeAvailability"), AvailabilityKey(s.disk.latency_availability));
 
     // Segment-local streaming Matroska reorder window. Unavailable for MP4, which
     // is what `availability` reports.
@@ -346,6 +356,115 @@ QJsonObject SplitJson(const exosnap::engine::SplitDiagnostics& sp) {
     return json;
 }
 
+QJsonObject NativeTimingJson(const exosnap::engine::VisualStageTiming& timing) {
+    const bool available = timing.samples != 0;
+    return {{QStringLiteral("availability"),
+             QString::fromLatin1(available ? availability::kAvailable : availability::kUnavailable)},
+            {QStringLiteral("samples"), Count(timing.samples)},
+            {QStringLiteral("latestMs"), Metric(timing.latest_ms, available)},
+            {QStringLiteral("averageMs"), available ? QJsonValue(timing.total_ms / timing.samples) : QJsonValue()},
+            {QStringLiteral("maximumMs"), Metric(timing.maximum_ms, available)},
+            {QStringLiteral("totalMs"), Metric(timing.total_ms, available)}};
+}
+
+QJsonObject NativeGamepadJson(const std::optional<exosnap::engine::NativeGamepadDiagnostics>& native) {
+    QJsonObject json;
+    json.insert(QStringLiteral("availability"),
+                QString::fromLatin1(native ? availability::kAvailable : availability::kUnavailable));
+    json.insert(QStringLiteral("scope"), QStringLiteral("currentNativeProducerGeneration"));
+    json.insert(QStringLiteral("cadence"), QStringLiteral("GUI producer attempts; asynchronous GPU completion"));
+    json.insert(QStringLiteral("cpuSemantics"),
+                QStringLiteral("GUI elapsed render/update and publication calls, including timestamp submission"));
+    json.insert(QStringLiteral("gpuSemantics"),
+                QStringLiteral("D3D11 timestamp spans including CPU submission gaps; not isolated GPU busy time"));
+    json.insert(QStringLiteral("publishSemantics"),
+                QStringLiteral(
+                    "All consumer-lane attempts; accepted means at least one lane accepted, not recording delivery"));
+    if (!native)
+        return json;
+    json.insert(QStringLiteral("generation"), Count(native->generation));
+    json.insert(QStringLiteral("latestSample100ns"),
+                native->render_cpu.samples ? Count(native->latest_sample_100ns) : QJsonValue());
+    json.insert(QStringLiteral("renderCpu"), NativeTimingJson(native->render_cpu));
+    json.insert(QStringLiteral("renderGpuSpan"), NativeTimingJson(native->render_gpu_span));
+    json.insert(QStringLiteral("publishCpu"), NativeTimingJson(native->publish_cpu));
+    json.insert(QStringLiteral("publishGpuSpan"), NativeTimingJson(native->publish_gpu_span));
+    json.insert(QStringLiteral("acceptedPublications"), Count(native->accepted_publications));
+    json.insert(QStringLiteral("noFreeSlotPublications"), Count(native->no_free_slot_publications));
+    return json;
+}
+
+QJsonObject VisualJson(const RecordingDiagnosticsSnapshot& s) {
+    QJsonObject host;
+    host.insert(QStringLiteral("availability"),
+                QString::fromLatin1(s.visual_runtime ? availability::kAvailable : availability::kUnavailable));
+    host.insert(QStringLiteral("scope"), QStringLiteral("runtimeLifetimeAllSourcesAndConsumers"));
+    host.insert(QStringLiteral("acceptedCpuImages"),
+                s.visual_runtime ? Count(s.visual_runtime->accepted_publications) : QJsonValue());
+    host.insert(QStringLiteral("droppedCpuImageAttempts"),
+                s.visual_runtime ? Count(s.visual_runtime->dropped_publications) : QJsonValue());
+    host.insert(QStringLiteral("busyHostReads"), s.visual_runtime ? Count(s.visual_runtime->busy_reads) : QJsonValue());
+
+    host.insert(QStringLiteral("reservedGpuBytes"), s.visual_runtime && s.visual_runtime->reserved_gpu_bytes
+                                                        ? Count(*s.visual_runtime->reserved_gpu_bytes)
+                                                        : QJsonValue());
+    host.insert(QStringLiteral("reservedGpuBytesScope"),
+                QStringLiteral("Logical producer/shared/consumer texture reservations, including pinned retired "
+                               "generations; excludes Qt internal textures and driver overhead"));
+
+    QJsonObject sampler;
+    sampler.insert(QStringLiteral("availability"),
+                   QString::fromLatin1(s.visual_sampler ? availability::kAvailable : availability::kUnavailable));
+    sampler.insert(QStringLiteral("scope"), QStringLiteral("recordingSessionVisibleItems"));
+    sampler.insert(QStringLiteral("historySamples"),
+                   s.visual_sampler ? Count(s.visual_sampler->history_samples) : QJsonValue());
+    sampler.insert(QStringLiteral("busyHistoryReads"),
+                   s.visual_sampler ? Count(s.visual_sampler->history_busy_reads) : QJsonValue());
+    sampler.insert(QStringLiteral("missingHistoryReads"),
+                   s.visual_sampler ? Count(s.visual_sampler->history_missing_reads) : QJsonValue());
+
+    QJsonObject sources;
+    sources.insert(QStringLiteral("availability"),
+                   QString::fromLatin1(s.visual_sources ? availability::kAvailable : availability::kUnavailable));
+    sources.insert(QStringLiteral("scope"), QStringLiteral("currentAcceptedScene"));
+    QJsonValue rows;
+    if (s.visual_sources) {
+        QJsonArray entries;
+        for (const auto& source : *s.visual_sources) {
+            QJsonObject entry;
+            entry.insert(QStringLiteral("sourceId"), TextOrNull(source.source_id));
+            entry.insert(QStringLiteral("typeId"), TextOrNull(source.type_id));
+            QJsonArray items;
+            for (const auto& id : source.item_ids)
+                items.push_back(QString::fromStdString(id));
+            entry.insert(QStringLiteral("itemIds"), items);
+            entry.insert(QStringLiteral("runtimeGeneration"),
+                         source.runtime_generation ? Count(*source.runtime_generation) : QJsonValue());
+            entry.insert(QStringLiteral("requestRevision"),
+                         source.request_revision ? Count(*source.request_revision) : QJsonValue());
+            QJsonObject provider;
+            provider.insert(
+                QStringLiteral("availability"),
+                QString::fromLatin1(source.provider_phase ? availability::kAvailable : availability::kUnavailable));
+            provider.insert(QStringLiteral("phase"),
+                            source.provider_phase ? TextOrNull(*source.provider_phase) : QJsonValue());
+            provider.insert(QStringLiteral("errorCode"),
+                            source.provider_error_code ? Count(*source.provider_error_code) : QJsonValue());
+            entry.insert(QStringLiteral("provider"), provider);
+            entry.insert(QStringLiteral("nativeGamepad"), NativeGamepadJson(source.native_gamepad));
+            entries.push_back(entry);
+        }
+        rows = entries;
+    }
+    sources.insert(QStringLiteral("rows"), rows);
+
+    QJsonObject json;
+    json.insert(QStringLiteral("host"), host);
+    json.insert(QStringLiteral("recordingSampler"), sampler);
+    json.insert(QStringLiteral("providerSources"), sources);
+    return json;
+}
+
 QJsonObject RetainedFramesJson(const exosnap::engine::RecordingDiagnosticsSnapshot& s) {
     QJsonObject json;
     json.insert(QStringLiteral("screenGenerationChanges"), Count(s.screen_generation_changes));
@@ -406,14 +525,15 @@ QJsonObject PipelineSnapshotToJson(const RecordingDiagnosticsSnapshot& snapshot)
     json.insert(QStringLiteral("videoTiming"), VideoTimingJson(snapshot.video_timing));
     json.insert(QStringLiteral("audio"), AudioJson(snapshot.audio));
     json.insert(QStringLiteral("avTiming"), AvTimingJson(snapshot));
-    json.insert(QStringLiteral("videoQueue"), QueueJson(snapshot.video_queue));
-    json.insert(QStringLiteral("audioQueue"), QueueJson(snapshot.audio_queue));
-    json.insert(QStringLiteral("mux"), MuxJson(snapshot.mux));
+    json.insert(QStringLiteral("videoQueue"), QueueJson(snapshot.video_queue, "encodedMux"));
+    json.insert(QStringLiteral("audioQueue"), QueueJson(snapshot.audio_queue, "audioPremux"));
+    json.insert(QStringLiteral("mux"), MuxJson(snapshot));
     json.insert(QStringLiteral("disk"), DiskJson(snapshot));
     json.insert(QStringLiteral("split"), SplitJson(snapshot.split));
     const auto& producer = snapshot.video_queue.producer_wait;
     json.insert(QStringLiteral("muxProducerWaitP99Ms"), Metric(producer.p99_ms, producer.samples > 0));
     json.insert(QStringLiteral("retainedFrames"), RetainedFramesJson(snapshot));
+    json.insert(QStringLiteral("visual"), VisualJson(snapshot));
     return json;
 }
 

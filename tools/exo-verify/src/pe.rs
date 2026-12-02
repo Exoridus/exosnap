@@ -116,11 +116,13 @@ pub const WINDOWS_SYSTEM_DLLS: &[&str] = &[
     "powrprof.dll",
     "cfgmgr32.dll",
     "setupapi.dll",
+    "hid.dll",
     "normaliz.dll",
     "ucrtbase.dll",
     "msvcrt.dll",
     "user32.dll",
     "gdi32.dll",
+    "mscms.dll",
     "shell32.dll",
     "shlwapi.dll",
     "comdlg32.dll",
@@ -254,7 +256,7 @@ pub fn audit_tree(root: &Path) -> Result<Audit> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -310,6 +312,31 @@ mod tests {
         assert_eq!(
             imports(&synthetic_pe(&["KERNEL32.dll", "Qt6Core.dll"])).unwrap(),
             vec!["KERNEL32.dll", "Qt6Core.dll"]
+        );
+    }
+
+    #[test]
+    fn sdl_hid_import_is_supplied_by_windows() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("SDL3.dll"), synthetic_pe(&["HID.DLL"])).unwrap();
+        let audit = audit_tree(dir.path()).unwrap();
+        assert_eq!(audit.system, 1);
+        assert!(audit.unresolved.is_empty(), "{:?}", audit.unresolved);
+    }
+
+    #[test]
+    fn color_management_is_system_but_missing_plugins_are_not() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("qwindows.dll"),
+            synthetic_pe(&["MSCMS.DLL", "missing-color-plugin.dll"]),
+        )
+        .unwrap();
+        let audit = audit_tree(dir.path()).unwrap();
+        assert_eq!(audit.system, 1);
+        assert_eq!(
+            audit.unresolved,
+            vec!["qwindows.dll -> missing-color-plugin.dll".to_string()]
         );
     }
 

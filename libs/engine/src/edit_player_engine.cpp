@@ -1,22 +1,58 @@
 #include "exosnap/engine/edit_player_engine.h"
+#include <array>
+#include <capability/translatable.h>
+#include <cerrno>
+#include <cstdint>
 #include <cstdlib>
+#include <exosnap/engine/audio_limits.h>
+#include <exosnap/engine/audio_media_manifest.h>
+#include <exosnap/engine/edit_types.h>
 #include <exosnap/engine/performance_measurements.h>
+#include <exosnap/engine/recording_media_types.h>
+#include <filesystem>
+#include <functional>
+#include <limits>
+#include <new>
+#include <optional>
+#include <span>
+#include <string>
 #include <string_view>
+#include <utility>
+#include <vector>
 
+#include "audio_media_manifest_adapter.h"
 #include "edit_audio_mix.h"
 #include "edit_playback_pacing.h"
 #include "edit_player_hw_decode.h"
+#include "exosnap/engine/color_metadata.h"
 #include "exosnap/engine/logging/logging.h"
 #include "hdr_preview.h"
 #include "hdr_tonemap.h"
+#include "media_identity_sidecar.h"
+#include "media_timestamp_origin.h"
 #include "playback_clock.h"
 #include "yuv_to_bgra.h"
+#include <cmath>
+#include <exosnap/engine/audio_track_model.h>
+#include <set>
 
 extern "C" {
 #include <libavcodec/avcodec.h>
+#include <libavcodec/codec.h>
+#include <libavcodec/defs.h>
+#include <libavcodec/packet.h>
 #include <libavformat/avformat.h>
 #include <libavutil/avutil.h>
+#include <libavutil/buffer.h>
+#include <libavutil/channel_layout.h>
+#include <libavutil/dict.h>
+#include <libavutil/error.h>
+#include <libavutil/frame.h>
 #include <libavutil/hwcontext.h>
+#include <libavutil/mathematics.h>
+#include <libavutil/pixfmt.h>
+#include <libavutil/rational.h>
+#include <libavutil/samplefmt.h>
 #include <libswresample/swresample.h>
 }
 
@@ -51,6 +87,32 @@ void LogWarn(const char* msg) {
     logging::log(logging::LogLevel::Warn, kLogComponent, msg);
 }
 
+bool SameUnverifiedAsset(const UnverifiedAudioAssetBinding& frozen, const UnverifiedAudioAssetBinding& current,
+                         bool canonical_live_lease = false) {
+    const std::array<uint8_t, 32> pending{};
+    const bool provisional = frozen.sha256 == pending || current.sha256 == pending;
+    if (frozen.file_identity != current.file_identity || frozen.file_size != current.file_size ||
+        (provisional && !canonical_live_lease) ||
+        (frozen.sha256 != current.sha256 && !(provisional && canonical_live_lease)) ||
+        frozen.actual_tracks.size() != current.actual_tracks.size())
+        return false;
+    std::set<AudioTrackId> ids;
+    for (size_t index = 0; index < frozen.actual_tracks.size(); ++index) {
+        const auto& before = frozen.actual_tracks[index];
+        const auto& after = current.actual_tracks[index];
+        const auto& x = before.codec;
+        const auto& y = after.codec;
+        if (before.track_id == AudioTrackId{} || !ids.insert(before.track_id).second ||
+            before.stream_index.value != index || after.stream_index.value != index ||
+            before.track_uid != after.track_uid || before.name != after.name || before.role != after.role ||
+            before.source_ids != after.source_ids || x.codec_id != y.codec_id || x.codec_private != y.codec_private ||
+            x.sample_rate != y.sample_rate || x.channels != y.channels || x.bit_depth != y.bit_depth ||
+            x.codec_delay_samples != y.codec_delay_samples || x.channel_layout != y.channel_layout)
+            return false;
+    }
+    return true;
+}
+
 // RAII wrapper for AVFormatContext* (input), matching mp4_remuxer.cpp's InputCtxGuard.
 struct InputCtxGuard {
     AVFormatContext* ctx = nullptr;
@@ -61,6 +123,17 @@ struct InputCtxGuard {
     InputCtxGuard() = default;
     InputCtxGuard(const InputCtxGuard&) = delete;
     InputCtxGuard& operator=(const InputCtxGuard&) = delete;
+};
+
+struct ScopedMediaCancellation {
+    std::atomic<const std::atomic<bool>*>& destination;
+    explicit ScopedMediaCancellation(std::atomic<const std::atomic<bool>*>& target, const std::atomic<bool>* token)
+        : destination(target) {
+        destination.store(token, std::memory_order_relaxed);
+    }
+    ~ScopedMediaCancellation() {
+        destination.store(nullptr, std::memory_order_relaxed);
+    }
 };
 
 // RAII wrapper for one AVCodecContext*.
@@ -129,6 +202,10 @@ MatrixCoefficients MapMatrix(AVColorSpace cs) noexcept {
     default:
         return MatrixCoefficients::Bt709;
     }
+}
+
+int64_t SourceOriginUs(const AVFormatContext* format) noexcept {
+    return format->start_time == AV_NOPTS_VALUE ? 0 : format->start_time;
 }
 
 ColorRange MapRange(AVColorRange r) noexcept {
@@ -426,24 +503,25 @@ struct AudioTrack {
     SwrCtxGuard resampler;
 };
 
-// get_format callback for a codec context with hw_device_ctx set to a
-// D3D11VA device (docs/architecture/edit-and-export.md).
-// Prefers AV_PIX_FMT_D3D11 when the decoder offers it -- meaning D3D11VA
-// negotiation accepted this stream's exact profile/chroma/bit-depth -- and
-// otherwise falls back to the LAST format libavcodec itself offered (never
-// AV_PIX_FMT_NONE, which would abort the open). That fallback also covers
-// Open()'s own hw_device_ctx-cleared retry below: with no hw_device_ctx, the
-// decoder never advertises AV_PIX_FMT_D3D11 in `pix_fmts` at all, so this
-// callback -- left installed, deliberately not reset -- degrades to picking
-// the plain software format exactly as if it had never been overridden.
-enum AVPixelFormat SelectD3D11HwFormat(AVCodecContext*, const enum AVPixelFormat* pix_fmts) {
-    enum AVPixelFormat fallback = AV_PIX_FMT_NONE;
-    for (const enum AVPixelFormat* p = pix_fmts; *p != AV_PIX_FMT_NONE; ++p) {
-        if (*p == AV_PIX_FMT_D3D11)
-            return AV_PIX_FMT_D3D11;
-        fallback = *p;
+// D3D11 accepting a stream does not imply that its readback layout is
+// supported by our planar conversion, particularly for 4:4:4 surfaces.
+enum AVPixelFormat SelectD3D11HwFormat(AVCodecContext* context, const enum AVPixelFormat* pix_fmts) {
+    const AVPixelFormat selected =
+        SelectSupportedDecodeFormat(context->sw_pix_fmt, pix_fmts, context->hw_device_ctx != nullptr);
+    if (selected != AV_PIX_FMT_D3D11)
+        return selected;
+
+    AVBufferRef* parameters = nullptr;
+    const int result = avcodec_get_hw_frames_parameters(context, context->hw_device_ctx, selected, &parameters);
+    const bool supported =
+        result >= 0 && parameters &&
+        IsSupportedHwReadbackFormat(reinterpret_cast<const AVHWFramesContext*>(parameters->data)->sw_format);
+    av_buffer_unref(&parameters);
+    if (!supported) {
+        LogWarn("D3D11 decoder readback layout is unsupported; selecting software decoding");
+        return SelectSupportedDecodeFormat(context->sw_pix_fmt, pix_fmts, false);
     }
-    return fallback;
+    return selected;
 }
 
 // Attempts to enable D3D11VA hardware decode for `vctx`, called immediately
@@ -463,18 +541,47 @@ bool TryAttachD3D11VA(AVCodecContext* vctx) {
         return false;
     vctx->hw_device_ctx = device_ctx; // ownership transferred; avcodec_free_context releases it
     vctx->get_format = SelectD3D11HwFormat;
+    // A seek holds its candidate while receiving the next frame from the fixed surface pool.
+    vctx->extra_hw_frames = 1;
     return true;
 }
 
 } // namespace
 
 struct EditPlayerEngine::Impl {
+    std::filesystem::path source_path;
+    uint64_t audio_seeks = 0;
+    uint64_t audio_decoded_frames = 0;
+    std::vector<AudioSampleSpan> audio_decoded_coverage;
+    struct AudioTail {
+        int64_t at = 0;
+        std::vector<float> samples;
+    };
+    std::deque<AudioTail> audio_tails;
+    bool audio_only = false;
+    bool audio_cursor_valid = false;
+    bool audio_cursor_started = false;
+    bool audio_cursor_eof = false;
+    std::optional<uint32_t> audio_cursor_stream;
+    int64_t audio_cursor_next = 0;
+    int64_t audio_cursor_through = 0;
+    std::optional<int64_t> audio_cursor_next_decoded;
+    VideoReadMeasurements video_read_measurements;
+    std::optional<RawDecodedVideoFrame> cursor_frame;
+    std::optional<RawDecodedVideoFrame> cursor_lookahead;
+    int64_t cursor_target_us = -1;
+    uint64_t cursor_generation = 0;
+    bool cursor_valid = false;
+    bool cursor_draining = false;
+    std::atomic<const std::atomic<bool>*> io_cancelled{nullptr};
+    std::shared_ptr<void> media_read_lease;
+    std::shared_ptr<const MediaReadCapability> source_access;
+    std::unique_ptr<LeasedMediaAvio> leased_input;
     InputCtxGuard fmt;
     CodecCtxGuard video_codec;
-    // Every audio track whose decoder opened, in stream order. All of them are
-    // played, summed before the renderer -- a recording with system and
-    // microphone sound on separate tracks is one recording, not a choice.
     std::vector<std::unique_ptr<AudioTrack>> audio_tracks;
+    AudioMetadataReadResult audio_metadata;
+    MonitorSelectionSnapshot monitor_selection;
     // Snapshot of what AudioTracks() reports, taken at Open while no playback
     // thread exists. A snapshot rather than a live read of the format context,
     // because that context belongs to the demux thread for the whole of a
@@ -525,6 +632,21 @@ struct EditPlayerEngine::Impl {
         return fmt.ctx != nullptr;
     }
 
+    bool DecodeAudioRange(std::optional<uint32_t> stream, int64_t first_sample, uint32_t frame_count,
+                          std::vector<float>& output, std::string& error, bool continuous = false);
+
+    [[nodiscard]] float MonitorGain(int stream_index) const {
+        const auto description =
+            std::find_if(audio_track_descriptions.begin(), audio_track_descriptions.end(),
+                         [stream_index](const auto& value) { return value.stream_index == stream_index; });
+        if (description == audio_track_descriptions.end() || !description->track_id)
+            return 0;
+        for (const auto& selection : monitor_selection.tracks)
+            if (selection.track_id == *description->track_id)
+                return selection.muted ? 0 : selection.gain_linear;
+        return 0;
+    }
+
     // Tears playback down in producer-to-consumer order -- demux, video, audio
     // -- waking every blocking wait before the thread holding it is joined.
     // Call with playback_mutex held.
@@ -573,15 +695,74 @@ EditPlayerEngine::~EditPlayerEngine() {
     Close();
 }
 
-bool EditPlayerEngine::Open(const std::filesystem::path& path, std::string& out_error) {
-    Close(); // tear down any previous session first
+bool EditPlayerEngine::Open(const std::filesystem::path& path, std::string& out_error,
+                            const std::atomic<bool>* cancelled) {
+    return OpenSource(path, out_error, cancelled, std::nullopt);
+}
+
+bool EditPlayerEngine::OpenSource(const std::filesystem::path& path, std::string& out_error,
+                                  const std::atomic<bool>* cancelled, std::optional<uint32_t> audio_stream,
+                                  const std::shared_ptr<const MediaReadCapability>& source,
+                                  std::optional<uint32_t> video_stream) {
+    Close();
+    struct ResetOpeningCancellation {
+        std::atomic<const std::atomic<bool>*>& token;
+        ~ResetOpeningCancellation() {
+            token.store(nullptr, std::memory_order_relaxed);
+        }
+    } reset{impl_->io_cancelled};
+    impl_->io_cancelled.store(cancelled, std::memory_order_relaxed);
+    if (cancelled && cancelled->load(std::memory_order_relaxed)) {
+        out_error = "Media opening cancelled.";
+        return false;
+    }
+
+    if (!source) {
+        auto lease = AcquireMediaReadLease(path);
+        if (!lease.succeeded()) {
+            out_error = "Cannot retain an immutable media read identity.";
+            return false;
+        }
+        impl_->media_read_lease = std::move(*lease.value());
+    }
+    impl_->source_access = source;
+    impl_->source_path = path;
+    impl_->audio_only = audio_stream.has_value();
 
     const std::string path_str = path.string();
 
-    AVFormatContext* fmt_ctx = nullptr;
-    int ret = avformat_open_input(&fmt_ctx, path_str.c_str(), nullptr, nullptr);
+    AVFormatContext* fmt_ctx = avformat_alloc_context();
+    if (!fmt_ctx) {
+        out_error = "Cannot allocate the media input context.";
+        Close();
+        return false;
+    }
+    // Protocol I/O retains a copy of this callback after Open returns.
+    // The owned indirection is cleared before each borrowed operation token expires.
+    fmt_ctx->interrupt_callback = {[](void* opaque) {
+                                       const auto* token =
+                                           static_cast<Impl*>(opaque)->io_cancelled.load(std::memory_order_relaxed);
+                                       return token && token->load(std::memory_order_relaxed) ? 1 : 0;
+                                   },
+                                   impl_.get()};
+    if (source) {
+        impl_->leased_input = LeasedMediaAvio::Open(source, [impl = impl_.get()] {
+            const auto* token = impl->io_cancelled.load(std::memory_order_relaxed);
+            return !token || !token->load(std::memory_order_relaxed);
+        });
+        if (!impl_->leased_input) {
+            avformat_free_context(fmt_ctx);
+            out_error = "Cannot open admitted media input.";
+            Close();
+            return false;
+        }
+        fmt_ctx->pb = impl_->leased_input->context();
+        fmt_ctx->flags |= AVFMT_FLAG_CUSTOM_IO;
+    }
+    int ret = avformat_open_input(&fmt_ctx, source ? nullptr : path_str.c_str(), nullptr, nullptr);
     if (ret < 0) {
         out_error = std::string("avformat_open_input failed: ") + av_err2str(ret);
+        Close();
         return false;
     }
     impl_->fmt.ctx = fmt_ctx;
@@ -593,87 +774,113 @@ bool EditPlayerEngine::Open(const std::filesystem::path& path, std::string& out_
         return false;
     }
 
-    // The best video stream (av_find_best_stream picks the most likely primary
-    // stream of a type -- correct for our own single-video-track recordings).
-    // Audio deliberately does NOT go through it: a recording can carry system
-    // and microphone sound on separate tracks and all of them are played, so
-    // every audio stream is enumerated below instead of one being elected.
-    const int video_idx = av_find_best_stream(fmt_ctx, AVMEDIA_TYPE_VIDEO, -1, -1, nullptr, 0);
-
-    if (video_idx < 0) {
-        out_error = "no decodable video stream found";
+    if (audio_stream && (*audio_stream >= fmt_ctx->nb_streams ||
+                         fmt_ctx->streams[*audio_stream]->codecpar->codec_type != AVMEDIA_TYPE_AUDIO)) {
+        out_error = "The selected container stream is not audio.";
         Close();
         return false;
     }
-
-    AVStream* vst = fmt_ctx->streams[video_idx];
-    const AVCodec* vcodec = avcodec_find_decoder(vst->codecpar->codec_id);
-    if (vcodec == nullptr) {
-        out_error = "no decoder available for the video codec";
+    if (video_stream && (*video_stream >= fmt_ctx->nb_streams ||
+                         fmt_ctx->streams[*video_stream]->codecpar->codec_type != AVMEDIA_TYPE_VIDEO)) {
+        out_error = EXOSNAP_TRANSLATABLE("EditRender", "The selected container stream is not video.");
         Close();
         return false;
     }
-    AVCodecContext* vctx = avcodec_alloc_context3(vcodec);
-    bool vctx_ready = vctx != nullptr && avcodec_parameters_to_context(vctx, vst->codecpar) >= 0;
-    if (vctx_ready) {
-        // 0 = let libavcodec pick the count itself: it derives one from
-        // av_cpu_count() (which honours this process's affinity mask) and caps
-        // it at its own MAX_AUTO_THREADS, then writes the resolved value back
-        // into thread_count during avcodec_open2. Deliberately NOT the host's
-        // raw std::thread::hardware_concurrency(): that removes the cap, and
-        // on a high-core-count machine more frame-threading depth means more
-        // in-flight decode latency on the latency-sensitive scrub path plus
-        // proportionally more decoder frame-pool memory at 4K, for no measured
-        // throughput gain. Frame threading costs a few frames of latency
-        // either way, which is irrelevant for a player paced by an audio clock.
-        vctx->thread_count = 0;
-        vctx->thread_type = FF_THREAD_FRAME | FF_THREAD_SLICE;
-        // Attempt hardware decode for every clip, not narrowly gated to a
-        // specific codec/chroma combination -- see the design doc for why
-        // this is safe to try generically. TryAttachD3D11VA leaves vctx
-        // untouched when it cannot create a device at all; the per-stream
-        // profile/chroma/bit-depth negotiation happens inside avcodec_open2
-        // itself, so a hardware-incompatible stream simply fails to open
-        // here and falls back once, cleanly, to the exact call this codebase
-        // already made before hardware decode existed.
-        const char* software_decode = std::getenv("EXOSNAP_EDIT_SOFTWARE_DECODE");
-        if (!software_decode || std::string_view(software_decode) != "1")
-            TryAttachD3D11VA(vctx);
-        vctx_ready = avcodec_open2(vctx, vcodec, nullptr) >= 0;
-        if (!vctx_ready && vctx->hw_device_ctx != nullptr) {
-            av_buffer_unref(&vctx->hw_device_ctx);
-            vctx_ready = avcodec_open2(vctx, vcodec, nullptr) >= 0;
+    if (!audio_stream) {
+        // The best video stream (av_find_best_stream picks the most likely primary
+        // stream of a type -- correct for our own single-video-track recordings).
+        // Audio descriptions enumerate actual streams even when provenance is
+        // unavailable. Monitoring is selected separately after identity validation.
+        const int video_idx = video_stream ? static_cast<int>(*video_stream)
+                                           : av_find_best_stream(fmt_ctx, AVMEDIA_TYPE_VIDEO, -1, -1, nullptr, 0);
+
+        if (video_idx < 0) {
+            out_error = "no decodable video stream found";
+            Close();
+            return false;
         }
+
+        AVStream* vst = fmt_ctx->streams[video_idx];
+        const AVCodec* vcodec = avcodec_find_decoder(vst->codecpar->codec_id);
+        if (vcodec == nullptr) {
+            out_error = "no decoder available for the video codec";
+            Close();
+            return false;
+        }
+        AVCodecContext* vctx = avcodec_alloc_context3(vcodec);
+        bool vctx_ready = vctx != nullptr && avcodec_parameters_to_context(vctx, vst->codecpar) >= 0;
+        if (vctx_ready) {
+            // 0 = let libavcodec pick the count itself: it derives one from
+            // av_cpu_count() (which honours this process's affinity mask) and caps
+            // it at its own MAX_AUTO_THREADS, then writes the resolved value back
+            // into thread_count during avcodec_open2. Deliberately NOT the host's
+            // raw std::thread::hardware_concurrency(): that removes the cap, and
+            // on a high-core-count machine more frame-threading depth means more
+            // in-flight decode latency on the latency-sensitive scrub path plus
+            // proportionally more decoder frame-pool memory at 4K, for no measured
+            // throughput gain. Frame threading costs a few frames of latency
+            // either way, which is irrelevant for a player paced by an audio clock.
+            vctx->thread_count = 0;
+            vctx->thread_type = FF_THREAD_FRAME | FF_THREAD_SLICE;
+            // Attempt hardware decode for every clip, not narrowly gated to a
+            // specific codec/chroma combination -- see the design doc for why
+            // this is safe to try generically. TryAttachD3D11VA leaves vctx
+            // untouched when it cannot create a device at all; the per-stream
+            // profile/chroma/bit-depth negotiation happens inside avcodec_open2
+            // itself, so a hardware-incompatible stream simply fails to open
+            // here and falls back once, cleanly, to the exact call this codebase
+            // already made before hardware decode existed.
+            const char* software_decode = std::getenv("EXOSNAP_EDIT_SOFTWARE_DECODE");
+            if (!software_decode || std::string_view(software_decode) != "1")
+                TryAttachD3D11VA(vctx);
+            vctx_ready = avcodec_open2(vctx, vcodec, nullptr) >= 0;
+            if (!vctx_ready && vctx->hw_device_ctx != nullptr) {
+                av_buffer_unref(&vctx->hw_device_ctx);
+                vctx_ready = avcodec_open2(vctx, vcodec, nullptr) >= 0;
+            }
+        }
+        if (!vctx_ready) {
+            if (vctx)
+                avcodec_free_context(&vctx);
+            out_error = "failed to open the video decoder";
+            Close();
+            return false;
+        }
+        impl_->video_codec.ctx = vctx;
+        impl_->video_stream_idx = video_idx;
+        // The clip's own frame rate drives the caller's presentation cadence and
+        // queue sizing (see VideoFrameRate). av_guess_frame_rate prefers the
+        // container's r_frame_rate/avg_frame_rate and falls back to the codec
+        // time base, so it stays sane for files whose header lies.
+        impl_->frame_rate = av_guess_frame_rate(fmt_ctx, vst, nullptr);
+        impl_->matrix = MapMatrix(vst->codecpar->color_space);
+        impl_->range = MapRange(vst->codecpar->color_range);
+        // Assigned unconditionally, so opening an SDR clip after an HDR one cannot
+        // leave the tone-mapper standing.
+        //
+        // Same reference tone-map curve as the capture preview and snapshot path
+        // (the shared reference curve, not an independent tone-map). Display peak:
+        // the engine is UI-agnostic and has no screen to ask, so this is the
+        // reference-peak fallback (kHdrFallbackPeakNits) -- that shifts only where
+        // the highlight roll-off begins, not whether the image is readable at all.
+        // Recorded in KNOWN_LIMITATIONS.
+        impl_->pq_converter = IsPqTonemapSource(vst->codecpar->color_trc, vst->codecpar->format)
+                                  ? std::make_unique<P010PqMonitorConverter>(HdrPeakScale(false, 0.0f, 0.0f))
+                                  : nullptr;
     }
-    if (!vctx_ready) {
-        if (vctx)
-            avcodec_free_context(&vctx);
-        out_error = "failed to open the video decoder";
+
+    impl_->audio_metadata = ReadAudioMediaMetadata(path, fmt_ctx, {}, {}, cancelled, source, !source);
+    if (cancelled && cancelled->load(std::memory_order_relaxed)) {
+        out_error = "Media opening cancelled.";
         Close();
         return false;
     }
-    impl_->video_codec.ctx = vctx;
-    impl_->video_stream_idx = video_idx;
-    // The clip's own frame rate drives the caller's presentation cadence and
-    // queue sizing (see VideoFrameRate). av_guess_frame_rate prefers the
-    // container's r_frame_rate/avg_frame_rate and falls back to the codec
-    // time base, so it stays sane for files whose header lies.
-    impl_->frame_rate = av_guess_frame_rate(fmt_ctx, vst, nullptr);
-    impl_->matrix = MapMatrix(vst->codecpar->color_space);
-    impl_->range = MapRange(vst->codecpar->color_range);
-    // Assigned unconditionally, so opening an SDR clip after an HDR one cannot
-    // leave the tone-mapper standing.
-    //
-    // Same reference tone-map curve as the capture preview and snapshot path
-    // (the shared reference curve, not an independent tone-map). Display peak:
-    // the engine is UI-agnostic and has no screen to ask, so this is the
-    // reference-peak fallback (kHdrFallbackPeakNits) -- that shifts only where
-    // the highlight roll-off begins, not whether the image is readable at all.
-    // Recorded in KNOWN_LIMITATIONS.
-    impl_->pq_converter = IsPqTonemapSource(vst->codecpar->color_trc, vst->codecpar->format)
-                              ? std::make_unique<P010PqMonitorConverter>(HdrPeakScale(false, 0.0f, 0.0f))
-                              : nullptr;
-
+    impl_->monitor_selection.media_id = impl_->audio_metadata.selection_media_id;
+    if (impl_->audio_metadata.status == AudioMetadataStatus::Verified && impl_->audio_metadata.manifest &&
+        !impl_->audio_metadata.monitoring_confirmation_required)
+        for (const auto& id : impl_->audio_metadata.manifest->default_monitor_track_ids)
+            impl_->monitor_selection.tracks.push_back({id, 1.0f, false});
+    size_t audio_ordinal = 0;
     for (unsigned int i = 0; i < fmt_ctx->nb_streams; ++i) {
         AVStream* ast = fmt_ctx->streams[i];
         if (ast->codecpar->codec_type != AVMEDIA_TYPE_AUDIO)
@@ -685,15 +892,22 @@ bool EditPlayerEngine::Open(const std::filesystem::path& path, std::string& out_
         // would misrepresent the recording rather than the failure.
         AudioTrackDescription description;
         description.stream_index = static_cast<int>(i);
-        // Matroska's KaxTrackName surfaces as the stream metadata key "title".
-        // Absent for recordings written before track names were muxed; the
-        // name then stays EMPTY -- deriving one from the track order would be
-        // a guess the container does not support (the mapping is positional
-        // only by our own muxing convention, and a track can merge sources).
+        if (audio_ordinal < impl_->audio_metadata.actual_tracks.size()) {
+            const auto& metadata_track = impl_->audio_metadata.actual_tracks[audio_ordinal];
+            description.track_id = metadata_track.track_id;
+            description.role = metadata_track.role;
+            description.name = metadata_track.name;
+        }
+        ++audio_ordinal;
+        // Metadata parsing also recognizes MP4's actual handler name. A missing
+        // name remains empty rather than being invented from the track ordinal.
         if (const AVDictionaryEntry* title = av_dict_get(ast->metadata, "title", nullptr, 0);
             title != nullptr && title->value != nullptr)
             description.name = title->value;
         impl_->audio_track_descriptions.push_back(std::move(description));
+
+        if (audio_stream && i != *audio_stream)
+            continue;
 
         const AVCodec* acodec = avcodec_find_decoder(ast->codecpar->codec_id);
         if (acodec == nullptr) {
@@ -715,19 +929,132 @@ bool EditPlayerEngine::Open(const std::filesystem::path& path, std::string& out_
         impl_->audio_tracks.push_back(std::move(track));
     }
 
+    if (audio_stream && impl_->audio_tracks.empty()) {
+        out_error = "The selected audio stream has no usable decoder.";
+        Close();
+        return false;
+    }
     return true;
 }
 
+bool EditPlayerEngine::OpenVideoStream(const std::filesystem::path& path, uint32_t container_index,
+                                       std::string& out_error, const std::atomic<bool>* cancelled) {
+    return OpenSource(path, out_error, cancelled, {}, {}, container_index);
+}
+
+bool EditPlayerEngine::OpenVideoStream(const std::shared_ptr<const MediaReadCapability>& source,
+                                       uint32_t container_index, std::string& out_error,
+                                       const std::atomic<bool>* cancelled) {
+    if (!source) {
+        Close();
+        out_error = "No admitted media source.";
+        return false;
+    }
+    return OpenSource(source->Path(), out_error, cancelled, {}, source, container_index);
+}
+bool EditPlayerEngine::OpenAudioStream(const std::filesystem::path& path, uint32_t container_index,
+                                       std::string& out_error, const std::atomic<bool>* cancelled) {
+    return OpenSource(path, out_error, cancelled, container_index);
+}
+
+bool EditPlayerEngine::Open(const std::shared_ptr<const MediaReadCapability>& source, std::string& out_error,
+                            const std::atomic<bool>* cancelled) {
+    if (!source) {
+        out_error = "No admitted media source.";
+        return false;
+    }
+    return OpenSource(source->Path(), out_error, cancelled, std::nullopt, source);
+}
+bool EditPlayerEngine::OpenAudioStream(const std::shared_ptr<const MediaReadCapability>& source,
+                                       uint32_t container_index, std::string& out_error,
+                                       const std::atomic<bool>* cancelled) {
+    if (!source) {
+        out_error = "No admitted media source.";
+        return false;
+    }
+    return OpenSource(source->Path(), out_error, cancelled, container_index, source);
+}
+
+bool EditPlayerEngine::DecodeAudioStreamRange(uint32_t container_index, int64_t first_sample, uint32_t frame_count,
+                                              std::vector<float>& output, std::string& error) {
+    return impl_->DecodeAudioRange(container_index, first_sample, frame_count, output, error);
+}
+
+bool EditPlayerEngine::ReadAudioStreamSequential(uint32_t container_index, int64_t first_sample, uint32_t frame_count,
+                                                 std::vector<float>& output, std::string& error,
+                                                 const std::atomic<bool>* cancelled) {
+    ScopedMediaCancellation cancellation(impl_->io_cancelled, cancelled);
+    if (cancelled && cancelled->load(std::memory_order_relaxed)) {
+        error = "Source audio read cancelled.";
+        return false;
+    }
+    if (!impl_->audio_only) {
+        impl_->audio_decoded_coverage.clear();
+        error = "Continuous analysis requires an audio-only source.";
+        return false;
+    }
+    return impl_->DecodeAudioRange(container_index, first_sample, frame_count, output, error, true);
+}
+bool EditPlayerEngine::ValidateContentIdentity(const std::array<uint8_t, 32>& expected, std::string& error,
+                                               const std::atomic<bool>* cancelled) const {
+    if (!impl_->IsOpen() || (!impl_->media_read_lease && !impl_->source_access)) {
+        error = "The media source is not open.";
+        return false;
+    }
+    const auto identity = impl_->source_access ? [&]() -> Outcome<MediaIdentitySnapshot> {
+        const auto proof = VerifyMediaIdentity(impl_->source_access, expected, {}, {}, cancelled);
+        return proof.succeeded() ? Outcome<MediaIdentitySnapshot>{(*proof.value())->Identity()}
+                                 : Outcome<MediaIdentitySnapshot>{*proof.error()};
+    }()
+        : HashFinalMedia(impl_->source_path, {}, {}, cancelled, MediaHashCause::DecoderValidation);
+    if (!identity.succeeded()) {
+        error = identity.error()->context;
+        return false;
+    }
+    if (identity.value()->sha256 != expected) {
+        error = "The media source content changed since validation.";
+        return false;
+    }
+    return true;
+}
+uint64_t EditPlayerEngine::AudioSeekCount() const noexcept {
+    return impl_->audio_seeks;
+}
+uint64_t EditPlayerEngine::AudioDecodedFrameCount() const noexcept {
+    return impl_->audio_decoded_frames;
+}
+const std::vector<AudioSampleSpan>& EditPlayerEngine::AudioDecodedCoverage() const noexcept {
+    return impl_->audio_decoded_coverage;
+}
 void EditPlayerEngine::Close() {
     StopPlaybackDecode();
     // Safe only after the join above: the audio thread owns every track's
     // decoder and resampler while it runs.
+    impl_->cursor_valid = false;
+    impl_->cursor_frame.reset();
+    impl_->cursor_lookahead.reset();
+    impl_->video_read_measurements = {};
+    impl_->audio_tails.clear();
+    impl_->audio_only = false;
+    impl_->audio_cursor_valid = false;
+    impl_->audio_cursor_started = false;
+    impl_->audio_cursor_eof = false;
+    impl_->audio_cursor_next_decoded.reset();
+    impl_->audio_seeks = 0;
+    impl_->audio_decoded_frames = 0;
+    impl_->audio_decoded_coverage.clear();
+    impl_->source_path.clear();
     impl_->audio_tracks.clear();
     impl_->audio_track_descriptions.clear();
     if (impl_->video_codec.ctx)
         avcodec_free_context(&impl_->video_codec.ctx);
     if (impl_->fmt.ctx)
         avformat_close_input(&impl_->fmt.ctx);
+    impl_->leased_input.reset();
+    impl_->source_access.reset();
+    impl_->media_read_lease.reset();
+    impl_->audio_metadata = {};
+    impl_->monitor_selection = {};
     impl_->video_stream_idx = -1;
     impl_->frame_rate = AVRational{0, 1};
     impl_->pq_converter.reset();
@@ -773,41 +1100,39 @@ namespace {
 // "Chroma": H.264/HEVC 8-bit only, no AV1, no 10-bit, no HDR10).
 bool IsConvertibleFrame(const AVFrame* frame) noexcept {
     return frame->width > 0 && frame->height > 0 &&
-           (frame->format == AV_PIX_FMT_YUV420P || frame->format == AV_PIX_FMT_YUV420P10LE ||
-            frame->format == AV_PIX_FMT_YUV444P);
+           (frame->format == AV_PIX_FMT_YUV420P || frame->format == AV_PIX_FMT_YUVJ420P ||
+            frame->format == AV_PIX_FMT_YUV420P10LE || frame->format == AV_PIX_FMT_YUV444P);
 }
 
-// Normalizes a D3D11 hardware-decode readback frame in place, so every call
-// site below can call IsConvertibleFrame/WrapRawDecodedFrame/
-// ConvertToDecodedFrame exactly as before regardless of which decode path
-// produced `frame` (docs/architecture/edit-and-export.md).
-// A no-op unless frame->format == AV_PIX_FMT_D3D11. Transfers the hardware
-// surface to system memory (av_hwframe_transfer_data) and de-interleaves it
-// via edit_player_hw_decode.h. On any failure -- including a 4:4:4 hardware
-// frame, which DeinterleaveHwReadbackFrame does not yet accept, see the
-// design doc's "Not yet verified" note -- `frame` is left unref'd (empty),
-// so the caller's existing not-IsConvertibleFrame handling drops this one
-// frame instead of the whole decode failing.
-void NormalizeHwFrame(AVFrame* frame) {
+// A readback failure ends this decode operation instead of silently discarding
+// every frame. Normal negotiation selects software for unsupported layouts.
+bool NormalizeHwFrame(AVFrame* frame) {
     if (frame->format != AV_PIX_FMT_D3D11)
-        return;
+        return true;
+    if (!frame->hw_frames_ctx ||
+        !IsSupportedHwReadbackFormat(
+            reinterpret_cast<const AVHWFramesContext*>(frame->hw_frames_ctx->data)->sw_format)) {
+        LogWarn("D3D11 decoder produced an unexpected readback layout; video decoding stopped");
+        return false;
+    }
     const auto transfer = [](AVFrame* destination, AVFrame* source) {
         ScopedPerformanceMeasurement measurement(PerformanceStage::DecodeReadback);
         return av_hwframe_transfer_data(destination, source, 0);
     };
     FrameGuard sw(av_frame_alloc());
     if (sw.frame == nullptr || transfer(sw.frame, frame) < 0 || av_frame_copy_props(sw.frame, frame) < 0) {
-        av_frame_unref(frame);
-        return;
+        LogWarn("D3D11 decoder readback failed; video decoding stopped");
+        return false;
     }
     AVFrame* planar = DeinterleaveHwReadbackFrame(sw.frame);
     if (planar == nullptr) {
-        av_frame_unref(frame);
-        return;
+        LogWarn("D3D11 decoder readback normalization failed; video decoding stopped");
+        return false;
     }
     av_frame_unref(frame);
     av_frame_move_ref(frame, planar);
     av_frame_free(&planar);
+    return true;
 }
 
 // Converts one held decoder frame to a ready-to-paint DecodedVideoFrame.
@@ -902,6 +1227,8 @@ std::optional<RawDecodedVideoFrame> WrapRawDecodedFrame(AVFrame* frame, int64_t 
     out.matrix = matrix;
     out.range = range;
     out.is_pq_source = is_pq_source;
+    out.primaries = static_cast<ColorPrimaries>(frame->color_primaries);
+    out.transfer = static_cast<TransferCharacteristics>(frame->color_trc);
     out.format = (frame->format == AV_PIX_FMT_YUV444P)       ? DecodedPixelFormat::Yuv444P8
                  : (frame->format == AV_PIX_FMT_YUV420P10LE) ? DecodedPixelFormat::Yuv420P10
                                                              : DecodedPixelFormat::Yuv420P8;
@@ -959,7 +1286,7 @@ std::optional<DecodedVideoFrame> DecodeForwardToTarget(AVFormatContext* fmt_ctx,
     const AVRational tb = fmt_ctx->streams[video_stream_idx]->time_base;
 
     const auto finish = [&]() -> std::optional<DecodedVideoFrame> {
-        if (!have_candidate)
+        if (!have_candidate || !NormalizeHwFrame(held.frame))
             return std::nullopt;
         return ConvertToDecodedFrame(held.frame, candidate_pts_us, matrix, range, pq);
     };
@@ -994,19 +1321,9 @@ std::optional<DecodedVideoFrame> DecodeForwardToTarget(AVFormatContext* fmt_ctx,
                 return finish();
             }
 
-            // Hardware readback normalizes back to a plain software pixel
-            // format before anything below inspects frame.frame->format.
-            NormalizeHwFrame(frame.frame);
-
-            // best_effort_timestamp already falls back from a missing pts to
-            // the interpolated dts-based estimate; a frame with neither is
-            // treated as t=0 rather than fed to av_rescale_q as
-            // AV_NOPTS_VALUE (which would rescale into garbage).
-            const int64_t raw_pts =
-                (frame.frame->best_effort_timestamp != AV_NOPTS_VALUE) ? frame.frame->best_effort_timestamp : 0;
-            const int64_t pts_us = av_rescale_q(raw_pts, tb, AVRational{1, AV_TIME_BASE});
-
-            if (IsConvertibleFrame(frame.frame)) {
+            const int64_t pts_us =
+                SourceRelativeFrameTimeUs(frame.frame->best_effort_timestamp, tb, SourceOriginUs(fmt_ctx));
+            if (frame.frame->format == AV_PIX_FMT_D3D11 || IsConvertibleFrame(frame.frame)) {
                 av_frame_unref(held.frame);
                 if (av_frame_ref(held.frame, frame.frame) == 0) {
                     have_candidate = true;
@@ -1023,90 +1340,88 @@ std::optional<DecodedVideoFrame> DecodeForwardToTarget(AVFormatContext* fmt_ctx,
     }
 }
 
-// Same shape and same GOP-spanning-decode strategy as DecodeForwardToTarget
-// above (DecodeFrameAt's own helper), but for DecodeFrameAtRaw: the candidate
-// frame is wrapped via WrapRawDecodedFrame instead of converted, so it stays
-// FFmpeg-refcounted rather than becoming a fresh BGRA allocation.
-std::optional<RawDecodedVideoFrame> DecodeForwardToTargetRaw(AVFormatContext* fmt_ctx, AVCodecContext* vctx,
-                                                             int video_stream_idx, int64_t target_us,
-                                                             MatrixCoefficients matrix, ColorRange range,
-                                                             const P010PqMonitorConverter* pq) {
+// Receive before submitting another packet: a previous pull may have stopped
+// with additional presentation-order frames still buffered inside the codec.
+std::optional<RawDecodedVideoFrame>
+ReadForwardToTargetRaw(AVFormatContext* fmt_ctx, AVCodecContext* vctx, int video_stream_idx, int64_t target_us,
+                       MatrixCoefficients matrix, ColorRange range, const P010PqMonitorConverter* pq, bool& draining,
+                       std::optional<RawDecodedVideoFrame>& selected, std::optional<RawDecodedVideoFrame>& lookahead,
+                       VideoReadMeasurements& measurements, const std::atomic<bool>* cancelled) {
     PacketGuard pkt(av_packet_alloc());
     FrameGuard frame(av_frame_alloc());
     FrameGuard held(av_frame_alloc());
-    if (pkt.pkt == nullptr || frame.frame == nullptr || held.frame == nullptr)
+    if (!pkt.pkt || !frame.frame || !held.frame)
         return std::nullopt;
-
+    const AVRational tb = fmt_ctx->streams[video_stream_idx]->time_base;
     bool have_candidate = false;
     int64_t candidate_pts_us = 0;
-    const AVRational tb = fmt_ctx->streams[video_stream_idx]->time_base;
-
-    const auto finish = [&]() -> std::optional<RawDecodedVideoFrame> {
-        if (!have_candidate)
+    const auto own = [&](AVFrame* candidate, int64_t pts_us) -> std::optional<RawDecodedVideoFrame> {
+        if (!NormalizeHwFrame(candidate))
             return std::nullopt;
-        const bool is_pq = pq != nullptr && held.frame->format == AV_PIX_FMT_YUV420P10LE;
-        return WrapRawDecodedFrame(held.frame, candidate_pts_us, matrix, range, is_pq);
+        const bool is_pq = pq != nullptr && candidate->format == AV_PIX_FMT_YUV420P10LE;
+        return WrapRawDecodedFrame(candidate, pts_us, matrix, range, is_pq);
     };
-
-    while (true) {
-        const int read_ret = av_read_frame(fmt_ctx, pkt.pkt);
-        if (read_ret < 0) {
-            avcodec_send_packet(vctx, nullptr); // enter drain mode (flush)
-        } else if (pkt.pkt->stream_index != video_stream_idx) {
-            av_packet_unref(pkt.pkt);
-            continue;
-        } else {
-            // EAGAIN cannot happen here: the inner loop below always drains
-            // the decoder to EAGAIN before the next send, which the avcodec
-            // API contract guarantees leaves the decoder accepting input. A
-            // real send error (e.g. a corrupt packet) is logged and skipped;
-            // the loop keeps reading forward.
-            const int send_ret = avcodec_send_packet(vctx, pkt.pkt);
-            av_packet_unref(pkt.pkt);
-            if (send_ret < 0)
-                LogWarn((std::string("avcodec_send_packet failed: ") + av_err2str(send_ret)).c_str());
+    const auto finish = [&]() -> std::optional<RawDecodedVideoFrame> {
+        if (have_candidate) {
+            auto owned = own(held.frame, candidate_pts_us);
+            if (!owned)
+                return std::nullopt;
+            selected = std::move(owned);
         }
-
-        for (;;) {
-            const int recv_ret = avcodec_receive_frame(vctx, frame.frame);
-            if (recv_ret == AVERROR(EAGAIN)) {
-                break; // need more input
-            }
-            if (recv_ret < 0) {
-                // AVERROR_EOF (fully drained) or a real decode error: stop
-                // either way with the last frame decoded before it, if any.
-                return finish();
-            }
-
-            // Hardware readback normalizes back to a plain software pixel
-            // format before anything below inspects frame.frame->format.
-            NormalizeHwFrame(frame.frame);
-
-            // best_effort_timestamp already falls back from a missing pts to
-            // the interpolated dts-based estimate; a frame with neither is
-            // treated as t=0 rather than fed to av_rescale_q as
-            // AV_NOPTS_VALUE (which would rescale into garbage).
-            const int64_t raw_pts =
-                (frame.frame->best_effort_timestamp != AV_NOPTS_VALUE) ? frame.frame->best_effort_timestamp : 0;
-            const int64_t pts_us = av_rescale_q(raw_pts, tb, AVRational{1, AV_TIME_BASE});
-
-            if (IsConvertibleFrame(frame.frame)) {
-                av_frame_unref(held.frame);
-                if (av_frame_ref(held.frame, frame.frame) == 0) {
-                    have_candidate = true;
-                    candidate_pts_us = pts_us;
+        return selected;
+    };
+    for (;;) {
+        if (cancelled && cancelled->load(std::memory_order_relaxed))
+            return std::nullopt;
+        const int received = avcodec_receive_frame(vctx, frame.frame);
+        if (received >= 0) {
+            ++measurements.decoded;
+            if (frame.frame->format == AV_PIX_FMT_D3D11 || IsConvertibleFrame(frame.frame)) {
+                const int64_t pts_us =
+                    SourceRelativeFrameTimeUs(frame.frame->best_effort_timestamp, tb, SourceOriginUs(fmt_ctx));
+                if (pts_us > target_us) {
+                    auto owned = own(frame.frame, pts_us);
+                    av_frame_unref(frame.frame);
+                    if (!owned)
+                        return std::nullopt;
+                    lookahead = std::move(owned);
+                    return finish();
                 }
+                av_frame_unref(held.frame);
+                if (av_frame_ref(held.frame, frame.frame) < 0)
+                    return std::nullopt;
+                have_candidate = true;
+                candidate_pts_us = pts_us;
+                av_frame_unref(frame.frame);
+                if (pts_us == target_us)
+                    return finish();
+            } else {
+                av_frame_unref(frame.frame);
             }
-
-            if (pts_us >= target_us)
-                return finish();
+            continue;
         }
+        if (received == AVERROR_EOF)
+            return finish();
+        if (received != AVERROR(EAGAIN) || draining)
+            return std::nullopt;
 
-        if (read_ret < 0)
-            return finish(); // reached EOF while flushing
+        int read = 0;
+        do {
+            av_packet_unref(pkt.pkt);
+            read = av_read_frame(fmt_ctx, pkt.pkt);
+        } while (read >= 0 && pkt.pkt->stream_index != video_stream_idx);
+        if (read < 0) {
+            draining = true;
+            if (avcodec_send_packet(vctx, nullptr) < 0)
+                return finish();
+        } else {
+            const int sent = avcodec_send_packet(vctx, pkt.pkt);
+            av_packet_unref(pkt.pkt);
+            if (sent < 0)
+                LogWarn((std::string("avcodec_send_packet failed: ") + av_err2str(sent)).c_str());
+        }
     }
 }
-
 // ---- Continuous playback decode helpers ----
 
 // Fixed playback audio output format (see DecodedAudioBlock's contract):
@@ -1120,7 +1435,7 @@ constexpr uint32_t kPlaybackOutChannels = 2;
 // convention as OutputFormatAudioSrc::BuildSwrContext. Returns nullptr on
 // failure; the CALLER decides what that costs -- one track of several drops
 // out, the last one leaves the run video-only.
-SwrContext* BuildPlaybackResampler(AVCodecContext* actx) {
+SwrContext* BuildPlaybackResampler(AVCodecContext* actx, bool unity_mono = false) {
     AVChannelLayout out_layout{};
     av_channel_layout_default(&out_layout, static_cast<int>(kPlaybackOutChannels));
     SwrContext* swr = nullptr;
@@ -1131,20 +1446,19 @@ SwrContext* BuildPlaybackResampler(AVCodecContext* actx) {
         LogWarn("swr_alloc_set_opts2 failed -- this audio track cannot be played back");
         return nullptr;
     }
+    if (unity_mono && actx->ch_layout.nb_channels == 1) {
+        const double matrix[] = {1.0, 1.0};
+        if (swr_set_matrix(swr, matrix, 1) < 0) {
+            swr_free(&swr);
+            return nullptr;
+        }
+    }
     if (swr_init(swr) < 0) {
         swr_free(&swr);
         LogWarn("swr_init failed -- this audio track cannot be played back");
         return nullptr;
     }
     return swr;
-}
-
-// Microsecond pts for one decoded frame, with the same missing-timestamp
-// fallback DecodeForwardToTarget applies (best_effort_timestamp, else t=0 --
-// never AV_NOPTS_VALUE into av_rescale_q).
-int64_t FramePtsUs(const AVFrame* frame, AVRational tb) noexcept {
-    const int64_t raw = (frame->best_effort_timestamp != AV_NOPTS_VALUE) ? frame->best_effort_timestamp : 0;
-    return av_rescale_q(raw, tb, AVRational{1, AV_TIME_BASE});
 }
 
 // Index of the track carrying `stream_index`, or tracks.size() when none does
@@ -1163,11 +1477,11 @@ size_t TrackIndexForStream(const std::vector<AudioTrack*>& tracks, int stream_in
 // untouched (ShouldDemuxMorePackets then simply never paces, which is the safe
 // direction -- the queue limits still bound memory). Monotonic by max() so a
 // small container reordering cannot walk the position backwards.
-void AdvanceDemuxPosition(int64_t& position_us, const AVPacket* pkt, AVRational tb) noexcept {
+void AdvanceDemuxPosition(int64_t& position_us, const AVPacket* pkt, AVRational tb, int64_t origin_us) noexcept {
     const int64_t raw = (pkt->pts != AV_NOPTS_VALUE) ? pkt->pts : pkt->dts;
     if (raw == AV_NOPTS_VALUE)
         return;
-    const int64_t pts_us = av_rescale_q(raw, tb, AVRational{1, AV_TIME_BASE});
+    const int64_t pts_us = SourceRelativeTimeUs(av_rescale_q(raw, tb, AVRational{1, AV_TIME_BASE}), origin_us);
     if (position_us == kUnknownDemuxPositionUs || pts_us > position_us)
         position_us = pts_us;
 }
@@ -1184,12 +1498,16 @@ std::optional<DecodedVideoFrame> EditPlayerEngine::DecodeFrameAt(int64_t target_
     AVCodecContext* vctx = impl_->video_codec.ctx;
     AVStream* vst = fmt_ctx->streams[impl_->video_stream_idx];
 
+    impl_->cursor_valid = false;
+    impl_->cursor_frame.reset();
+    impl_->cursor_lookahead.reset();
     // av_seek_frame()'s timestamp unit is the target stream's own time_base
     // when a specific stream index is passed (only the stream_index == -1
     // form takes AV_TIME_BASE), so rescale from microseconds first -- same as
     // mp4_remuxer.cpp's trim-start seek. AVSEEK_FLAG_BACKWARD snaps to the
     // keyframe at or before the target so decode-forward starts clean.
-    const int64_t seek_ts = av_rescale_q(target_us, AVRational{1, AV_TIME_BASE}, vst->time_base);
+    const int64_t seek_ts = av_rescale_q(SourceTimestampUs(target_us, SourceOriginUs(fmt_ctx)),
+                                         AVRational{1, AV_TIME_BASE}, vst->time_base);
     const int seek_ret = av_seek_frame(fmt_ctx, impl_->video_stream_idx, seek_ts, AVSEEK_FLAG_BACKWARD);
     if (seek_ret < 0) {
         LogWarn((std::string("av_seek_frame failed: ") + av_err2str(seek_ret)).c_str());
@@ -1203,36 +1521,476 @@ std::optional<DecodedVideoFrame> EditPlayerEngine::DecodeFrameAt(int64_t target_
 }
 
 std::optional<RawDecodedVideoFrame> EditPlayerEngine::DecodeFrameAtRaw(int64_t target_us) {
+    auto frame = ReadFrameAtRaw(target_us, VideoReadMode::RandomAccess);
+    if (impl_->cursor_lookahead)
+        return impl_->cursor_lookahead;
+    return frame;
+}
+
+std::optional<RawDecodedVideoFrame> EditPlayerEngine::ReadFrameAtRaw(int64_t target_us, VideoReadMode mode,
+                                                                     uint64_t generation,
+                                                                     const std::atomic<bool>* cancelled) {
+    ScopedMediaCancellation cancellation(impl_->io_cancelled, cancelled);
+    if (cancelled && cancelled->load(std::memory_order_relaxed))
+        return std::nullopt;
     if (!impl_->IsOpen() || impl_->video_stream_idx < 0)
         return std::nullopt;
-
     target_us = std::max<int64_t>(target_us, 0);
-
-    AVFormatContext* fmt_ctx = impl_->fmt.ctx;
-    AVCodecContext* vctx = impl_->video_codec.ctx;
-    AVStream* vst = fmt_ctx->streams[impl_->video_stream_idx];
-
-    // Same seek convention as DecodeFrameAt: AVSEEK_FLAG_BACKWARD snaps to
-    // the keyframe at or before the target so decode-forward starts clean.
-    const int64_t seek_ts = av_rescale_q(target_us, AVRational{1, AV_TIME_BASE}, vst->time_base);
-    const int seek_ret = av_seek_frame(fmt_ctx, impl_->video_stream_idx, seek_ts, AVSEEK_FLAG_BACKWARD);
-    if (seek_ret < 0) {
-        LogWarn((std::string("av_seek_frame failed: ") + av_err2str(seek_ret)).c_str());
-        return std::nullopt;
+    auto* format = impl_->fmt.ctx;
+    auto* codec = impl_->video_codec.ctx;
+    if (mode == VideoReadMode::RandomAccess || !impl_->cursor_valid || generation != impl_->cursor_generation ||
+        target_us < impl_->cursor_target_us) {
+        impl_->cursor_valid = false;
+        impl_->cursor_frame.reset();
+        impl_->cursor_lookahead.reset();
+        impl_->cursor_draining = false;
+        const auto time_base = format->streams[impl_->video_stream_idx]->time_base;
+        const auto timestamp =
+            av_rescale_q(SourceTimestampUs(target_us, SourceOriginUs(format)), AVRational{1, AV_TIME_BASE}, time_base);
+        ++impl_->video_read_measurements.seeks;
+        if (av_seek_frame(format, impl_->video_stream_idx, timestamp, AVSEEK_FLAG_BACKWARD) < 0)
+            return std::nullopt;
+        avcodec_flush_buffers(codec);
+        ++impl_->video_read_measurements.flushes;
+        impl_->cursor_valid = true;
+        impl_->cursor_generation = generation;
     }
-    // Discard any decoder-buffered frames from before the seek.
-    avcodec_flush_buffers(vctx);
-
-    return DecodeForwardToTargetRaw(fmt_ctx, vctx, impl_->video_stream_idx, target_us, impl_->matrix, impl_->range,
-                                    impl_->pq_converter.get());
+    impl_->cursor_target_us = target_us;
+    // A stored timestamp stands for any instant within half a tick of it.
+    // Matroska commonly rounds to whole milliseconds, so the frame due at
+    // 66.667 ms is stamped 67 ms; selecting strictly at or before the request
+    // would show the previous frame instead and drop this one, every third
+    // frame of a 30 fps source.
+    // A request is itself rounded to whole microseconds, hence at least one.
+    const int64_t half_tick_us = std::max<int64_t>(
+        av_rescale_q(1, format->streams[impl_->video_stream_idx]->time_base, AVRational{1, AV_TIME_BASE}) / 2, 1);
+    const int64_t select_us = target_us + half_tick_us;
+    if (impl_->cursor_frame && (impl_->cursor_frame->pts_us == select_us ||
+                                (impl_->cursor_lookahead && impl_->cursor_lookahead->pts_us > select_us))) {
+        ++impl_->video_read_measurements.held;
+        ++impl_->video_read_measurements.selected;
+        return impl_->cursor_frame;
+    }
+    if (impl_->cursor_lookahead) {
+        impl_->cursor_frame = std::move(impl_->cursor_lookahead);
+        impl_->cursor_lookahead.reset();
+        if (impl_->cursor_frame->pts_us == select_us) {
+            ++impl_->video_read_measurements.selected;
+            return impl_->cursor_frame;
+        }
+    }
+    auto frame = ReadForwardToTargetRaw(format, codec, impl_->video_stream_idx, select_us, impl_->matrix, impl_->range,
+                                        impl_->pq_converter.get(), impl_->cursor_draining, impl_->cursor_frame,
+                                        impl_->cursor_lookahead, impl_->video_read_measurements, cancelled);
+    if (frame)
+        ++impl_->video_read_measurements.selected;
+    else
+        impl_->cursor_valid = false;
+    return frame;
+}
+const VideoReadMeasurements& EditPlayerEngine::VideoReadStats() const noexcept {
+    return impl_->video_read_measurements;
 }
 
 std::vector<AudioTrackDescription> EditPlayerEngine::AudioTracks() const {
     return impl_->audio_track_descriptions;
 }
 
+AudioMetadataReadResult EditPlayerEngine::AudioMetadata() const {
+    std::lock_guard lock(impl_->playback_mutex);
+    return impl_->audio_metadata;
+}
+bool EditPlayerEngine::SetMonitorSelection(MonitorSelectionSnapshot selection, std::string& error,
+                                           const std::atomic<bool>* cancelled) {
+    std::lock_guard lock(impl_->playback_mutex);
+    if (cancelled && cancelled->load(std::memory_order_relaxed)) {
+        error = "Audio selection cancelled.";
+        return false;
+    }
+    const auto provisional = CachedMediaAudioMetadata(impl_->source_access, false);
+    auto verified = CachedMediaAudioMetadata(impl_->source_access, true);
+    if (const auto current = verified ? verified : provisional)
+        impl_->audio_metadata = *current;
+    const auto adopted = CachedAdoptedMediaAudioMetadata(impl_->source_access);
+    const bool uses_adoption = adopted && ((selection.unverified_asset_binding &&
+                                            adopted->unverified_asset_binding == selection.unverified_asset_binding) ||
+                                           (adopted->manifest && selection.media_id == adopted->selection_media_id &&
+                                            ValidateMonitorSelection(selection, *adopted->manifest).succeeded()));
+    if (uses_adoption)
+        impl_->audio_metadata = *adopted;
+    if (!impl_->audio_metadata.manifest && selection.unverified_asset_binding && impl_->source_access) {
+        const auto& frozen = *selection.unverified_asset_binding;
+        const auto& current = impl_->audio_metadata.unverified_asset_binding;
+        const std::array<uint8_t, 32> pending{};
+        if (current && current->sha256 == pending && frozen.sha256 != pending &&
+            SameUnverifiedAsset(frozen, *current, true)) {
+            // An external confirmed binding carries an expected digest, not proof
+            // that a newly admitted lease has those bytes.
+            const auto proof = VerifyMediaIdentity(impl_->source_access, frozen.sha256, {}, {}, cancelled);
+            if (!proof.succeeded()) {
+                error = proof.error()->context;
+                return false;
+            }
+            impl_->audio_metadata = ReadAudioMediaMetadata(impl_->source_path, impl_->fmt.ctx, {}, {}, cancelled,
+                                                           impl_->source_access, true);
+            verified = CachedMediaAudioMetadata(impl_->source_access, true);
+        }
+    }
+    if (!impl_->audio_metadata.manifest && selection.unverified_asset_binding) {
+        const auto& current = impl_->audio_metadata.unverified_asset_binding;
+        const auto& frozen = *selection.unverified_asset_binding;
+        if (!selection.overlap_confirmed) {
+            error = "Legacy audio tracks require explicit monitoring confirmation.";
+            return false;
+        }
+        const auto canonical = [&](const auto& binding) {
+            return binding && ((provisional && provisional->unverified_asset_binding == binding) ||
+                               (verified && verified->unverified_asset_binding == binding) ||
+                               (adopted && adopted->unverified_asset_binding == binding));
+        };
+        // Pending digests carry authority only through registry-owned bindings on this live lease.
+        const bool same_live_lease =
+            impl_->source_access && canonical(selection.unverified_asset_binding) && canonical(current);
+        if (!current || !SameUnverifiedAsset(frozen, *current, same_live_lease)) {
+            error = "Confirmed legacy selection does not match the current media bytes and track layout.";
+            return false;
+        }
+        for (auto& track : selection.tracks) {
+            const auto found = std::find_if(frozen.actual_tracks.begin(), frozen.actual_tracks.end(),
+                                            [&](const auto& value) { return value.track_id == track.track_id; });
+            if (found == frozen.actual_tracks.end()) {
+                error = "Confirmed legacy selection references a missing bound track.";
+                return false;
+            }
+            const auto index = static_cast<size_t>(found - frozen.actual_tracks.begin());
+            track.track_id = current->actual_tracks[index].track_id;
+        }
+        selection.media_id = impl_->audio_metadata.selection_media_id;
+        selection.unverified_asset_binding = current;
+    }
+    const auto& applied = impl_->monitor_selection;
+    const bool identical =
+        selection.media_id == applied.media_id && selection.revision == applied.revision &&
+        selection.overlap_confirmed == applied.overlap_confirmed && selection.tracks.size() == applied.tracks.size() &&
+        std::equal(selection.tracks.begin(), selection.tracks.end(), applied.tracks.begin(),
+                   [](const auto& a, const auto& b) {
+                       return a.track_id == b.track_id && a.gain_linear == b.gain_linear && a.muted == b.muted;
+                   });
+    if (impl_->IsOpen() && !impl_->playback_running.load() && selection.revision.value != 0 && identical) {
+        impl_->audio_metadata.monitoring_confirmation_required = false;
+        error.clear();
+        return true;
+    }
+    if (!impl_->IsOpen() || impl_->playback_running.load() ||
+        selection.media_id != impl_->audio_metadata.selection_media_id || selection.revision.value == 0 ||
+        selection.revision.value <= impl_->monitor_selection.revision.value ||
+        selection.tracks.size() > kMaxAudioTracks) {
+        error = "Monitoring selection has a stale identity or revision, or playback is active.";
+        return false;
+    }
+    if (impl_->audio_metadata.manifest) {
+        if (!ValidateMonitorSelection(selection, *impl_->audio_metadata.manifest).succeeded()) {
+            error = "Monitoring selection has invalid tracks, gains, or unconfirmed overlap.";
+            return false;
+        }
+    } else if (!selection.overlap_confirmed) {
+        error = "Legacy audio tracks require explicit monitoring confirmation.";
+        return false;
+    }
+    std::set<AudioTrackId> ids;
+    for (const auto& track : selection.tracks) {
+        const bool known =
+            std::any_of(impl_->audio_metadata.actual_tracks.begin(), impl_->audio_metadata.actual_tracks.end(),
+                        [&](const auto& actual) { return actual.track_id == track.track_id; });
+        if (!known || !ids.insert(track.track_id).second || !std::isfinite(track.gain_linear) ||
+            track.gain_linear < 0 || track.gain_linear > GainDbToLinear(kMaxGainDb, false)) {
+            error = "Monitoring selection has invalid tracks or gains.";
+            return false;
+        }
+    }
+    if (uses_adoption) {
+        for (size_t index = 0; index < impl_->audio_track_descriptions.size() && index < adopted->actual_tracks.size();
+             ++index) {
+            auto& description = impl_->audio_track_descriptions[index];
+            const auto& actual = adopted->actual_tracks[index];
+            description.track_id = actual.track_id;
+            description.role = actual.role;
+            description.name = actual.name;
+        }
+    }
+    impl_->monitor_selection = std::move(selection);
+    impl_->audio_metadata.monitoring_confirmation_required = false;
+    error.clear();
+    return true;
+}
+
+bool EditPlayerEngine::DecodeAudioRange(int64_t first_sample, uint32_t frame_count, std::vector<float>& output,
+                                        std::string& error, const std::atomic<bool>* cancelled) {
+    ScopedMediaCancellation cancellation(impl_->io_cancelled, cancelled);
+    if (cancelled && cancelled->load(std::memory_order_relaxed)) {
+        error = "Source audio read cancelled.";
+        return false;
+    }
+    return impl_->DecodeAudioRange(std::nullopt, first_sample, frame_count, output, error);
+}
+
+bool EditPlayerEngine::Impl::DecodeAudioRange(std::optional<uint32_t> stream, int64_t first_sample,
+                                              uint32_t frame_count, std::vector<float>& output, std::string& error,
+                                              bool continuous) {
+    std::lock_guard lock(playback_mutex);
+    audio_decoded_coverage.clear();
+    if (!IsOpen() || first_sample < 0 || frame_count > 48000 ||
+        first_sample > (std::numeric_limits<int64_t>::max)() - frame_count) {
+        error = "Invalid timeline audio range.";
+        return false;
+    }
+    output.assign(static_cast<size_t>(frame_count) * 2, 0);
+    if (playback_running.load() || (!stream && audio_metadata.monitoring_confirmation_required)) {
+        error = "Audio monitoring requires a confirmed selection and stopped playback.";
+        return false;
+    }
+    if (stream &&
+        (*stream >= fmt.ctx->nb_streams || fmt.ctx->streams[*stream]->codecpar->codec_type != AVMEDIA_TYPE_AUDIO)) {
+        error = "The selected container stream is not audio.";
+        return false;
+    }
+    std::vector<AudioTrack*> selected_tracks;
+    std::vector<float> selected_gains;
+    for (const auto& description : audio_track_descriptions) {
+        if (stream && static_cast<uint32_t>(description.stream_index) != *stream)
+            continue;
+        const float gain = stream ? 1.0f : MonitorGain(description.stream_index);
+        if (gain == 0)
+            continue;
+        const auto found = std::find_if(audio_tracks.begin(), audio_tracks.end(), [&](const auto& track) {
+            return track->stream_index == description.stream_index;
+        });
+        if (found == audio_tracks.end()) {
+            error = "A selected audio track has no usable decoder.";
+            return false;
+        }
+        if (stream &&
+            ((*found)->codec.ctx->ch_layout.nb_channels < 1 || (*found)->codec.ctx->ch_layout.nb_channels > 2)) {
+            error = "The selected audio layout has no qualified stereo result matrix.";
+            return false;
+        }
+        selected_tracks.push_back(found->get());
+        selected_gains.push_back(gain);
+    }
+    if (selected_tracks.empty() || frame_count == 0)
+        return true;
+    const bool reuse =
+        continuous && audio_cursor_valid && audio_cursor_stream == stream && audio_cursor_next == first_sample;
+    const bool from_open = continuous && !audio_cursor_started && first_sample == 0;
+    audio_cursor_started = true;
+    audio_cursor_valid = false;
+    if (!reuse) {
+        audio_tails.clear();
+        audio_cursor_eof = false;
+        audio_cursor_next_decoded.reset();
+    }
+    auto* format = fmt.ctx;
+    const int64_t start_us = av_rescale_q(first_sample, AVRational{1, 48000}, AVRational{1, AV_TIME_BASE});
+    const int64_t origin_us = SourceOriginUs(format);
+    const int64_t origin_sample = av_rescale_q(origin_us, AVRational{1, AV_TIME_BASE}, AVRational{1, 48000});
+    // Decode preroll through the normal resampler so range boundaries do not
+    // reset its filter at an audible sample.
+    const int64_t preroll_us = std::max<int64_t>(0, start_us - 1'000'000);
+    if (origin_us > 0 && preroll_us > (std::numeric_limits<int64_t>::max)() - origin_us) {
+        error = "The source audio timestamp is outside the supported range.";
+        return false;
+    }
+    const int64_t seek_us = preroll_us + origin_us;
+    if (!reuse) {
+        cursor_valid = false;
+        cursor_frame.reset();
+        cursor_lookahead.reset();
+        // Opening retains priming packets before media time zero. Seeking to zero
+        // can discard them and lose the AAC overlap/filter state for the first frame.
+        if (!from_open) {
+            ++audio_seeks;
+            if (av_seek_frame(format, -1, seek_us, AVSEEK_FLAG_BACKWARD) < 0) {
+                error = "Cannot seek source audio.";
+                return false;
+            }
+        }
+        for (auto* track : selected_tracks) {
+            avcodec_flush_buffers(track->codec.ctx);
+            if (continuous)
+                track->codec.ctx->pkt_timebase = track->time_base;
+            if (track->resampler.ctx)
+                swr_free(&track->resampler.ctx);
+            track->resampler.ctx = BuildPlaybackResampler(track->codec.ctx, stream.has_value());
+            if (!track->resampler.ctx) {
+                error = "Cannot resample source audio to stereo Float32.";
+                return false;
+            }
+        }
+    }
+    PacketGuard packet(av_packet_alloc());
+    FrameGuard frame(av_frame_alloc());
+    if (!packet.pkt || !frame.frame) {
+        error = "Cannot allocate audio decode buffers.";
+        return false;
+    }
+    const int64_t last_sample = first_sample + frame_count;
+    std::vector<int64_t> through(selected_tracks.size(), reuse ? audio_cursor_through : 0);
+    std::vector<std::optional<int64_t>> next_sample(selected_tracks.size());
+    if (reuse)
+        next_sample[0] = audio_cursor_next_decoded;
+    std::vector<AudioSampleSpan> coverage;
+    const auto mix = [&](size_t index, int64_t at, std::span<const float> samples) {
+        const auto frames = static_cast<int64_t>(samples.size() / 2);
+        const auto first = std::max(first_sample, at);
+        const auto end = std::min(last_sample, at + frames);
+        if (first < end)
+            coverage.push_back({first, end});
+        for (int64_t sample = first; sample < end; ++sample)
+            for (size_t channel = 0; channel < 2; ++channel)
+                output[static_cast<size_t>(sample - first_sample) * 2 + channel] +=
+                    samples[static_cast<size_t>(sample - at) * 2 + channel] * selected_gains[index];
+    };
+    for (auto it = audio_tails.begin(); it != audio_tails.end();) {
+        mix(0, it->at, it->samples);
+        if (it->at + static_cast<int64_t>(it->samples.size() / 2) <= last_sample)
+            it = audio_tails.erase(it);
+        else
+            ++it;
+    }
+    const auto retain_tail = [&](int64_t at, std::span<const float> samples) {
+        if (!continuous || at + static_cast<int64_t>(samples.size() / 2) <= last_sample)
+            return true;
+        const auto skip = static_cast<size_t>(std::max<int64_t>(0, last_sample - at));
+        const auto tail = samples.subspan(skip * 2);
+        size_t retained = tail.size();
+        for (const auto& block : audio_tails)
+            retained += block.samples.size();
+        if (retained > 480000 * 2) {
+            error = "Source audio lookahead exceeds its bounded block size.";
+            return false;
+        }
+        audio_tails.push_back({at + static_cast<int64_t>(skip), std::vector<float>(tail.begin(), tail.end())});
+        return true;
+    };
+    std::vector<float> scratch;
+    const auto pump = [&](size_t index) {
+        auto& track = *selected_tracks[index];
+        for (;;) {
+            const int received = avcodec_receive_frame(track.codec.ctx, frame.frame);
+            if (received == AVERROR(EAGAIN) || received == AVERROR_EOF)
+                return true;
+            if (received < 0) {
+                error = "Source audio decode failed: " + std::string(av_err2str(received));
+                return false;
+            }
+            ++audio_decoded_frames;
+            const int64_t timestamp = frame.frame->best_effort_timestamp;
+            if (timestamp == AV_NOPTS_VALUE && !next_sample[index]) {
+                error = "Source audio has no initial timestamp.";
+                return false;
+            }
+            int64_t at = timestamp == AV_NOPTS_VALUE ? *next_sample[index]
+                                                     : av_rescale_q(timestamp, track.time_base, AVRational{1, 48000}) -
+                                                           swr_get_delay(track.resampler.ctx, 48000) - origin_sample;
+            // Container ticks can be coarser than one sample. Preserve contiguous
+            // decoded sample counts instead of duplicating/dropping their rounded edges.
+            const int64_t tolerance = av_rescale_q_rnd(1, track.time_base, AVRational{1, 48000}, AV_ROUND_UP);
+            if (next_sample[index] && std::abs(at - *next_sample[index]) <= tolerance)
+                at = *next_sample[index];
+            const int capacity = swr_get_out_samples(track.resampler.ctx, frame.frame->nb_samples);
+            if (capacity < 0 || capacity > 480000) {
+                error = "Source audio resampler exceeded its bounded block size.";
+                return false;
+            }
+            scratch.resize(static_cast<size_t>(capacity) * 2);
+            auto* destination = reinterpret_cast<uint8_t*>(scratch.data());
+            const int produced = swr_convert(track.resampler.ctx, &destination, capacity, frame.frame->extended_data,
+                                             frame.frame->nb_samples);
+            av_frame_unref(frame.frame);
+            if (produced < 0) {
+                error = "Source audio resampling failed.";
+                return false;
+            }
+            const std::span<const float> normalized(scratch.data(), static_cast<size_t>(produced) * 2);
+            mix(index, at, normalized);
+            if (!retain_tail(at, normalized))
+                return false;
+            through[index] = std::max(through[index], at + produced);
+            next_sample[index] = at + produced;
+        }
+    };
+    while (
+        !(continuous && audio_cursor_eof) &&
+        !std::all_of(through.begin(), through.end(), [last_sample](int64_t value) { return value >= last_sample; })) {
+        const int read = av_read_frame(format, packet.pkt);
+        if (read < 0) {
+            if (read != AVERROR_EOF) {
+                error = "Source audio read failed: " + std::string(av_err2str(read));
+                return false;
+            }
+            for (size_t i = 0; i < selected_tracks.size(); ++i) {
+                avcodec_send_packet(selected_tracks[i]->codec.ctx, nullptr);
+                if (!pump(i))
+                    return false;
+                auto* resampler = selected_tracks[i]->resampler.ctx;
+                const int capacity = swr_get_out_samples(resampler, 0);
+                if (capacity < 0 || capacity > 480000) {
+                    error = "Source audio resampler flush exceeds its bounded block size.";
+                    return false;
+                }
+                scratch.resize(static_cast<size_t>(capacity) * 2);
+                auto* destination = reinterpret_cast<uint8_t*>(scratch.data());
+                const int produced = swr_convert(resampler, &destination, capacity, nullptr, 0);
+                if (produced < 0) {
+                    error = "Source audio resampler flush failed.";
+                    return false;
+                }
+                const int64_t at = next_sample[i].value_or(0);
+                const std::span<const float> normalized(scratch.data(), static_cast<size_t>(produced) * 2);
+                mix(i, at, normalized);
+                if (!retain_tail(at, normalized))
+                    return false;
+                through[i] = std::max(through[i], at + produced);
+                next_sample[i] = at + produced;
+            }
+            audio_cursor_eof = continuous;
+            break;
+        }
+        for (size_t i = 0; i < selected_tracks.size(); ++i)
+            if (selected_tracks[i]->stream_index == packet.pkt->stream_index) {
+                const int sent = avcodec_send_packet(selected_tracks[i]->codec.ctx, packet.pkt);
+                if (sent < 0 || !pump(i)) {
+                    if (error.empty())
+                        error = "Cannot submit source audio packet.";
+                    return false;
+                }
+                break;
+            }
+        av_packet_unref(packet.pkt);
+    }
+    if (continuous) {
+        audio_cursor_valid = true;
+        audio_cursor_stream = stream;
+        audio_cursor_next = last_sample;
+        audio_cursor_through = through[0];
+        audio_cursor_next_decoded = next_sample[0];
+    }
+    std::sort(coverage.begin(), coverage.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+    std::size_t merged = 0;
+    for (const auto span : coverage) {
+        if (merged > 0 && span.first <= coverage[merged - 1].end)
+            coverage[merged - 1].end = std::max(coverage[merged - 1].end, span.end);
+        else
+            coverage[merged++] = span;
+    }
+    coverage.resize(merged);
+    audio_decoded_coverage = std::move(coverage);
+    return true;
+}
+
 void EditPlayerEngine::StartPlaybackDecode(int64_t start_us, VideoFrameCallback on_video, AudioBlockCallback on_audio,
-                                           std::function<int64_t()> current_media_time_us) {
+                                           std::function<int64_t()> current_media_time_us,
+                                           PlaybackAudioMode audio_mode) {
     // Same demux/video/audio thread topology, same clock-gated skip decision,
     // same PacketQueue backpressure as DecodeFrameAtRaw's single-frame
     // sibling above -- docs/architecture/edit-and-export.md.
@@ -1247,6 +2005,10 @@ void EditPlayerEngine::StartPlaybackDecode(int64_t start_us, VideoFrameCallback 
     std::lock_guard<std::mutex> lock(impl_->playback_mutex);
     if (!impl_->IsOpen() || impl_->playback_running.load())
         return;
+    if (audio_mode == PlaybackAudioMode::MonitorSelection && impl_->audio_metadata.monitoring_confirmation_required) {
+        LogWarn("audio monitoring requires explicit track confirmation");
+        return;
+    }
 
     // A previous run's threads may have finished on their own (EOF) without
     // StopPlaybackDecode() ever being called. Assigning over a still-joinable
@@ -1258,6 +2020,7 @@ void EditPlayerEngine::StartPlaybackDecode(int64_t start_us, VideoFrameCallback 
     AVFormatContext* const fmt_ctx = impl->fmt.ctx;
     AVCodecContext* const vctx = impl->video_codec.ctx;
     AVStream* const vst = fmt_ctx->streams[impl->video_stream_idx];
+    const int64_t origin_us = SourceOriginUs(fmt_ctx);
     start_us = std::max<int64_t>(start_us, 0);
 
     // Everything from here to the thread spawns runs on the CALLER's thread,
@@ -1269,7 +2032,11 @@ void EditPlayerEngine::StartPlaybackDecode(int64_t start_us, VideoFrameCallback 
     // A failed seek is logged and playback continues from the demuxer's
     // current position rather than producing nothing (same convention as
     // DecodeFrameAt).
-    const int64_t seek_ts = av_rescale_q(start_us, AVRational{1, AV_TIME_BASE}, vst->time_base);
+    const int64_t seek_ts =
+        av_rescale_q(SourceTimestampUs(start_us, origin_us), AVRational{1, AV_TIME_BASE}, vst->time_base);
+    impl->cursor_valid = false;
+    impl->cursor_frame.reset();
+    impl->cursor_lookahead.reset();
     const int seek_ret = av_seek_frame(fmt_ctx, impl->video_stream_idx, seek_ts, AVSEEK_FLAG_BACKWARD);
     if (seek_ret < 0)
         LogWarn((std::string("playback av_seek_frame failed: ") + av_err2str(seek_ret)).c_str());
@@ -1282,8 +2049,14 @@ void EditPlayerEngine::StartPlaybackDecode(int64_t start_us, VideoFrameCallback 
     // take the tracks that DID build down with it, and the mix must not wait
     // for a track that will never submit anything.
     std::vector<AudioTrack*> playing_tracks;
+    std::vector<float> playing_gains;
     std::vector<QueuedStream> audio_streams;
     for (const auto& track : impl->audio_tracks) {
+        if (audio_mode == PlaybackAudioMode::Disabled)
+            break;
+        const float gain = impl->MonitorGain(track->stream_index);
+        if (gain == 0)
+            continue;
         avcodec_flush_buffers(track->codec.ctx);
         if (track->resampler.ctx != nullptr)
             swr_free(&track->resampler.ctx);
@@ -1291,16 +2064,19 @@ void EditPlayerEngine::StartPlaybackDecode(int64_t start_us, VideoFrameCallback 
         if (track->resampler.ctx == nullptr)
             continue;
         playing_tracks.push_back(track.get());
+        playing_gains.push_back(gain);
         audio_streams.push_back(QueuedStream{track->stream_index, track->time_base});
     }
     const bool audio_enabled = !playing_tracks.empty();
     // Publish it before any thread starts, so a caller reading it right after
     // StartPlaybackDecode() returns sees this run's real answer.
     impl->playback_audio_active.store(audio_enabled);
-    if (!impl->audio_tracks.empty() && !audio_enabled)
-        LogWarn("no playback audio resampler could be built -- this run is video-only");
-    else if (playing_tracks.size() < impl->audio_tracks.size())
-        LogWarn("an audio track has no usable playback resampler -- it stays silent this run");
+    if (audio_mode == PlaybackAudioMode::MonitorSelection) {
+        if (!impl->audio_tracks.empty() && !audio_enabled)
+            LogWarn("no playback audio resampler could be built -- this run is video-only");
+        else if (playing_tracks.size() < impl->audio_tracks.size())
+            LogWarn("an audio track has no usable playback resampler -- it stays silent this run");
+    }
 
     const AVRational vtb = vst->time_base;
     const int video_idx = impl->video_stream_idx;
@@ -1327,77 +2103,79 @@ void EditPlayerEngine::StartPlaybackDecode(int64_t start_us, VideoFrameCallback 
     audio_indices.reserve(playing_tracks.size());
     for (const AudioTrack* track : playing_tracks)
         audio_indices.push_back(track->stream_index);
-    impl->demux_thread = std::thread(
-        [impl, fmt_ctx, video_idx, audio_indices = std::move(audio_indices), media_clock_us = current_media_time_us]() {
-            PacketGuard pkt(av_packet_alloc());
-            // Largest presentation timestamp handed on so far, video vs. audio.
-            // Only the streams actually played contribute; a stray stream's
-            // timestamps must not move the read position. All audio tracks share
-            // one position because they share one queue and one consumer -- and
-            // because the muxer emits every track in one global timestamp order,
-            // so the leading audio track is the read position for all of them.
-            int64_t video_pos_us = kUnknownDemuxPositionUs;
-            int64_t audio_pos_us = kUnknownDemuxPositionUs;
-            const bool has_audio = !audio_indices.empty();
-            if (pkt.pkt != nullptr) {
-                while (!impl->playback_cancel.load()) {
-                    const int64_t demuxed_through_us =
-                        has_audio ? DemuxedThroughUs(video_pos_us, audio_pos_us) : video_pos_us;
-                    // Read-ahead gate. Bounded by the playback position, NOT by
-                    // queue occupancy: an occupancy bound makes the demuxer's
-                    // forward progress follow whichever consumer drains slowest,
-                    // which stamps that consumer's cadence onto the other
-                    // stream's delivery -- precisely the coupling this topology
-                    // exists to remove. With no clock (throughput probes,
-                    // video-only sessions) this never waits.
-                    for (;;) {
-                        if (impl->playback_cancel.load())
-                            break;
-                        const int64_t clock_us = media_clock_us ? media_clock_us() : -1;
-                        if (ShouldDemuxMorePackets(demuxed_through_us, clock_us, kDemuxReadAheadUs))
-                            break;
-                        const auto wait_us = std::chrono::microseconds(
-                            DemuxReadAheadWaitUs(demuxed_through_us, clock_us, kDemuxReadAheadUs,
-                                                 kDemuxReadAheadWaitFloorUs, kDemuxReadAheadWaitCapUs));
-                        std::unique_lock<std::mutex> lock(impl->demux_wait_mutex);
-                        impl->demux_wait_cv.wait_for(lock, wait_us, [impl] { return impl->playback_cancel.load(); });
-                    }
+    impl->demux_thread = std::thread([impl, fmt_ctx, origin_us, video_idx, audio_indices = std::move(audio_indices),
+                                      media_clock_us = current_media_time_us]() {
+        PacketGuard pkt(av_packet_alloc());
+        // Largest presentation timestamp handed on so far, video vs. audio.
+        // Only the streams actually played contribute; a stray stream's
+        // timestamps must not move the read position. All audio tracks share
+        // one position because they share one queue and one consumer -- and
+        // because the muxer emits every track in one global timestamp order,
+        // so the leading audio track is the read position for all of them.
+        int64_t video_pos_us = kUnknownDemuxPositionUs;
+        int64_t audio_pos_us = kUnknownDemuxPositionUs;
+        const bool has_audio = !audio_indices.empty();
+        if (pkt.pkt != nullptr) {
+            while (!impl->playback_cancel.load()) {
+                const int64_t demuxed_through_us =
+                    has_audio ? DemuxedThroughUs(video_pos_us, audio_pos_us) : video_pos_us;
+                // Read-ahead gate. Bounded by the playback position, NOT by
+                // queue occupancy: an occupancy bound makes the demuxer's
+                // forward progress follow whichever consumer drains slowest,
+                // which stamps that consumer's cadence onto the other
+                // stream's delivery -- precisely the coupling this topology
+                // exists to remove. With no clock (throughput probes,
+                // video-only sessions) this never waits.
+                for (;;) {
                     if (impl->playback_cancel.load())
                         break;
+                    const int64_t clock_us = media_clock_us ? media_clock_us() : -1;
+                    if (ShouldDemuxMorePackets(demuxed_through_us, clock_us, kDemuxReadAheadUs))
+                        break;
+                    const auto wait_us = std::chrono::microseconds(
+                        DemuxReadAheadWaitUs(demuxed_through_us, clock_us, kDemuxReadAheadUs,
+                                             kDemuxReadAheadWaitFloorUs, kDemuxReadAheadWaitCapUs));
+                    std::unique_lock<std::mutex> lock(impl->demux_wait_mutex);
+                    impl->demux_wait_cv.wait_for(lock, wait_us, [impl] { return impl->playback_cancel.load(); });
+                }
+                if (impl->playback_cancel.load())
+                    break;
 
-                    const int read_ret = av_read_frame(fmt_ctx, pkt.pkt);
-                    if (read_ret < 0)
-                        break; // EOF or a terminal read error: both decoders drain below
-                    // Push moves the payload (refcounted hand-off, no copy); it
-                    // only fails when the queue is aborted or its decode thread
-                    // has already left, in which case the packet is dropped.
-                    if (pkt.pkt->stream_index == video_idx) {
-                        AdvanceDemuxPosition(video_pos_us, pkt.pkt, fmt_ctx->streams[video_idx]->time_base);
-                        if (!impl->video_packets->Push(pkt.pkt))
-                            av_packet_unref(pkt.pkt);
-                    } else if (std::find(audio_indices.begin(), audio_indices.end(), pkt.pkt->stream_index) !=
-                               audio_indices.end()) {
-                        AdvanceDemuxPosition(audio_pos_us, pkt.pkt, fmt_ctx->streams[pkt.pkt->stream_index]->time_base);
-                        if (!impl->audio_packets->Push(pkt.pkt))
-                            av_packet_unref(pkt.pkt);
-                    } else {
-                        av_packet_unref(pkt.pkt); // a stream we don't play (or audio with no usable resampler)
-                    }
+                const int read_ret = av_read_frame(fmt_ctx, pkt.pkt);
+                if (read_ret < 0)
+                    break; // EOF or a terminal read error: both decoders drain below
+                // Push moves the payload (refcounted hand-off, no copy); it
+                // only fails when the queue is aborted or its decode thread
+                // has already left, in which case the packet is dropped.
+                if (pkt.pkt->stream_index == video_idx) {
+                    AdvanceDemuxPosition(video_pos_us, pkt.pkt, fmt_ctx->streams[video_idx]->time_base, origin_us);
+                    if (!impl->video_packets->Push(pkt.pkt))
+                        av_packet_unref(pkt.pkt);
+                } else if (std::find(audio_indices.begin(), audio_indices.end(), pkt.pkt->stream_index) !=
+                           audio_indices.end()) {
+                    AdvanceDemuxPosition(audio_pos_us, pkt.pkt, fmt_ctx->streams[pkt.pkt->stream_index]->time_base,
+                                         origin_us);
+                    if (!impl->audio_packets->Push(pkt.pkt))
+                        av_packet_unref(pkt.pkt);
+                } else {
+                    av_packet_unref(pkt.pkt); // a stream we don't play (or audio with no usable resampler)
                 }
             }
-            impl->video_packets->SignalEndOfStream();
-            if (has_audio)
-                impl->audio_packets->SignalEndOfStream();
-            impl->NotePlaybackThreadFinished();
-        });
+        }
+        impl->video_packets->SignalEndOfStream();
+        if (has_audio)
+            impl->audio_packets->SignalEndOfStream();
+        impl->NotePlaybackThreadFinished();
+    });
 
     // ---- Video thread: owns the video AVCodecContext ----
-    impl->video_thread = std::thread([impl, vctx, vtb, start_us, on_video = std::move(on_video),
+    impl->video_thread = std::thread([impl, vctx, vtb, origin_us, start_us, on_video = std::move(on_video),
                                       media_clock_us = std::move(current_media_time_us)]() {
         PacketGuard pkt(av_packet_alloc());
         FrameGuard frame(av_frame_alloc());
         int late_streak = 0;
         bool skipping_nonref = false;
+        bool decode_failed = false;
         // A decoded frame here is wrapped (WrapRawDecodedFrame) rather than
         // converted into a fresh multi-megabyte allocation -- the per-frame
         // cost is an AVFrame struct plus a shared_ptr control block, a few
@@ -1436,7 +2214,8 @@ void EditPlayerEngine::StartPlaybackDecode(int64_t start_us, VideoFrameCallback 
                         if (recv_ret < 0)
                             break; // EAGAIN (need more input) or EOF (fully drained)
 
-                        const int64_t pts_us = FramePtsUs(frame.frame, vtb);
+                        const int64_t pts_us =
+                            SourceRelativeFrameTimeUs(frame.frame->best_effort_timestamp, vtb, origin_us);
                         // A negative clock reading means "nobody is presenting
                         // this" -- then nothing is known to be late and nothing is
                         // discarded (see ShouldConvertDecodedFrame).
@@ -1455,8 +2234,10 @@ void EditPlayerEngine::StartPlaybackDecode(int64_t start_us, VideoFrameCallback 
                             RecordPerformanceEvent(PerformanceStage::DecodeDropped);
                         }
 
-                        if (worth_converting)
-                            NormalizeHwFrame(frame.frame);
+                        if (worth_converting && !NormalizeHwFrame(frame.frame)) {
+                            decode_failed = true;
+                            break;
+                        }
                         if (worth_converting && IsConvertibleFrame(frame.frame)) {
                             // Wrap and release the decoder's frame BEFORE
                             // handing the result on: on_video is allowed to
@@ -1494,7 +2275,7 @@ void EditPlayerEngine::StartPlaybackDecode(int64_t start_us, VideoFrameCallback 
                         }
                     }
 
-                    if (draining)
+                    if (draining || decode_failed)
                         break; // EOF reached and the decoder fully drained above
                 }
             }
@@ -1509,8 +2290,8 @@ void EditPlayerEngine::StartPlaybackDecode(int64_t start_us, VideoFrameCallback 
 
     // ---- Audio thread: owns every track's AVCodecContext and resampler ----
     if (audio_enabled) {
-        impl->audio_thread = std::thread([impl, tracks = std::move(playing_tracks), start_us,
-                                          on_audio = std::move(on_audio)]() {
+        impl->audio_thread = std::thread([impl, tracks = std::move(playing_tracks), gains = std::move(playing_gains),
+                                          origin_us, start_us, on_audio = std::move(on_audio)]() {
             PacketGuard pkt(av_packet_alloc());
             FrameGuard frame(av_frame_alloc());
             // Sums the tracks by timestamp before anything reaches the
@@ -1550,7 +2331,8 @@ void EditPlayerEngine::StartPlaybackDecode(int64_t start_us, VideoFrameCallback 
                     if (avcodec_receive_frame(track->codec.ctx, frame.frame) < 0)
                         break; // EAGAIN (need more input) or EOF (fully drained)
                     // Capture the pts BEFORE av_frame_unref resets the frame.
-                    const int64_t pts_us = FramePtsUs(frame.frame, track->time_base);
+                    const int64_t pts_us =
+                        SourceRelativeFrameTimeUs(frame.frame->best_effort_timestamp, track->time_base, origin_us);
                     const int64_t max_out_frames = swr_get_out_samples(track->resampler.ctx, frame.frame->nb_samples);
                     if (max_out_frames <= 0) {
                         av_frame_unref(frame.frame);
@@ -1565,6 +2347,8 @@ void EditPlayerEngine::StartPlaybackDecode(int64_t start_us, VideoFrameCallback 
                     av_frame_unref(frame.frame);
                     if (produced <= 0)
                         continue;
+                    for (size_t sample = 0; sample < static_cast<size_t>(produced) * kPlaybackOutChannels; ++sample)
+                        pcm[sample] *= gains[index];
 
                     // Trim the preroll the seek forced on us. av_seek_frame
                     // positioned on the keyframe at or before start_us, so
@@ -1581,8 +2365,10 @@ void EditPlayerEngine::StartPlaybackDecode(int64_t start_us, VideoFrameCallback 
                         continue; // entirely before the start: nothing to hand over
                     const int64_t block_pts_us = pts_us + static_cast<int64_t>(preroll) * 1'000'000 /
                                                               static_cast<int64_t>(kPlaybackOutSampleRate);
-                    mixer.Submit(index, block_pts_us, pcm.data() + preroll * kPlaybackOutChannels,
-                                 frames_out - preroll);
+                    mixer.Submit(index, block_pts_us, pcm.data() + preroll * kPlaybackOutChannels, frames_out - preroll,
+                                 av_rescale_q_rnd(1, track->time_base,
+                                                  AVRational{1, static_cast<int>(kPlaybackOutSampleRate)},
+                                                  AV_ROUND_UP));
                 }
             };
 

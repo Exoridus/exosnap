@@ -7,6 +7,7 @@
 #include <QString>
 #include <QVector>
 
+#include <algorithm>
 #include <cstdint>
 #include <filesystem>
 #include <optional>
@@ -36,6 +37,9 @@ struct CompletedRecordingSegment {
     double duration_seconds = 0.0; // segment-local media duration
     qint64 file_size_bytes = 0;
     bool succeeded = false; // false => finalize failed / file quarantined
+    QString edit_master_path;
+    uint64_t session_start_ns = 0;
+    uint64_t duration_ns = 0;
 
     [[nodiscard]] QString fileName() const {
         return file_path.isEmpty() ? QString() : QFileInfo(file_path).fileName();
@@ -54,7 +58,8 @@ struct CompletedRecordingSegment {
     bool operator==(const CompletedRecordingSegment& o) const noexcept {
         return file_path == o.file_path && index == o.index && session_start_ms == o.session_start_ms &&
                duration_seconds == o.duration_seconds && file_size_bytes == o.file_size_bytes &&
-               succeeded == o.succeeded;
+               succeeded == o.succeeded && edit_master_path == o.edit_master_path &&
+               session_start_ns == o.session_start_ns && duration_ns == o.duration_ns;
     }
     bool operator!=(const CompletedRecordingSegment& o) const noexcept {
         return !(*this == o);
@@ -178,11 +183,12 @@ struct CompletedRecording {
     }
 };
 
-// EDIT-OVERLAY-R1 (review): editability gate shared by the post-stop result Edit
-// button and the Recent-recordings Edit action. Split (multi-segment) recordings
-// have no single MKV edit master, so they cannot be opened in the edit surface.
+// Any surviving segment makes a logical recording available to the workspace.
 [[nodiscard]] inline bool CanOpenInEditor(const CompletedRecording& rec) {
-    return rec.fileExists() && !rec.isMultiSegment();
+    if (rec.fileExists())
+        return true;
+    return std::any_of(rec.segments.begin(), rec.segments.end(),
+                       [](const auto& segment) { return segment.succeeded && QFileInfo::exists(segment.file_path); });
 }
 
 // Resolves a completed recording by its output path — the notification-toast Edit

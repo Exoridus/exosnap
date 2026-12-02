@@ -1,15 +1,25 @@
 #pragma once
+#include <update/update_types.h>
 
+#include "AudioRoutingAdapter.h"
+#include "extensions/CapabilityRegistry.h"
 #include "models/AudioMeterScale.h"
 #include "models/CrashReportPolicy.h"
 #include "models/OutputPathValidator.h"
 #include "models/OverlayContentPolicy.h"
 #include "models/RecordingPreset.h"
+#include "models/VisualSceneEdits.h"
+#include "models/WebcamControls.h"
+#include "models/WebcamFormatPolicy.h"
 #include "settings/AppSettingsStore.h"
+#include <QRectF>
 
 #include <capability/capability_set.h>
 #include <capability/encoder_device_resolver.h>
+#include <capability/nvenc_tuning_policy.h>
 
+#include <QColor>
+#include <QHash>
 #include <QObject>
 #include <QString>
 #include <QUrl>
@@ -19,6 +29,7 @@
 #include <atomic>
 #include <cstdint>
 #include <functional>
+#include <optional>
 #include <vector>
 
 namespace exosnap::quick {
@@ -43,6 +54,16 @@ class SettingsAdapter : public QObject {
     QML_UNCREATABLE("SettingsAdapter is provided by the application")
 
   public:
+    enum WebcamPreviewState {
+        CameraOff,
+        CameraDisconnected,
+        CameraInactive,
+        CameraStarting,
+        CameraReady,
+        CameraUnavailable
+    };
+    Q_ENUM(WebcamPreviewState)
+
     enum class OutputValidationTrigger { Startup, PathEdit, ApplicationActivation, OutputCardReveal };
     Q_ENUM(OutputValidationTrigger)
 
@@ -68,13 +89,42 @@ class SettingsAdapter : public QObject {
     Q_ENUM(FocusTarget)
 
     using OutputFolderValidator = std::function<FolderValidationResult(const std::filesystem::path&)>;
+    Q_PROPERTY(exosnap::quick::AudioRoutingAdapter* audioRouting READ audioRouting CONSTANT FINAL)
+    AudioRoutingAdapter* audioRouting() const {
+        return audio_routing_;
+    }
+    void setAudioRouting(AudioRoutingAdapter* routing) {
+        audio_routing_ = routing;
+    }
 
     // ---- Global tier / lock -------------------------------------------------
     Q_PROPERTY(bool expertMode READ expertMode WRITE setExpertMode NOTIFY appSettingsChanged FINAL)
     Q_PROPERTY(bool controlsLocked READ controlsLocked NOTIFY controlsLockedChanged FINAL)
+    Q_PROPERTY(bool recordingActive READ recordingActive NOTIFY recordingContextChanged FINAL)
+    Q_PROPERTY(bool editingNextRecording READ editingNextRecording NOTIFY recordingContextChanged FINAL)
+    Q_PROPERTY(QString activePresetName READ activePresetName NOTIFY recordingContextChanged FINAL)
     // True while the Settings page is the current page. The level meters on
     // the Audio sources card are fed only while a page that shows them is up.
     Q_PROPERTY(bool active READ active WRITE setActive NOTIFY activeChanged FINAL)
+
+    bool recordingActive() const {
+        return controls_locked_;
+    }
+    bool editingNextRecording() const {
+        return editing_next_recording_;
+    }
+    const QString& activePresetName() const {
+        return active_preset_name_;
+    }
+    const RecordingPresetConfig& displayedConfig() const {
+        return config_;
+    }
+    const RecordingPresetConfig& sessionConfig() const {
+        return active_config_ ? *active_config_ : config_;
+    }
+    void updateActiveWebcam(engine::VisualSourceId source, engine::SceneItemId item, const WebcamSettings& settings);
+    Q_INVOKABLE void editNextRecording();
+    Q_INVOKABLE void showActiveRecording();
     // The adapter the encode is running on, as a fact rather than as a choice.
     // Empty until the capability probe has named one; the row that shows it says
     // so rather than inventing a placeholder.
@@ -108,6 +158,33 @@ class SettingsAdapter : public QObject {
     // owns P1-P7; it is empty when the selected/runtime device is not NVENC.
     Q_PROPERTY(QVariantList nvencPresetOptions READ nvencPresetOptions NOTIFY optionsChanged FINAL)
     Q_PROPERTY(int nvencPreset READ nvencPreset WRITE setNvencPreset NOTIFY configChanged FINAL)
+    Q_PROPERTY(bool nvencAdvancedRelevant READ nvencAdvancedRelevant NOTIFY optionsChanged FINAL)
+    Q_PROPERTY(QVariantList nvencBframesOptions READ nvencBframesOptions NOTIFY optionsChanged FINAL)
+    Q_PROPERTY(int nvencBframes READ nvencBframes WRITE setNvencBframes NOTIFY optionsChanged FINAL)
+    Q_PROPERTY(QString nvencBframesHint READ nvencBframesHint NOTIFY optionsChanged FINAL)
+    Q_PROPERTY(QVariantList nvencBRefOptions READ nvencBRefOptions NOTIFY optionsChanged FINAL)
+    Q_PROPERTY(int nvencBRef READ nvencBRef WRITE setNvencBRef NOTIFY optionsChanged FINAL)
+    Q_PROPERTY(bool nvencBRefRelevant READ nvencBRefRelevant NOTIFY optionsChanged FINAL)
+    Q_PROPERTY(QString nvencBRefHint READ nvencBRefHint NOTIFY optionsChanged FINAL)
+    Q_PROPERTY(QVariantList nvencLookaheadOptions READ nvencLookaheadOptions NOTIFY optionsChanged FINAL)
+    Q_PROPERTY(int nvencLookaheadMode READ nvencLookaheadMode WRITE setNvencLookaheadMode NOTIFY optionsChanged FINAL)
+    Q_PROPERTY(bool nvencLookahead READ nvencLookahead WRITE setNvencLookahead NOTIFY optionsChanged FINAL)
+    Q_PROPERTY(bool nvencLookaheadSupported READ nvencLookaheadSupported NOTIFY optionsChanged FINAL)
+    Q_PROPERTY(QString nvencLookaheadHint READ nvencLookaheadHint NOTIFY optionsChanged FINAL)
+    Q_PROPERTY(
+        int nvencLookaheadDepth READ nvencLookaheadDepth WRITE setNvencLookaheadDepth NOTIFY optionsChanged FINAL)
+    Q_PROPERTY(int nvencLookaheadMinDepth READ nvencLookaheadMinDepth NOTIFY optionsChanged FINAL)
+    Q_PROPERTY(int nvencLookaheadMaxDepth READ nvencLookaheadMaxDepth NOTIFY optionsChanged FINAL)
+    Q_PROPERTY(bool nvencSpatialAq READ nvencSpatialAq WRITE setNvencSpatialAq NOTIFY optionsChanged FINAL)
+    Q_PROPERTY(bool nvencSpatialAqSupported READ nvencSpatialAqSupported NOTIFY optionsChanged FINAL)
+    Q_PROPERTY(QString nvencSpatialAqHint READ nvencSpatialAqHint NOTIFY optionsChanged FINAL)
+    Q_PROPERTY(bool nvencTemporalAq READ nvencTemporalAq WRITE setNvencTemporalAq NOTIFY optionsChanged FINAL)
+    Q_PROPERTY(bool nvencTemporalAqSupported READ nvencTemporalAqSupported NOTIFY optionsChanged FINAL)
+    Q_PROPERTY(QString nvencTemporalAqHint READ nvencTemporalAqHint NOTIFY optionsChanged FINAL)
+    Q_PROPERTY(QVariantList nvencMultipassOptions READ nvencMultipassOptions NOTIFY optionsChanged FINAL)
+    Q_PROPERTY(int nvencMultipass READ nvencMultipass WRITE setNvencMultipass NOTIFY optionsChanged FINAL)
+    Q_PROPERTY(bool nvencMultipassRelevant READ nvencMultipassRelevant NOTIFY optionsChanged FINAL)
+    Q_PROPERTY(QString nvencMultipassHint READ nvencMultipassHint NOTIFY optionsChanged FINAL)
     Q_PROPERTY(QString formatSummary READ formatSummary NOTIFY configChanged FINAL)
     Q_PROPERTY(QString compatNotice READ compatNotice NOTIFY configChanged FINAL)
     Q_PROPERTY(bool compatOk READ compatOk NOTIFY configChanged FINAL)
@@ -118,6 +195,8 @@ class SettingsAdapter : public QObject {
     Q_PROPERTY(int cq READ cq WRITE setCq NOTIFY configChanged FINAL)
     Q_PROPERTY(QVariantList rateControlOptions READ rateControlOptions NOTIFY optionsChanged FINAL)
     Q_PROPERTY(int rateControl READ rateControl WRITE setRateControl NOTIFY configChanged FINAL)
+    Q_PROPERTY(bool constantQualityRelevant READ constantQualityRelevant NOTIFY configChanged FINAL)
+    Q_PROPERTY(QString rateControlLabel READ rateControlLabel NOTIFY configChanged FINAL)
     Q_PROPERTY(bool bitrateRelevant READ bitrateRelevant NOTIFY configChanged FINAL)
     Q_PROPERTY(QString nativeQuantizerHint READ nativeQuantizerHint NOTIFY configChanged FINAL)
     Q_PROPERTY(int bitrateKbps READ bitrateKbps WRITE setBitrateKbps NOTIFY configChanged FINAL)
@@ -142,7 +221,9 @@ class SettingsAdapter : public QObject {
     Q_PROPERTY(QString savesToText READ savesToText NOTIFY configChanged FINAL)
     Q_PROPERTY(QString folderValidation READ folderValidation NOTIFY configChanged FINAL)
     Q_PROPERTY(QString patternValidation READ patternValidation NOTIFY configChanged FINAL)
-    Q_PROPERTY(QVariantList filenameTokens READ filenameTokens CONSTANT FINAL)
+    // The filename placeholders, each {token, label, preview}: what to type,
+    // what it stands for and what it would expand to right now.
+    Q_PROPERTY(QVariantList filenameTokens READ filenameTokens NOTIFY configChanged FINAL)
     Q_PROPERTY(QVariantList resolutionOptions READ resolutionOptions NOTIFY optionsChanged FINAL)
     Q_PROPERTY(int resolutionMode READ resolutionMode WRITE setResolutionMode NOTIFY configChanged FINAL)
     Q_PROPERTY(bool customResolutionActive READ customResolutionActive NOTIFY configChanged FINAL)
@@ -244,6 +325,8 @@ class SettingsAdapter : public QObject {
     Q_PROPERTY(bool showDiagnosticsOverlay READ showDiagnosticsOverlay WRITE setShowDiagnosticsOverlay NOTIFY
                    appSettingsChanged FINAL)
     Q_PROPERTY(bool showNotifications READ showNotifications WRITE setShowNotifications NOTIFY appSettingsChanged FINAL)
+    Q_PROPERTY(bool askAdminForDiagnostics READ askAdminForDiagnostics WRITE setAskAdminForDiagnostics NOTIFY
+                   appSettingsChanged FINAL)
 
     // Overlay content. The preset properties carry the persisted token; the
     // element properties are the RESOLVED set the overlay will actually draw,
@@ -266,14 +349,16 @@ class SettingsAdapter : public QObject {
     Q_PROPERTY(bool diagnosticsOverlayDrift READ diagnosticsOverlayDrift NOTIFY appSettingsChanged FINAL)
     Q_PROPERTY(bool diagnosticsOverlaySize READ diagnosticsOverlaySize NOTIFY appSettingsChanged FINAL)
     Q_PROPERTY(bool diagnosticsOverlayMutedSources READ diagnosticsOverlayMutedSources NOTIFY appSettingsChanged FINAL)
+    Q_PROPERTY(bool diagnosticsOverlayHealth READ diagnosticsOverlayHealth NOTIFY appSettingsChanged FINAL)
     Q_PROPERTY(bool showQuickControls READ showQuickControls WRITE setShowQuickControls NOTIFY appSettingsChanged FINAL)
     Q_PROPERTY(bool minimizeToTray READ minimizeToTray WRITE setMinimizeToTray NOTIFY appSettingsChanged FINAL)
     Q_PROPERTY(bool hideWindowFromCapture READ hideWindowFromCapture WRITE setHideWindowFromCapture NOTIFY
                    appSettingsChanged FINAL)
-    Q_PROPERTY(bool openEditorWhenFinished READ openEditorWhenFinished WRITE setOpenEditorWhenFinished NOTIFY
-                   appSettingsChanged FINAL)
 
     // ---- Appearance ---------------------------------------------------------
+    Q_PROPERTY(QVariantList languageOptions READ languageOptions CONSTANT FINAL)
+    Q_PROPERTY(QString uiLanguage READ uiLanguage WRITE setUiLanguage NOTIFY appSettingsChanged FINAL)
+    Q_PROPERTY(bool languageRestartNeeded READ languageRestartNeeded NOTIFY appSettingsChanged FINAL)
     Q_PROPERTY(QVariantList appearanceOptions READ appearanceOptions CONSTANT FINAL)
     Q_PROPERTY(QString appearanceId READ appearanceId WRITE setAppearanceId NOTIFY appSettingsChanged FINAL)
     // Not CONSTANT: each entry carries the accent's swatch as it looks in the
@@ -296,6 +381,10 @@ class SettingsAdapter : public QObject {
     Q_PROPERTY(QString updateStatusText READ updateStatusText NOTIFY updateStatusChanged FINAL)
     Q_PROPERTY(QString updateActionText READ updateActionText NOTIFY updateStatusChanged FINAL)
     Q_PROPERTY(bool updateActionEnabled READ updateActionEnabled NOTIFY updateStatusChanged FINAL)
+    Q_PROPERTY(bool updateManaged READ updateManaged NOTIFY updateStatusChanged)
+    Q_PROPERTY(QString updateManagerText READ updateManagerText NOTIFY updateStatusChanged)
+    Q_PROPERTY(QString updateManagerHint READ updateManagerHint NOTIFY updateStatusChanged)
+    Q_PROPERTY(QString updateManagerCommand READ updateManagerCommand NOTIFY updateStatusChanged)
     Q_PROPERTY(bool updateAvailable READ updateAvailable NOTIFY updateStatusChanged FINAL)
     Q_PROPERTY(bool whatsNewAvailable READ whatsNewAvailable NOTIFY updateStatusChanged FINAL)
     // The offered release tag verbatim. Read by the card's "See what's new in
@@ -308,15 +397,35 @@ class SettingsAdapter : public QObject {
     Q_PROPERTY(QVariantList webcamDeviceOptions READ webcamDeviceOptions NOTIFY webcamDevicesChanged FINAL)
     Q_PROPERTY(QString webcamDeviceId READ webcamDeviceId WRITE setWebcamDeviceId NOTIFY configChanged FINAL)
     Q_PROPERTY(QVariantList webcamResolutionOptions READ webcamResolutionOptions NOTIFY optionsChanged FINAL)
-    Q_PROPERTY(int webcamResolution READ webcamResolution WRITE setWebcamResolution NOTIFY configChanged FINAL)
+    Q_PROPERTY(QString webcamResolution READ webcamResolution WRITE setWebcamResolution NOTIFY configChanged FINAL)
+    // The live camera picture for the Webcam card (a WebcamPreviewFeed). Set
+    // once by the application before QML loads.
+    Q_PROPERTY(QObject* webcamPreviewFeed READ webcamPreviewFeed CONSTANT FINAL)
+    Q_PROPERTY(WebcamPreviewState webcamPreviewState READ webcamPreviewState NOTIFY configChanged FINAL)
+    Q_PROPERTY(QString webcamPreviewMessage READ webcamPreviewMessage NOTIFY configChanged FINAL)
+    // The UVC controls the selected camera reports, each a map with control,
+    // label, minimum, maximum, step, canAutomatic, canManual and, for a choice
+    // rather than a range, options. Empty until the camera has been probed or
+    // when it reports none. Changes only with the camera, so a list view over
+    // it keeps its delegates while values move.
+    Q_PROPERTY(QVariantList webcamControls READ webcamControls NOTIFY webcamControlsChanged FINAL)
+    // Current state per control, keyed by the control number as a string:
+    // {value, automatic}.
+    Q_PROPERTY(QVariantMap webcamControlStates READ webcamControlStates NOTIFY configChanged FINAL)
+    // Whether any control differs from the camera's own state.
+    Q_PROPERTY(bool webcamControlsAdjusted READ webcamControlsAdjusted NOTIFY configChanged FINAL)
     Q_PROPERTY(QVariantList webcamFrameRateOptions READ webcamFrameRateOptions NOTIFY optionsChanged FINAL)
     Q_PROPERTY(int webcamFrameRate READ webcamFrameRate WRITE setWebcamFrameRate NOTIFY configChanged FINAL)
     Q_PROPERTY(bool webcamMirror READ webcamMirror WRITE setWebcamMirror NOTIFY configChanged FINAL)
     Q_PROPERTY(double webcamOpacity READ webcamOpacity WRITE setWebcamOpacity NOTIFY configChanged FINAL)
     Q_PROPERTY(bool webcamAvailable READ webcamAvailable NOTIFY webcamDevicesChanged FINAL)
     Q_PROPERTY(bool chromaKeyEnabled READ chromaKeyEnabled WRITE setChromaKeyEnabled NOTIFY configChanged FINAL)
-    Q_PROPERTY(QVariantList chromaKeyColorOptions READ chromaKeyColorOptions NOTIFY optionsChanged FINAL)
-    Q_PROPERTY(int chromaKeyColorMode READ chromaKeyColorMode WRITE setChromaKeyColorMode NOTIFY configChanged FINAL)
+    // The key colour as six hex digits without '#'. Writing accepts what
+    // ParseHexColor accepts (a leading '#', the three-digit shorthand); anything
+    // else is refused and reported through chromaKeyHexError.
+    Q_PROPERTY(QString chromaKeyHex READ chromaKeyHex WRITE setChromaKeyHex NOTIFY configChanged FINAL)
+    Q_PROPERTY(QString chromaKeyHexError READ chromaKeyHexError NOTIFY configChanged FINAL)
+    Q_PROPERTY(QColor chromaKeyColor READ chromaKeyColor WRITE setChromaKeyColor NOTIFY configChanged FINAL)
     Q_PROPERTY(int chromaKeyTolerance READ chromaKeyTolerance WRITE setChromaKeyTolerance NOTIFY configChanged FINAL)
     Q_PROPERTY(int chromaKeySoftness READ chromaKeySoftness WRITE setChromaKeySoftness NOTIFY configChanged FINAL)
     Q_PROPERTY(int chromaKeySpill READ chromaKeySpill WRITE setChromaKeySpill NOTIFY configChanged FINAL)
@@ -326,6 +435,12 @@ class SettingsAdapter : public QObject {
     Q_PROPERTY(int capturingHotkeyAction READ capturingHotkeyAction NOTIFY hotkeysChanged FINAL)
     Q_PROPERTY(QString hotkeyErrorText READ hotkeyErrorText NOTIFY hotkeysChanged FINAL)
     Q_PROPERTY(int hotkeyErrorAction READ hotkeyErrorAction NOTIFY hotkeysChanged FINAL)
+    // The rejected combination as key caps, shown in place of the binding
+    // while hotkeyErrorText explains why it was not taken.
+    Q_PROPERTY(QStringList hotkeyErrorKeys READ hotkeyErrorKeys NOTIFY hotkeysChanged FINAL)
+    // Localized Ctrl, Alt, Shift and Windows names, in that order, for showing
+    // held modifiers before the combination is complete.
+    Q_PROPERTY(QStringList hotkeyModifierNames READ hotkeyModifierNames NOTIFY hotkeysChanged FINAL)
 
     // ---- Presets ------------------------------------------------------------
     Q_PROPERTY(QVariantList presetOptions READ presetOptions NOTIFY presetsChanged FINAL)
@@ -344,6 +459,56 @@ class SettingsAdapter : public QObject {
     void requestSettingsFocus(FocusTarget target);
 
     // ---- Composition-root seams (never called from QML) ---------------------
+    // Registry outlives the adapter. Targets identify the currently displayed editable scope.
+    Q_PROPERTY(QString webcamSourceId READ webcamSourceId NOTIFY configChanged FINAL)
+    Q_PROPERTY(QString gamepadSourceId READ gamepadSourceId NOTIFY configChanged FINAL)
+    Q_PROPERTY(QString recordGamepadSourceId READ recordGamepadSourceId NOTIFY configChanged FINAL)
+    QString recordGamepadSourceId() const {
+        return QString::fromStdString(engine::ToUuid(record_gamepad_address_.source));
+    }
+    Q_PROPERTY(QString recordWebcamSourceId READ recordWebcamSourceId NOTIFY configChanged FINAL)
+    QString recordWebcamSourceId() const {
+        return QString::fromStdString(engine::ToUuid(record_webcam_address_.source));
+    }
+    void setRecordGamepadTarget(engine::VisualAddress address, engine::SceneItemId item);
+    void setRecordWebcamTarget(engine::VisualAddress address, engine::SceneItemId item);
+    void setRecordVisualEditingAllowed(bool allowed);
+    // Source-provided entries of the Record context menu for one scene item, in registration order. Selections carry
+    // a bounded choice list and the current value's label. Empty when the item is not the current Record target.
+    Q_INVOKABLE QVariantList sceneItemMenuEntries(const QString& source, const QString& item) const;
+    // Host node operation on a Record scene item: "front", "back", "hide", "show" or "remove". Rejected when the
+    // item, runtime generation or edit token is stale, or Record editing is locked.
+    Q_INVOKABLE bool applySceneItemCommand(const QString& source, const QString& item, const QString& runtime,
+                                           const QString& edit_revision, const QString& command);
+    Q_INVOKABLE bool setRecordGamepadOutputVisible(const QString& source, const QString& item, const QString& token,
+                                                   bool visible);
+    Q_INVOKABLE bool setRecordGamepadPlacement(const QString& source, const QString& item, const QString& token,
+                                               QRectF placement);
+    [[nodiscard]] QString webcamSourceId() const {
+        return QString::fromStdString(engine::ToUuid(webcam_address_.source));
+    }
+    [[nodiscard]] QString gamepadSourceId() const {
+        return QString::fromStdString(engine::ToUuid(gamepad_address_.source));
+    }
+    Q_INVOKABLE QVariantMap visualSourceState(const QString& source_id, bool record = false) const;
+    Q_INVOKABLE bool setVisualEnabled(const QString& source, const QString& item, const QString& edit_revision,
+                                      bool enabled, bool record = false);
+    Q_INVOKABLE bool setVisualOpacity(const QString& source, const QString& item, const QString& edit_revision,
+                                      double opacity, bool record = false);
+    void setVisualRegistry(const CapabilityRegistry* registry);
+    void refreshVisualOptions();
+    void setVisualTargets(engine::VisualAddress webcam, engine::SceneItemId webcam_item, engine::VisualAddress gamepad,
+                          engine::SceneItemId gamepad_item);
+    [[nodiscard]] WebcamSettings webcamSettings() const;
+    [[nodiscard]] const VisualSceneConfig* activeVisualScene() const noexcept {
+        return active_config_ ? &active_config_->visual_scene : nullptr;
+    }
+    Q_INVOKABLE bool selectVisualSetting(const QString& source, const QString& item, const QString& edit_revision,
+                                         const QString& action, const QString& choice, bool record = false);
+    Q_INVOKABLE QVariantList visualSettingsRows(const QString& source_id, bool record = false) const;
+    Q_INVOKABLE bool dispatchVisualAction(const QString& source_id, const QString& item_id, const QString& runtime,
+                                          const QString& action, bool record = false,
+                                          const QString& choice = QString());
     void setConfig(RecordingPresetConfig config);
     [[nodiscard]] const RecordingPresetConfig& config() const noexcept;
     void setCapabilities(const capability::CapabilitySet& caps);
@@ -358,7 +523,36 @@ class SettingsAdapter : public QObject {
     void setControlsLocked(bool locked);
     void setMaxFrameRate(int max_fps);
     void setMicrophoneDevices(QVariantList devices);
+    // The Windows default output device, which system audio records. Empty
+    // while unknown.
+    void setDefaultOutputDeviceName(const QString& name);
     void setWebcamDevices(QVariantList devices);
+    // The capture modes one camera offers, as enumerated off the GUI thread.
+    // Resolution and frame-rate choices list only these, and a configured mode
+    // the camera lacks is shown as the mode capture will actually get.
+    void setWebcamFormats(const QString& device_id, std::vector<WebcamFormat> formats);
+    void setWebcamControlRanges(const QString& device_id, std::vector<WebcamControlRange> ranges);
+    [[nodiscard]] const QVariantList& webcamControls() const noexcept {
+        return webcam_controls_;
+    }
+    [[nodiscard]] QVariantMap webcamControlStates() const;
+    [[nodiscard]] bool webcamControlsAdjusted() const noexcept {
+        return !webcamSettings().controls.empty();
+    }
+    // A manual value, snapped to the camera's range and step.
+    Q_INVOKABLE void setWebcamControlValue(int control, int value);
+    Q_INVOKABLE void setWebcamControlAutomatic(int control, bool automatic);
+    // Hands every control back to the camera's defaults.
+    Q_INVOKABLE void resetWebcamControls();
+    void setWebcamSourceStatus(std::optional<SourceStatus> status);
+    [[nodiscard]] WebcamPreviewState webcamPreviewState() const;
+    [[nodiscard]] QString webcamPreviewMessage() const;
+    void setWebcamPreviewFeed(QObject* feed) noexcept {
+        webcam_preview_feed_ = feed;
+    }
+    [[nodiscard]] QObject* webcamPreviewFeed() const noexcept {
+        return webcam_preview_feed_;
+    }
     // Dock-level (0..1) meter values, forwarded from the same computation that
     // drives the Record page so both areas can never disagree.
     // In dBFS, not in meter positions: this adapter owns the conversion so the
@@ -369,9 +563,18 @@ class SettingsAdapter : public QObject {
     void setCaptureTargetName(const QString& name);
     void setHdrDisplayPresent(bool present);
     void setPresetState(QVariantList options, QString selected_id, bool dirty);
-    // rows: { action, label, binding, isDefault } per hotkey action.
+    // rows: { action, label, binding, keys, isDefault } per hotkey action;
+    // keys lists the binding's key caps.
     void setHotkeyRows(QVariantList rows);
-    void setHotkeyError(int action, QString message);
+    void setHotkeyError(int action, QString message, QStringList keys = {});
+    void setHotkeyModifierNames(QStringList names);
+    void setDistributionContext(exosnap::update::DistributionContext distribution);
+    [[nodiscard]] bool updateManaged() const noexcept;
+    [[nodiscard]] QString updateManagerText() const;
+    [[nodiscard]] QString updateManagerHint() const;
+    [[nodiscard]] QString updateManagerCommand() const;
+    Q_INVOKABLE QString copyUpdateCommand();
+
     void setUpdateStatus(const QString& state, const QString& available_version, const QString& last_checked,
                          const QString& detail = QString());
 
@@ -407,6 +610,32 @@ class SettingsAdapter : public QObject {
     [[nodiscard]] const QString& encoderDeviceHint() const noexcept;
     [[nodiscard]] const QVariantList& nvencPresetOptions() const noexcept;
     [[nodiscard]] int nvencPreset() const noexcept;
+    [[nodiscard]] bool nvencAdvancedRelevant() const noexcept;
+    [[nodiscard]] const QVariantList& nvencBframesOptions() const noexcept;
+    [[nodiscard]] int nvencBframes() const noexcept;
+    [[nodiscard]] QString nvencBframesHint() const;
+    [[nodiscard]] const QVariantList& nvencBRefOptions() const noexcept;
+    [[nodiscard]] int nvencBRef() const noexcept;
+    [[nodiscard]] bool nvencBRefRelevant() const noexcept;
+    [[nodiscard]] QString nvencBRefHint() const;
+    [[nodiscard]] QVariantList nvencLookaheadOptions() const;
+    [[nodiscard]] int nvencLookaheadMode() const noexcept;
+    [[nodiscard]] bool nvencLookahead() const noexcept;
+    [[nodiscard]] bool nvencLookaheadSupported() const noexcept;
+    [[nodiscard]] QString nvencLookaheadHint() const;
+    [[nodiscard]] int nvencLookaheadDepth() const noexcept;
+    [[nodiscard]] int nvencLookaheadMinDepth() const noexcept;
+    [[nodiscard]] int nvencLookaheadMaxDepth() const noexcept;
+    [[nodiscard]] bool nvencSpatialAq() const noexcept;
+    [[nodiscard]] bool nvencSpatialAqSupported() const noexcept;
+    [[nodiscard]] QString nvencSpatialAqHint() const;
+    [[nodiscard]] bool nvencTemporalAq() const noexcept;
+    [[nodiscard]] bool nvencTemporalAqSupported() const noexcept;
+    [[nodiscard]] QString nvencTemporalAqHint() const;
+    [[nodiscard]] const QVariantList& nvencMultipassOptions() const noexcept;
+    [[nodiscard]] int nvencMultipass() const noexcept;
+    [[nodiscard]] bool nvencMultipassRelevant() const noexcept;
+    [[nodiscard]] QString nvencMultipassHint() const;
     // The runtime resolution the frontend should carry into the session, built
     // from the same candidate scan the UI shows. Empty/unresolved is a valid
     // answer and carries its structured reason.
@@ -420,6 +649,8 @@ class SettingsAdapter : public QObject {
     [[nodiscard]] int cq() const noexcept;
     [[nodiscard]] const QVariantList& rateControlOptions() const noexcept;
     [[nodiscard]] int rateControl() const noexcept;
+    [[nodiscard]] bool constantQualityRelevant() const noexcept;
+    [[nodiscard]] QString rateControlLabel() const;
     [[nodiscard]] bool bitrateRelevant() const noexcept;
     // The quantizer the selected codec is actually configured with for the
     // current CQ, named in that codec's own domain. The Expert CQ field shows
@@ -525,10 +756,10 @@ class SettingsAdapter : public QObject {
     [[nodiscard]] bool showRecordingOverlay() const noexcept;
     [[nodiscard]] bool showDiagnosticsOverlay() const noexcept;
     [[nodiscard]] bool showNotifications() const noexcept;
+    [[nodiscard]] bool askAdminForDiagnostics() const noexcept;
     [[nodiscard]] bool showQuickControls() const noexcept;
     [[nodiscard]] bool minimizeToTray() const noexcept;
     [[nodiscard]] bool hideWindowFromCapture() const noexcept;
-    [[nodiscard]] bool openEditorWhenFinished() const noexcept;
 
     [[nodiscard]] QVariantList recordingOverlayPresetOptions() const;
     [[nodiscard]] QString recordingOverlayPreset() const;
@@ -542,6 +773,7 @@ class SettingsAdapter : public QObject {
     [[nodiscard]] bool diagnosticsOverlayDrift() const;
     [[nodiscard]] bool diagnosticsOverlaySize() const;
     [[nodiscard]] bool diagnosticsOverlayMutedSources() const;
+    [[nodiscard]] bool diagnosticsOverlayHealth() const;
 
     // Toggling a single element. The current RESOLVED set is the starting point,
     // so unticking one token under Technical yields "Technical minus that token"
@@ -551,6 +783,9 @@ class SettingsAdapter : public QObject {
     Q_INVOKABLE void setRecordingOverlayElement(const QString& token, bool enabled);
     Q_INVOKABLE void setDiagnosticsOverlayElement(const QString& token, bool enabled);
 
+    [[nodiscard]] QVariantList languageOptions() const;
+    [[nodiscard]] QString uiLanguage() const;
+    [[nodiscard]] bool languageRestartNeeded() const;
     [[nodiscard]] QVariantList appearanceOptions() const;
     [[nodiscard]] QString appearanceId() const;
     [[nodiscard]] QVariantList accentOptions() const;
@@ -578,15 +813,20 @@ class SettingsAdapter : public QObject {
     [[nodiscard]] const QVariantList& webcamDeviceOptions() const noexcept;
     [[nodiscard]] QString webcamDeviceId() const;
     [[nodiscard]] const QVariantList& webcamResolutionOptions() const noexcept;
-    [[nodiscard]] int webcamResolution() const noexcept;
+    [[nodiscard]] QString webcamResolution() const;
     [[nodiscard]] const QVariantList& webcamFrameRateOptions() const noexcept;
-    [[nodiscard]] int webcamFrameRate() const noexcept;
+    [[nodiscard]] int webcamFrameRate() const;
     [[nodiscard]] bool webcamMirror() const noexcept;
     [[nodiscard]] double webcamOpacity() const noexcept;
     [[nodiscard]] bool webcamAvailable() const noexcept;
     [[nodiscard]] bool chromaKeyEnabled() const noexcept;
-    [[nodiscard]] const QVariantList& chromaKeyColorOptions() const noexcept;
-    [[nodiscard]] int chromaKeyColorMode() const noexcept;
+    [[nodiscard]] QString chromaKeyHex() const;
+    void setChromaKeyHex(const QString& value);
+    [[nodiscard]] const QString& chromaKeyHexError() const noexcept {
+        return chroma_key_hex_error_;
+    }
+    [[nodiscard]] QColor chromaKeyColor() const;
+    void setChromaKeyColor(const QColor& color);
     [[nodiscard]] int chromaKeyTolerance() const noexcept;
     [[nodiscard]] int chromaKeySoftness() const noexcept;
     [[nodiscard]] int chromaKeySpill() const noexcept;
@@ -594,6 +834,8 @@ class SettingsAdapter : public QObject {
     [[nodiscard]] int capturingHotkeyAction() const noexcept;
     [[nodiscard]] const QString& hotkeyErrorText() const noexcept;
     [[nodiscard]] int hotkeyErrorAction() const noexcept;
+    [[nodiscard]] const QStringList& hotkeyErrorKeys() const noexcept;
+    [[nodiscard]] const QStringList& hotkeyModifierNames() const noexcept;
     [[nodiscard]] const QVariantList& presetOptions() const noexcept;
     [[nodiscard]] const QString& selectedPresetId() const noexcept;
     [[nodiscard]] const QString& selectedPresetName() const noexcept;
@@ -612,6 +854,14 @@ class SettingsAdapter : public QObject {
     void setHdrMode(int value);
     void setEncoderDevice(int value);
     void setNvencPreset(int value);
+    void setNvencBframes(int value);
+    void setNvencBRef(int value);
+    void setNvencLookaheadMode(int value);
+    void setNvencLookahead(bool value);
+    void setNvencLookaheadDepth(int value);
+    void setNvencSpatialAq(bool value);
+    void setNvencTemporalAq(bool value);
+    void setNvencMultipass(int value);
     void setQualityPreset(int value);
     void setCq(int value);
     void setRateControl(int value);
@@ -666,24 +916,24 @@ class SettingsAdapter : public QObject {
     void setMicRnnoiseEnabled(bool value);
     void setWebcamEnabled(bool value);
     void setWebcamDeviceId(const QString& value);
-    void setWebcamResolution(int value);
+    void setWebcamResolution(const QString& value);
     void setWebcamFrameRate(int value);
     void setWebcamMirror(bool value);
     void setWebcamOpacity(double value);
     void setChromaKeyEnabled(bool value);
-    void setChromaKeyColorMode(int value);
     void setChromaKeyTolerance(int value);
     void setChromaKeySoftness(int value);
     void setChromaKeySpill(int value);
     void setShowRecordingOverlay(bool value);
     void setShowDiagnosticsOverlay(bool value);
     void setShowNotifications(bool value);
+    void setAskAdminForDiagnostics(bool value);
     void setRecordingOverlayPreset(const QString& value);
     void setDiagnosticsOverlayPreset(const QString& value);
     void setShowQuickControls(bool value);
     void setMinimizeToTray(bool value);
     void setHideWindowFromCapture(bool value);
-    void setOpenEditorWhenFinished(bool value);
+    void setUiLanguage(const QString& value);
     void setAppearanceId(const QString& value);
     void setAccentId(const QString& value);
     void setDeveloperLogLevel(const QString& value);
@@ -697,6 +947,8 @@ class SettingsAdapter : public QObject {
     Q_INVOKABLE void renamePreset(const QString& name);
     Q_INVOKABLE void deletePreset();
     Q_INVOKABLE void resetChanges();
+    Q_INVOKABLE void clearMediaCaches();
+    void completeMediaCacheClear();
     // Paths arrive as file: URLs from QtQuick.Dialogs' native dialogs. The URL
     // -> path conversion stays in C++ so QML never assembles a filesystem path,
     // and the shipping Quick frontend never links Qt Widgets for a file dialog.
@@ -709,6 +961,8 @@ class SettingsAdapter : public QObject {
     Q_INVOKABLE void cancelHotkeyCapture();
     Q_INVOKABLE void commitHotkeyCapture(int key, int modifiers);
     Q_INVOKABLE void clearHotkey(int action);
+    // Drops a rejected attempt; the action keeps the binding it had.
+    Q_INVOKABLE void dismissHotkeyError();
     Q_INVOKABLE void resetHotkey(int action);
     Q_INVOKABLE void checkForUpdates();
     Q_INVOKABLE void runUpdatePrimaryAction();
@@ -720,6 +974,14 @@ class SettingsAdapter : public QObject {
     Q_INVOKABLE bool presetNameRejected(const QString& name, const QString& exclude_id) const;
 
   signals:
+    void visualDetailsRequested(exosnap::engine::VisualAddress target, exosnap::engine::SceneItemId item);
+    void visualRetryRequested(exosnap::ActionInvocation invocation, bool record);
+    // A runtime-only selection changed. An empty choice ends it and restores the saved one.
+    void visualSessionChoiceChanged(const QString& source, const QString& path, const QString& choice);
+    void activeVisualSceneEdited();
+    void clearMediaCachesRequested();
+    void mediaCachesCleared();
+    void recordingContextChanged();
     void configChanged();
     void optionsChanged();
     void appSettingsChanged();
@@ -728,6 +990,7 @@ class SettingsAdapter : public QObject {
     void microphoneDevicesChanged();
     void captureTargetChanged();
     void webcamDevicesChanged();
+    void webcamControlsChanged();
     void metersChanged();
     void updateStatusChanged();
     void presetsChanged();
@@ -759,6 +1022,14 @@ class SettingsAdapter : public QObject {
     void settingsFocusRequested(FocusTarget target);
 
   private:
+    // The mode capture gets for the configured webcam request on the selected
+    // camera; the request itself while that camera's formats are unknown.
+    [[nodiscard]] WebcamCaptureMode effectiveWebcamMode() const;
+    // The camera an unpinned selection captures from: the pinned id, else the
+    // first enumerated camera.
+    [[nodiscard]] QString resolvedWebcamDeviceId() const;
+    [[nodiscard]] const WebcamControlRange* selectedWebcamControlRange(int control) const;
+    void storeWebcamControl(const WebcamControlSetting& setting);
     // Re-runs shared reconciliation + sanitization over the live config, then
     // rebuilds the capability-gated option lists and derived presentation text.
     void applyConfigEdit();
@@ -782,9 +1053,48 @@ class SettingsAdapter : public QObject {
     [[nodiscard]] int rowGainDb(exosnap::engine::AudioSourceKind kind) const noexcept;
     void setRowSeparate(exosnap::engine::AudioSourceKind kind, bool separate);
 
+    uint64_t visual_edit_revision_ = 1;
+    void advanceVisualEditRevision() noexcept {
+        if (visual_edit_revision_ != 0)
+            ++visual_edit_revision_;
+    }
+    const CapabilityRegistry* visual_registry_ = nullptr;
+    // Session-only selections by source and setting path. Never persisted.
+    std::map<std::pair<engine::VisualSourceId, std::string>, std::string> session_choices_;
+    engine::VisualAddress webcam_address_, gamepad_address_;
+    engine::SceneItemId webcam_item_, gamepad_item_;
+    void commitWebcamEdit(const WebcamSettings& settings);
+    [[nodiscard]] std::optional<std::pair<engine::VisualSourceId, engine::SceneItemId>>
+    editableVisualTarget(const QString& source, const QString& item, const QString& edit_revision,
+                         bool record = false) const;
+    bool commitVisualScene(VisualSceneConfig scene, bool live = false, bool record = false);
+    const RecordingPresetConfig& visualConfig(bool record) const {
+        return record && active_config_ ? *active_config_ : config_;
+    }
+    QString visualEditToken(bool record) const {
+        return record ? QStringLiteral("record:") + QString::number(record_edit_revision_)
+                      : QString::number(visual_edit_revision_);
+    }
+    engine::VisualAddress record_gamepad_address_, record_webcam_address_;
+    engine::SceneItemId record_gamepad_item_, record_webcam_item_;
+    [[nodiscard]] std::pair<engine::VisualAddress, engine::SceneItemId> visualTarget(engine::VisualSourceId source,
+                                                                                     bool record) const;
+    [[nodiscard]] std::optional<VisualSceneConfig> restoreVisualItem(const QString& source,
+                                                                     const QString& edit_revision, bool record) const;
+    bool record_visual_editing_allowed_ = false;
+    uint64_t record_edit_revision_ = 1;
+    void advanceRecordEditRevision() noexcept {
+        if (record_edit_revision_ != 0)
+            ++record_edit_revision_;
+    }
     RecordingPresetConfig config_;
+    RecordingPresetConfig next_config_;
+    std::optional<RecordingPresetConfig> active_config_;
+    QString active_preset_name_;
+    bool editing_next_recording_ = false;
     bool active_ = false;
     PersistedAppSettings app_settings_;
+    QString startup_language_;
     // caps_ is the effective view for the selected encoder device; base_caps_
     // is the system-wide answer it is derived from. The device catalog is a
     // pure-data snapshot of the composition root's adapter scan.
@@ -820,6 +1130,10 @@ class SettingsAdapter : public QObject {
     QVariantList hdr_mode_options_;
     QVariantList encoder_device_options_;
     QVariantList nvenc_preset_options_;
+    capability::NvencTuningResolution nvenc_tuning_resolution_;
+    QVariantList nvenc_bframes_options_;
+    QVariantList nvenc_b_ref_options_;
+    QVariantList nvenc_multipass_options_;
     QString encoder_device_hint_;
     QVariantList quality_preset_options_;
     QVariantList rate_control_options_;
@@ -836,9 +1150,15 @@ class SettingsAdapter : public QObject {
     QVariantList opus_frame_duration_options_;
     QVariantList microphone_devices_;
     QVariantList webcam_devices_;
+    QString chroma_key_hex_error_;
+    QString default_output_device_name_;
+    QHash<QString, std::vector<WebcamFormat>> webcam_formats_;
+    QHash<QString, std::vector<WebcamControlRange>> webcam_control_ranges_;
+    QVariantList webcam_controls_;
+    QObject* webcam_preview_feed_ = nullptr;
+    std::optional<SourceStatus> webcam_source_status_;
     QVariantList webcam_resolution_options_;
     QVariantList webcam_frame_rate_options_;
-    QVariantList chroma_key_color_options_;
 
     bool bit_depth_relevant_ = false;
     bool chroma_relevant_ = false;
@@ -870,6 +1190,8 @@ class SettingsAdapter : public QObject {
     int capturing_hotkey_action_ = -1;
     int hotkey_error_action_ = -1;
     QString hotkey_error_text_;
+    QStringList hotkey_error_keys_;
+    QStringList hotkey_modifier_names_;
 
     QVariantList preset_options_;
     QString selected_preset_id_;
@@ -884,12 +1206,14 @@ class SettingsAdapter : public QObject {
     double app_meter_db_ = -std::numeric_limits<double>::infinity();
     double microphone_meter_db_ = -std::numeric_limits<double>::infinity();
 
+    exosnap::update::DistributionContext distribution_{};
     QString update_state_ = QStringLiteral("uptodate");
     QString update_status_text_;
     QString update_action_text_;
     QString update_available_version_;
     bool update_action_enabled_ = true;
     bool whats_new_available_ = false;
+    AudioRoutingAdapter* audio_routing_ = nullptr;
 };
 
 } // namespace exosnap::quick

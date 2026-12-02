@@ -22,7 +22,6 @@ pub struct Scope {
     pub requires_tests: bool,
     pub requires_full_tests: bool,
     pub test_filter: String,
-    pub requires_script_tests: bool,
     pub requires_static_analysis: bool,
     pub requires_rust: bool,
     pub escalation_reasons: Vec<String>,
@@ -51,7 +50,6 @@ impl Scope {
             scope.requires_qmllint = true;
             scope.requires_tests = true;
             scope.requires_full_tests = true;
-            scope.requires_script_tests = true;
             scope.requires_static_analysis = true;
             scope.requires_rust = true;
             scope.escalation_reasons =
@@ -75,6 +73,9 @@ impl Scope {
 
         for file in changed_files {
             let path = file.replace('\\', "/");
+            if path.starts_with("tools/") {
+                scope.requires_rust = true;
+            }
             let class = classify(&path);
             categories.insert(class.category());
             match class {
@@ -121,9 +122,9 @@ impl Scope {
                     scope.requires_tests = true;
                     test_filters.insert(QUICK_TEST_FILTER);
                 }
-                Class::Scripts => scope.requires_script_tests = true,
                 Class::Workflow | Class::Docs | Class::Data => {}
                 Class::Other => {
+                    scope.requires_rust = true;
                     scope.requires_configure = true;
                     scope.requires_build = true;
                     scope.requires_tests = true;
@@ -174,7 +175,6 @@ enum Class {
     Header,
     Cpp,
     Qml,
-    Scripts,
     Workflow,
     Docs,
     Data,
@@ -189,7 +189,6 @@ impl Class {
             Class::Header => "header",
             Class::Cpp => "cpp",
             Class::Qml => "qml",
-            Class::Scripts => "scripts",
             Class::Workflow => "workflow",
             Class::Docs => "docs",
             Class::Data => "data",
@@ -202,7 +201,7 @@ fn classify(path: &str) -> Class {
     static RULES: LazyLock<Vec<(Regex, Class)>> = LazyLock::new(|| {
         [
             (
-                r"(?i)^tools/(Cargo\.(toml|lock)|(exo-verify|exo-dev)/(Cargo\.toml|.+\.(rs|toml|json|md)))$|(?i)^\.cargo/config\.toml$",
+                r"(?i)^tools/.*\.(rs|toml|json|md|lock)$|^\.cargo/|(^|/)(Cargo\.(toml|lock)|rust-toolchain(\..*)?|rustfmt\.toml|\.rustfmt\.toml|clippy\.toml|\.clippy\.toml)$|^\.github/|^\.githooks/",
                 Class::Rust,
             ),
             (
@@ -212,7 +211,6 @@ fn classify(path: &str) -> Class {
             (r"(?i)\.(h|hpp|hxx|inl)$", Class::Header),
             (r"(?i)\.(cpp|cc|cxx)$", Class::Cpp),
             (r"(?i)\.(qml|mjs)$", Class::Qml),
-            (r"(?i)^scripts/", Class::Scripts),
             (
                 r"(?i)^\.github/|(?i)^\.githooks/|(?i)^\.gitattributes$|(?i)^\.gitignore$|(?i)^\.qt-version$",
                 Class::Workflow,
@@ -221,7 +219,8 @@ fn classify(path: &str) -> Class {
                 r"(?i)^docs/|(?i)^\.workspace/|(?i)^(README|AGENTS|CLAUDE|PRIVACY|CHANGELOG|LICENSE)",
                 Class::Docs,
             ),
-            (r"(?i)\.(md|txt|png|svg|ico|json|toml|ya?ml|rc)$", Class::Data),
+            (r"(?i)^app/i18n/[^/]+\.ts$", Class::Data),
+            (r"(?i)\.(md|png|svg|ico|rc)$", Class::Data),
         ]
         .into_iter()
         .map(|(pattern, class)| (Regex::new(pattern).expect("scope rule"), class))
@@ -304,16 +303,10 @@ mod tests {
     }
 
     #[test]
-    fn a_script_change_runs_the_script_tests_and_nothing_heavier() {
-        let s = scope(&["scripts/tests/vm-recipe.tests.ps1"]);
-        assert!(s.requires_script_tests);
-        assert!(!s.requires_build);
-    }
-
-    #[test]
     fn a_rust_tooling_change_runs_the_rust_gate_without_building_the_product() {
         let s = scope(&[
             "tools/exo-verify/src/scenarios/audio.rs",
+            "tools/exo-guest/src/provision.rs",
             "tools/exo-dev/src/plan.rs",
             "tools/exo-dev/Cargo.toml",
             "tools/Cargo.toml",
@@ -329,6 +322,34 @@ mod tests {
     fn an_undetermined_change_set_verifies_everything_including_rust() {
         let s = scope(&[]);
         assert!(s.requires_build && s.requires_full_tests && s.requires_rust);
+    }
+
+    #[test]
+    fn qt_translation_catalogues_are_native_data_not_rust_inputs() {
+        let catalogue = scope(&["app/i18n/exosnap_de.ts"]);
+        assert!(!catalogue.requires_rust);
+        assert_eq!(catalogue.categories, ["data"]);
+        assert!(scope(&["unknown.ts"]).requires_rust);
+        assert!(scope(&["tools/tool.ts"]).requires_rust);
+    }
+
+    #[test]
+    fn unknown_and_shared_rust_configuration_cannot_skip_rust() {
+        for file in [
+            "mystery.zzz",
+            "Cargo.toml",
+            "Cargo.lock",
+            "rust-toolchain.toml",
+            ".cargo/config",
+            ".cargo/extra.toml",
+            "tools/new-tool/build.rs",
+            "tools/new-tool/config.json",
+            "config.toml",
+            "unknown.json",
+            "unknown.yml",
+        ] {
+            assert!(scope(&[file]).requires_rust, "{file} must run Rust");
+        }
     }
 
     #[test]

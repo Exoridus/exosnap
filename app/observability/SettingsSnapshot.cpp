@@ -1,5 +1,6 @@
 #include "observability/SettingsSnapshot.h"
 
+#include "models/VisualSceneEdits.h"
 #include "observability/ObservabilityJson.h"
 #include "observability/ProtocolNames.h"
 
@@ -105,6 +106,21 @@ QJsonObject VideoConfigJson(const RecordingPresetConfig& config) {
     json.insert(QStringLiteral("framePacing"), FramePacingName(video.frame_pacing));
 
     json.insert(QStringLiteral("encoderPreset"), EncoderPresetName(out.nvenc_preset));
+    const auto& tuning = out.nvenc_tuning;
+    QJsonObject nvenc;
+    nvenc.insert(QStringLiteral("bframes"), static_cast<double>(tuning.bframes));
+    nvenc.insert(QStringLiteral("bRefMode"), tuning.b_ref_mode == exosnap::engine::NvencBRefMode::Each     ? "each"
+                                             : tuning.b_ref_mode == exosnap::engine::NvencBRefMode::Middle ? "middle"
+                                                                                                           : "off");
+    nvenc.insert(QStringLiteral("lookahead"), tuning.lookahead);
+    nvenc.insert(QStringLiteral("lookaheadDepth"), static_cast<double>(tuning.lookahead_depth));
+    nvenc.insert(QStringLiteral("spatialAQ"), tuning.spatial_aq);
+    nvenc.insert(QStringLiteral("temporalAQ"), tuning.temporal_aq);
+    nvenc.insert(QStringLiteral("multipass"),
+                 tuning.multipass == exosnap::engine::NvencMultipass::QuarterResolution ? "quarter"
+                 : tuning.multipass == exosnap::engine::NvencMultipass::FullResolution  ? "full"
+                                                                                        : "single");
+    json.insert(QStringLiteral("nvencTuning"), nvenc);
     json.insert(QStringLiteral("rateControl"), RateControlName(video.rate_control));
     json.insert(QStringLiteral("cq"), static_cast<double>(video.cq));
     json.insert(QStringLiteral("bitrateKbps"), static_cast<double>(video.bitrate_kbps));
@@ -198,6 +214,7 @@ QJsonObject OutputConfigJson(const OutputSettingsModel& out) {
 QJsonObject WebcamConfigJson(const WebcamSettings& webcam) {
     QJsonObject json;
     json.insert(QStringLiteral("enabled"), webcam.enabled);
+    json.insert(QStringLiteral("outputVisible"), webcam.output_visible);
     json.insert(QStringLiteral("mirror"), webcam.mirror);
     json.insert(QStringLiteral("width"), webcam.width);
     json.insert(QStringLiteral("height"), webcam.height);
@@ -232,7 +249,6 @@ QJsonObject AppSettingsJson(const PersistedAppSettings& app) {
     json.insert(QStringLiteral("minimizeToTray"), app.minimize_to_tray);
     json.insert(QStringLiteral("hideWindowFromCapture"), app.hide_window_from_capture);
     json.insert(QStringLiteral("showNotifications"), app.show_notifications);
-    json.insert(QStringLiteral("openEditorWhenFinished"), app.open_editor_when_finished);
     json.insert(QStringLiteral("checkUpdatesOnStart"), app.check_updates_on_start);
     json.insert(QStringLiteral("updateChannel"), app.update_channel);
     json.insert(QStringLiteral("developerLogLevel"), app.developer_log_level);
@@ -340,6 +356,7 @@ QJsonObject RunningJson(const exosnap::engine::EncoderInitInfo& init, bool live)
     if (!init.valid)
         return json;
     json.insert(QStringLiteral("videoCodec"), ui::videoCodecLabel(init.codec));
+    json.insert(QStringLiteral("backendId"), QString::fromUtf8(init.backend_id));
     json.insert(QStringLiteral("encoderPreset"),
                 QString::fromUtf8(init.backend_preset.data(), static_cast<qsizetype>(init.backend_preset.size())));
     json.insert(QStringLiteral("rateControl"), RateControlName(init.rc_mode));
@@ -348,6 +365,10 @@ QJsonObject RunningJson(const exosnap::engine::EncoderInitInfo& init, bool live)
     json.insert(QStringLiteral("maxBitrateKbps"), static_cast<double>(init.max_bitrate_kbps));
     json.insert(QStringLiteral("gopLength"), static_cast<double>(init.gop_length));
     json.insert(QStringLiteral("bframes"), static_cast<double>(init.bframes));
+    json.insert(QStringLiteral("backendBRefMode"), QString::fromUtf8(init.backend_b_ref_mode));
+    json.insert(QStringLiteral("backendMultipass"), QString::fromUtf8(init.backend_multipass));
+    json.insert(QStringLiteral("inputSlots"), static_cast<double>(init.input_slots));
+    json.insert(QStringLiteral("outputDepth"), static_cast<double>(init.output_depth));
     json.insert(QStringLiteral("lookaheadFrames"), static_cast<double>(init.lookahead_frames));
     json.insert(QStringLiteral("temporalAQ"), init.temporal_aq);
     json.insert(QStringLiteral("spatialAQ"), init.spatial_aq);
@@ -366,7 +387,41 @@ QJsonObject RecordingConfigToJson(const RecordingPresetConfig& config) {
     json.insert(QStringLiteral("audio"), AudioConfigJson(config.audio));
     json.insert(QStringLiteral("split"), SplitConfigJson(config.output.split));
     json.insert(QStringLiteral("output"), OutputConfigJson(config.output));
-    json.insert(QStringLiteral("webcam"), WebcamConfigJson(config.webcam));
+    QJsonValue webcam;
+    QJsonArray sources;
+    for (const auto& source : config.visual_scene.sources) {
+        sources.append(QJsonObject{{QStringLiteral("sourceId"), QString::fromStdString(engine::ToUuid(source.id))},
+                                   {QStringLiteral("typeId"), QString::fromStdString(source.type_id)},
+                                   {QStringLiteral("settingsVersion"), static_cast<int>(source.settings_version)},
+                                   {QStringLiteral("enabled"), source.enabled}});
+        if (!webcam.isNull() || source.type_id != "org.exosnap.webcam/camera")
+            continue;
+        for (const auto& item : config.visual_scene.items) {
+            if (item.source != source.id)
+                continue;
+            const auto projected = ProjectSceneWebcam(config.visual_scene, source.id, item.id);
+            if (projected.succeeded())
+                webcam = WebcamConfigJson(*projected.value());
+            break;
+        }
+    }
+    QJsonArray items;
+    for (const auto& item : config.visual_scene.items) {
+        const auto& placement = item.properties.placement;
+        items.append(QJsonObject{{QStringLiteral("itemId"), QString::fromStdString(engine::ToUuid(item.id))},
+                                 {QStringLiteral("sourceId"), QString::fromStdString(engine::ToUuid(item.source))},
+                                 {QStringLiteral("x"), placement.x},
+                                 {QStringLiteral("y"), placement.y},
+                                 {QStringLiteral("width"), placement.w},
+                                 {QStringLiteral("height"), placement.h},
+                                 {QStringLiteral("mirror"), placement.mirror},
+                                 {QStringLiteral("opacity"), item.properties.opacity},
+                                 {QStringLiteral("outputVisible"), item.properties.output_visible}});
+    }
+    json.insert(QStringLiteral("visual"), QJsonObject{{QStringLiteral("sources"), sources},
+                                                      {QStringLiteral("items"), items},
+                                                      {QStringLiteral("readOnly"), config.visual_read_only}});
+    json.insert(QStringLiteral("webcam"), webcam);
     json.insert(QStringLiteral("countdownSeconds"), config.countdown_seconds);
     return json;
 }

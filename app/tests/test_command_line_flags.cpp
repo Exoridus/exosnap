@@ -55,10 +55,18 @@ TEST(CommandLineFlags, RealAutoRecordInvocationIsAccepted) {
 // skips the other's options, which is exactly why the check has to know both.
 TEST(CommandLineFlags, CombinedAutoRecordAndAutoEditIsAccepted) {
     QString error;
+    EXPECT_TRUE(
+        ValidateCommandLine(Cmd({"--auto-record", "--target", "monitor", "--duration", "8", "--audio-rows", "sys",
+                                 "--auto-edit", "--auto-edit-media", "clip.mkv", "--auto-edit-add-media", "second.mkv",
+                                 "--auto-edit-report", "report.json", "--auto-edit-trim", "0.1,0.9"}),
+                            &error))
+        << error.toStdString();
+}
+
+TEST(CommandLineFlags, IsolatedEditorQualificationIsAccepted) {
+    QString error;
     EXPECT_TRUE(ValidateCommandLine(
-        Cmd({"--auto-record", "--target", "monitor", "--duration", "8", "--audio-rows", "sys", "--auto-edit",
-             "--auto-edit-media", "clip.mkv", "--auto-edit-report", "report.json", "--auto-edit-trim", "0.1,0.9"}),
-        &error))
+        Cmd({"--auto-edit-qualify", "--auto-edit-media", "clip.mkv", "--auto-edit-report", "report.json"}), &error))
         << error.toStdString();
 }
 
@@ -69,14 +77,24 @@ TEST(CommandLineFlags, HarnessAndServiceInvocationsAreAccepted) {
                                     &error))
         << error.toStdString();
     EXPECT_TRUE(ValidateCommandLine(Cmd({"--live-verify-control", "run-12345678"}), &error)) << error.toStdString();
-    EXPECT_TRUE(ValidateCommandLine(Cmd({"--verify-update-reinstall", "--relaunch-page", "settings",
-                                         "--reenable-present-diag", "--update-base-url", "https://example.invalid/f"}),
-                                    &error))
+    EXPECT_TRUE(ValidateCommandLine(
+        Cmd({"--verify-update-reinstall", "--update-base-url", "https://example.invalid/f"}), &error))
         << error.toStdString();
+}
+
+TEST(CommandLineFlags, PreviousElevationFlagsDoNotArmDiagnostics) {
+    QString error;
+    EXPECT_FALSE(ValidateCommandLine(Cmd({"--reenable-present-diag"}), &error));
+    EXPECT_FALSE(ValidateCommandLine(Cmd({"--relaunch-page", "Settings"}), &error));
 }
 
 // Qt's own options are single-dash and consumed by QGuiApplication. Rejecting
 // them here would break every offscreen test run.
+TEST(CommandLineFlags, CollapsedVisualCaptureIsAccepted) {
+    QString error;
+    EXPECT_TRUE(ValidateCommandLine(Cmd({"--visual-test", "shot.png", "--visual-collapse-all"}), &error))
+        << error.toStdString();
+}
 TEST(CommandLineFlags, QtSingleDashOptionsArePassedThrough) {
     QString error;
     EXPECT_TRUE(

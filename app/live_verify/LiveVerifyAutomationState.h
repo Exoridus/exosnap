@@ -1,4 +1,5 @@
 #pragma once
+#include <update/update_types.h>
 
 // LiveVerifyAutomationState.h -- the product state the control channel is
 // allowed to observe, as one flat value type.
@@ -27,6 +28,7 @@ namespace exosnap::live_verify {
 // enumerator order of a C++ enum nobody thought of as public.
 namespace page_name {
 inline constexpr const char* kRecord = "record";
+inline constexpr const char* kEdit = "edit";
 inline constexpr const char* kSettings = "settings";
 inline constexpr const char* kDiagnostics = "diagnostics";
 // Legacy spelling. Accepted as an input alias for "diagnostics + logs"
@@ -73,6 +75,7 @@ struct AutomationState {
     bool can_pause = false;
     bool can_resume = false;
     bool can_split = false;
+    bool can_request_clip = false;
     bool can_capture_frame = false;
     bool can_select_source = false;
 
@@ -82,6 +85,11 @@ struct AutomationState {
     // precondition reads -- and a precondition that string-compared a state name
     // would be a second spelling of the state machine.
     bool countdown_active = false;
+
+    bool review_active = false;
+    bool review_can_play = false;
+    bool review_can_seek = false;
+    bool review_can_edit = false;
 
     // --- Edit ----------------------------------------------------------------
     // QCR-001: an open session is state of the Record destination, so "open" and
@@ -100,6 +108,44 @@ struct AutomationState {
     // is the state a client waits on.
     QString edit_export_state = QStringLiteral("idle");
     bool can_export = false;
+
+    // --- Edit workspace -------------------------------------------------------
+    // The timeline model's own revision. It advances on every accepted edit,
+    // import, undo and redo, and on nothing else; a timeline command's
+    // `expectedRevision` is compared against it.
+    quint64 edit_workspace_revision = 0;
+    int edit_media_count = 0;
+    int edit_clip_count = 0;
+    int edit_track_count = 0;
+    // Selection is not part of the model revision, so it is carried here to
+    // move the state revision on its own. 0 means nothing of that kind is
+    // selected; a transition is named by its outgoing clip, as the surface does.
+    quint64 edit_selected_clip = 0;
+    quint64 edit_selected_transition = 0;
+    quint64 edit_selected_spacer = 0;
+    bool edit_gap_selected = false;
+    bool edit_can_undo = false;
+    bool edit_can_redo = false;
+    bool edit_import_pending = false;
+    // The refusal text the timeline header shows, verbatim. Empty when the last
+    // edit was accepted.
+    QString edit_workspace_error;
+    bool edit_snapping = true;
+    bool edit_ripple = false;
+    bool edit_auto_crossfade = true;
+    bool edit_linked_selection = true;
+    // Monitoring: how many source audio tracks Details offers, and whether
+    // playback waits for the user to confirm a selection.
+    int edit_monitoring_track_count = 0;
+    bool edit_monitoring_confirmation_required = false;
+    // The side panels, as the page laid them out: "closed" | "open" |
+    // "pinned". canPin is the page's own width rule.
+    QString edit_media_panel = QStringLiteral("closed");
+    QString edit_details_panel = QStringLiteral("closed");
+    bool edit_media_panel_can_pin = false;
+    bool edit_details_panel_can_pin = false;
+    // "history" | "media" | "transitions".
+    QString edit_source_tab = QStringLiteral("history");
 
     // --- Shell surfaces ------------------------------------------------------
     bool notification_hub_open = false;
@@ -130,10 +176,11 @@ struct AutomationState {
 
     // --- Update --------------------------------------------------------------
     // The update card's own state string, verbatim: "unchecked" | "checking" |
-    // "uptodate" | "available" | "scoop" | "updater-running" | "pending" |
+    // "uptodate" | "available" | "managed" | "updater-running" | "pending" |
     // "verify-reinstall" | "error". Deliberately the SAME vocabulary the product
     // uses rather than a parallel enum -- a second spelling of the same fact is
     // a second thing that can be wrong, and this one is what the user sees.
+    exosnap::update::DistributionContext update_distribution;
     QString update_state;
     QString update_channel;
     // The running build's full version, and the offered release tag verbatim
@@ -149,7 +196,7 @@ struct AutomationState {
     // command cannot disagree.
     bool update_action_enabled = false;
     // Why an update action is refused, in product vocabulary: "" (nothing in the
-    // way) | "recording" | "finalizing" | "scoop" | "updaterRunning" |
+    // way) | "recording" | "finalizing" | "managed" | "updaterRunning" |
     // "restartPending". Not a message -- a runner branches on this.
     QString update_blocker;
 

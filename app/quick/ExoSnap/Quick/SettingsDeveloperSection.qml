@@ -10,8 +10,24 @@ ExoCard {
     title: qsTr("Support & diagnostics")
 
     ExoSettingRow {
+        label: qsTr("Administrator rights for in-depth diagnostics")
+        stacked: root.stacked
+        Layout.fillWidth: true
+
+        ExoSelect {
+            options: [
+                { value: false, label: qsTr("Without administrator rights"), selectable: true },
+                { value: true, label: qsTr("Ask when enabled"), selectable: true }
+            ]
+            value: root.settings.askAdminForDiagnostics
+            Layout.fillWidth: true
+            Accessible.name: qsTr("Administrator rights for in-depth diagnostics")
+            onValueActivated: value => root.settings.askAdminForDiagnostics = value === true
+        }
+    }
+
+    ExoSettingRow {
         label: qsTr("Log level")
-        hint: qsTr("Narrows what is recorded in the application log")
         stacked: root.stacked
         Layout.fillWidth: true
 
@@ -26,7 +42,7 @@ ExoCard {
 
     ExoSettingRow {
         label: qsTr("Crash reports")
-        hint: qsTr("Privacy-scrubbed, never sent without consent")
+        hint: qsTr("Sent only with your consent")
         stacked: root.stacked
         Layout.fillWidth: true
 
@@ -44,7 +60,6 @@ ExoCard {
     // a stray link under the form rather than as part of it.
     ExoSettingRow {
         label: qsTr("Diagnostics")
-        hint: qsTr("Inspect capture and system health")
         stacked: root.stacked
         Layout.fillWidth: true
 
@@ -54,5 +69,11 @@ ExoCard {
             Layout.alignment: Qt.AlignRight
             onClicked: root.settings.openDiagnostics()
         }
+    }
+
+    SettingsStorageSection {
+        settings: root.settings
+        stacked: root.stacked
+        Layout.fillWidth: true
     }
 }

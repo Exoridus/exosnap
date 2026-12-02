@@ -52,8 +52,8 @@ endif()
 # PLUGIN, which needs Qt6Svg.dll at runtime without the executable importing a
 # single symbol from it. Dropping the component would still build and still run
 # here, and would ship a package whose logo silently fails to load.
-find_package(Qt6 6.11 QUIET COMPONENTS
-    Core Gui Widgets Svg Qml Quick QuickControls2 QuickDialogs2 QuickTest Test LabsPlatform)
+find_package(Qt6 6.12 QUIET COMPONENTS
+    Core Gui Widgets Svg Xml Qml Quick QuickControls2 QuickDialogs2 QuickTest Test LabsPlatform)
 
 # A stand-in `exosnap` custom target is created on the deliberate opt-out path
 # below, so add_subdirectory(app) always leaves a target named `exosnap`
@@ -69,16 +69,16 @@ find_package(Qt6 6.11 QUIET COMPONENTS
 # and even the updater compile, ctest passes, and the compile database contains no
 # app translation unit at all — so a clang-tidy pass over "the changes" analyses
 # nothing and reports clean. That is exactly how this branch's own gate lied once,
-# against a stale cache pinning Qt 6.9 that the new 6.11 minimum then rejected.
+# against a stale cache pinning Qt 6.9 that the new 6.12 minimum then rejected.
 #
 # Not building the app is a legitimate configuration (headless CI, a contributor
 # without Qt), so it stays available -- it just has to be ASKED for, with
 # -DEXOSNAP_BUILD_APP=OFF, instead of being inferred from a failed probe.
 if(EXOSNAP_BUILD_APP AND NOT Qt6_FOUND)
     message(FATAL_ERROR
-        "Qt 6.11 or newer with the Qml/Quick/QuickControls2/QuickDialogs2/QuickTest/Svg/LabsPlatform "
+        "Qt 6.12 or newer with the Qml/Quick/QuickControls2/QuickDialogs2/QuickTest/Svg/LabsPlatform "
         "components was not found, and EXOSNAP_BUILD_APP is ON.\n"
-        "  Install Qt 6.11+ and point CMAKE_PREFIX_PATH or Qt6_DIR at it, or configure "
+        "  Install Qt 6.12+ and point CMAKE_PREFIX_PATH or Qt6_DIR at it, or configure "
         "with -DEXOSNAP_BUILD_APP=OFF to build the engine, tools and tests without the "
         "application. Silently skipping it is not an option: the build would go green "
         "without the binary this project exists to ship.")
@@ -92,7 +92,7 @@ if(NOT EXOSNAP_BUILD_APP)
     return()
 endif()
 
-qt_standard_project_setup(REQUIRES 6.11)
+qt_standard_project_setup(REQUIRES 6.12)
 
 # Re-stated as REQUIRED so a partially-satisfied probe above turns into a hard
 # configure error here rather than a link failure later. Test is not used
@@ -100,7 +100,7 @@ qt_standard_project_setup(REQUIRES 6.11)
 # cmake/exosnap_testing.cmake can only copy a module whose imported target
 # actually exists. Without it a QuickTest binary builds and then fails to START
 # with 0xC0000135.
-find_package(Qt6 6.11 REQUIRED COMPONENTS Qml Quick QuickControls2 QuickDialogs2 QuickTest Test LabsPlatform)
+find_package(Qt6 6.12 REQUIRED COMPONENTS Qml Quick QuickControls2 QuickDialogs2 QuickTest Test LabsPlatform)
 
 # Qt test executables need Qt DLLs on PATH during gtest_discover_tests (POST_BUILD)
 # and during CTest execution. Add Qt's bin directory to the environment so both work.
@@ -185,6 +185,24 @@ if(WIN32)
         "${CMAKE_CURRENT_BINARY_DIR}/exosnap_version.rc"
         @ONLY
     )
+
+    add_executable(exosnap_launcher WIN32
+        bootstrap/PortableLauncher.cpp
+        exosnap_launcher.rc
+        "${CMAKE_CURRENT_BINARY_DIR}/exosnap_version.rc"
+    )
+    target_include_directories(exosnap_launcher PRIVATE "${PROJECT_SOURCE_DIR}/libs/update/include")
+    target_link_libraries(exosnap_launcher PRIVATE exosnap::warnings user32)
+    target_link_options(exosnap_launcher PRIVATE /DEPENDENTLOADFLAG:0x800)
+    set_target_properties(exosnap_launcher PROPERTIES
+        AUTOMOC OFF
+        AUTOUIC OFF
+        AUTORCC OFF
+        OUTPUT_NAME "ExoSnap"
+        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/launcher/$<CONFIG>"
+        MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>"
+    )
+    install(TARGETS exosnap_launcher RUNTIME DESTINATION .)
 endif()
 
 function(exosnap_add_app_test_support NAME)
@@ -216,7 +234,7 @@ exosnap_add_app_test_support(exosnap_live_verify
     live_verify/LiveVerifyDispatcher.cpp
     live_verify/LiveVerifyOptions.cpp
 )
-target_link_libraries(exosnap_live_verify PUBLIC Qt6::Core exosnap::control)
+target_link_libraries(exosnap_live_verify PUBLIC Qt6::Core exosnap::control exosnap::update)
 
 # Observability serialization boundary (Wave C). Pure translation from the typed
 # owners -- RecordingDiagnosticsSnapshot, DiagnosticChecklist, RecordingPresetConfig,
@@ -237,15 +255,26 @@ exosnap_add_app_test_support(exosnap_observability
     observability/WindowIdentity.cpp
 )
 
+exosnap_add_app_test_support(exosnap_visual_config
+    extensions/CapabilityRegistry.cpp
+    extensions/VisualSettings.cpp
+    extensions/VisualPresetMigration.cpp
+    extensions/BuiltinVisualSettings.cpp
+    models/VisualSceneConfig.cpp
+    models/VisualSceneEdits.cpp
+)
+target_link_libraries(exosnap_visual_config PUBLIC Qt6::Core tomlplusplus::tomlplusplus exosnap_engine)
+
 exosnap_add_app_test_support(exosnap_output_model_test_support
     models/FilenameBuilder.cpp
     models/OutputPathPolicy.cpp
     models/OutputPathValidator.cpp
     models/OutputSettingsModel.cpp
     models/RecordingPreset.cpp
+    models/AudioRoutingMigration.cpp
 )
 target_link_libraries(exosnap_output_model_test_support PUBLIC
-    Qt6::Core Qt6::Gui exosnap_capability exosnap_engine ole32.lib shell32.lib
+    Qt6::Core Qt6::Gui exosnap_capability exosnap_engine exosnap_visual_config ole32.lib shell32.lib
 )
 
 # Linked after both, because the serializers read the models (SplitDurationMs,
@@ -256,6 +285,7 @@ target_link_libraries(exosnap_observability PUBLIC
 )
 
 exosnap_add_app_test_support(exosnap_record_viewmodel_test_support
+    models/HiddenCaptureTargets.cpp
     models/CaptureTargetPresentation.cpp
     services/DisplayNumbering.cpp
     viewmodels/RecordViewModel.cpp
@@ -336,14 +366,79 @@ target_include_directories(recording_history_store_tests PRIVATE ${CMAKE_CURRENT
 target_link_libraries(recording_history_store_tests PRIVATE ole32.lib shell32.lib)
 
 exosnap_add_gtest(
+    NAME extensions_contract_tests
+    TEST_PREFIX extensions.contracts.
+    SOURCES
+        tests/test_visual_registry.cpp
+        tests/test_visual_settings.cpp
+        tests/test_visual_preset_migration.cpp
+        extensions/CapabilityRegistry.cpp
+        extensions/VisualSettings.cpp
+        extensions/VisualPresetMigration.cpp
+        models/VisualSceneConfig.cpp
+        ${PROJECT_SOURCE_DIR}/libs/engine/src/recording_media_types.cpp
+    LIBRARIES tomlplusplus::tomlplusplus
+)
+target_include_directories(extensions_contract_tests PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}
+    ${PROJECT_SOURCE_DIR}/libs/engine/include
+)
+
+exosnap_add_gtest(
+    NAME visual_provider_tests
+    TEST_PREFIX visual.providers.
+    SOURCES
+        tests/test_visual_webcam_source.cpp
+        tests/test_visual_gamepad_source.cpp
+        tests/test_builtin_visual_settings.cpp
+        tests/test_visual_scene_edits.cpp
+        extensions/GamepadModule.cpp
+        extensions/BuiltinVisualSettings.cpp
+        extensions/WebcamModule.cpp
+        extensions/CapabilityRegistry.cpp
+        extensions/VisualSettings.cpp
+    LIBRARIES tomlplusplus::tomlplusplus Qt6::Core
+)
+target_link_libraries(visual_provider_tests PRIVATE exosnap_visual_config)
+target_include_directories(visual_provider_tests PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}
+    ${PROJECT_SOURCE_DIR}/libs/engine/include
+)
+
+exosnap_add_gtest(
+    NAME visual_manager_tests
+    TEST_PREFIX visual.manager.
+    SOURCES
+        tests/test_visual_source_manager.cpp
+        extensions/VisualSourceManager.cpp
+        extensions/CapabilityRegistry.cpp
+        extensions/VisualSettings.cpp
+        models/VisualSceneConfig.cpp
+        ${PROJECT_SOURCE_DIR}/libs/engine/src/visual_scene_runtime.cpp
+        ${PROJECT_SOURCE_DIR}/libs/engine/src/visual_gpu_lane.cpp
+        ${PROJECT_SOURCE_DIR}/libs/engine/src/preview_shared_texture.cpp
+        ${PROJECT_SOURCE_DIR}/libs/engine/src/gamepad_frame_sampler.cpp
+    LIBRARIES tomlplusplus::tomlplusplus exosnap_gamepad
+)
+target_include_directories(visual_manager_tests PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}
+    ${PROJECT_SOURCE_DIR}/libs/engine/include
+    ${PROJECT_SOURCE_DIR}/libs/engine/src
+)
+target_compile_definitions(visual_manager_tests PRIVATE NOMINMAX)
+target_link_libraries(visual_manager_tests PRIVATE d3d11.lib dxgi.lib runtimeobject.lib)
+
+exosnap_add_gtest(
     NAME recording_preset_tests
     TEST_PREFIX preset.
     SOURCES
         tests/test_recording_preset.cpp
         models/RecordingPreset.cpp
+        models/AudioRoutingMigration.cpp
         models/OutputSettingsModel.cpp
     LIBRARIES exosnap_capability exosnap_engine
 )
+target_link_libraries(recording_preset_tests PRIVATE exosnap_visual_config)
 target_include_directories(recording_preset_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(recording_preset_tests PRIVATE ole32.lib shell32.lib)
 
@@ -414,9 +509,11 @@ exosnap_add_gtest(
     SOURCES
         tests/test_video_rate_control.cpp
         models/RecordingPreset.cpp
+        models/AudioRoutingMigration.cpp
         models/OutputSettingsModel.cpp
     LIBRARIES exosnap_capability exosnap_engine
 )
+target_link_libraries(video_rate_control_tests PRIVATE exosnap_visual_config)
 target_include_directories(video_rate_control_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(video_rate_control_tests PRIVATE ole32.lib shell32.lib)
 
@@ -428,9 +525,11 @@ exosnap_add_gtest(
         tests/test_audio_encoding_preset.cpp
         settings/RecordingPresetStore.cpp
         models/RecordingPreset.cpp
+        models/AudioRoutingMigration.cpp
         models/OutputSettingsModel.cpp
     LIBRARIES exosnap_capability exosnap_engine Qt6::Core
 )
+target_link_libraries(audio_encoding_preset_tests PRIVATE exosnap_visual_config)
 target_include_directories(audio_encoding_preset_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(audio_encoding_preset_tests PRIVATE ole32.lib shell32.lib tomlplusplus::tomlplusplus)
 
@@ -604,6 +703,9 @@ exosnap_add_gtest(
     SOURCES
         tests/test_output_settings.cpp
         services/RecordingCoordinator.cpp
+        services/RecordingCoordinatorClips.cpp
+        services/RecordingClipJobs.cpp
+        services/RecordingArtifactRegistry.cpp
         services/RecordingAdmission.cpp
         services/AtomicFileOps.cpp
         models/CaptureTargetPresentation.cpp
@@ -617,7 +719,7 @@ exosnap_add_gtest(
 )
 target_include_directories(output_settings_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 # mfreadwrite.lib removed (MF/SinkWriter path deleted).
-target_link_libraries(output_settings_tests PRIVATE mfplat.lib mf.lib mfuuid.lib ole32.lib)
+target_link_libraries(output_settings_tests PRIVATE tomlplusplus::tomlplusplus mfplat.lib mf.lib mfuuid.lib ole32.lib)
 set_target_properties(output_settings_tests PROPERTIES AUTOMOC ON)
 
 # Observability: the serialization boundary's honesty contract. Fixture-driven,
@@ -686,6 +788,14 @@ exosnap_add_gtest(
 )
 target_include_directories(auto_record_harness_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 
+exosnap_add_gtest(
+    NAME benchmark_effective_config_tests
+    TEST_PREFIX auto_record.
+    SOURCES tests/test_benchmark_effective_config.cpp
+            benchmark/BenchmarkEffectiveConfig.cpp
+    LIBRARIES exosnap_engine Qt6::Core
+)
+target_include_directories(benchmark_effective_config_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 # The registry of every long option this binary understands. Five parsers read
 # argv and each skips what it does not own, so an unregistered option used to be
 # skipped by all of them -- a harness run that succeeded without doing its job.
@@ -706,7 +816,12 @@ exosnap_add_gtest(
     TEST_PREFIX admission.
     SOURCES
         tests/test_recording_admission.cpp
+        quick/ExoSnap/Quick/RecordingClipAdapter.cpp
+        quick/ExoSnap/Quick/RecordingClipAdapter.h
         services/RecordingCoordinator.cpp
+        services/RecordingCoordinatorClips.cpp
+        services/RecordingClipJobs.cpp
+        services/RecordingArtifactRegistry.cpp
         services/RecordingAdmission.cpp
         services/AtomicFileOps.cpp
         models/CaptureTargetPresentation.cpp
@@ -716,10 +831,10 @@ exosnap_add_gtest(
         exosnap_output_model_test_support
         exosnap_device_service_test_support
         exosnap_diagnostics_test_support
-        Qt6::Core Qt6::Gui exosnap_capability exosnap_engine
+        Qt6::Core Qt6::Gui Qt6::Qml exosnap_capability exosnap_engine
 )
 target_include_directories(recording_admission_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
-target_link_libraries(recording_admission_tests PRIVATE mfplat.lib mf.lib mfuuid.lib ole32.lib user32.lib)
+target_link_libraries(recording_admission_tests PRIVATE tomlplusplus::tomlplusplus mfplat.lib mf.lib mfuuid.lib ole32.lib user32.lib)
 set_target_properties(recording_admission_tests PROPERTIES AUTOMOC ON)
 
 # The session-ledger to session-report handoff: the report is gathered on the
@@ -731,6 +846,9 @@ exosnap_add_gtest(
     SOURCES
         tests/test_session_report_handoff.cpp
         services/RecordingCoordinator.cpp
+        services/RecordingCoordinatorClips.cpp
+        services/RecordingClipJobs.cpp
+        services/RecordingArtifactRegistry.cpp
         services/RecordingAdmission.cpp
         services/AtomicFileOps.cpp
         models/CaptureTargetPresentation.cpp
@@ -743,7 +861,7 @@ exosnap_add_gtest(
         Qt6::Core Qt6::Gui exosnap_capability exosnap_engine
 )
 target_include_directories(session_report_handoff_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
-target_link_libraries(session_report_handoff_tests PRIVATE mfplat.lib mf.lib mfuuid.lib ole32.lib user32.lib)
+target_link_libraries(session_report_handoff_tests PRIVATE tomlplusplus::tomlplusplus mfplat.lib mf.lib mfuuid.lib ole32.lib user32.lib)
 set_target_properties(session_report_handoff_tests PROPERTIES AUTOMOC ON)
 
 # MP4-SPLIT-REMUX-R1: per-segment manifest lifecycle, disk reserve, split settings.
@@ -753,6 +871,9 @@ exosnap_add_gtest(
     SOURCES
         tests/test_mp4_split_remux.cpp
         services/RecordingCoordinator.cpp
+        services/RecordingCoordinatorClips.cpp
+        services/RecordingClipJobs.cpp
+        services/RecordingArtifactRegistry.cpp
         services/RecordingAdmission.cpp
         services/AtomicFileOps.cpp
         models/CaptureTargetPresentation.cpp
@@ -765,7 +886,7 @@ exosnap_add_gtest(
         Qt6::Core Qt6::Gui exosnap_capability exosnap_engine
 )
 target_include_directories(mp4_split_remux_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
-target_link_libraries(mp4_split_remux_tests PRIVATE mfplat.lib mf.lib mfuuid.lib ole32.lib)
+target_link_libraries(mp4_split_remux_tests PRIVATE tomlplusplus::tomlplusplus mfplat.lib mf.lib mfuuid.lib ole32.lib)
 set_target_properties(mp4_split_remux_tests PROPERTIES AUTOMOC ON)
 
 exosnap_add_gtest(
@@ -774,8 +895,9 @@ exosnap_add_gtest(
     SOURCES
         tests/test_app_settings_store.cpp
         settings/AppSettingsStore.cpp
-        services/ElevatedRelaunch.cpp
-    LIBRARIES exosnap_capability exosnap_engine exosnap_app_log_test_support Qt6::Core Shell32.lib
+        settings/ConfigPaths.cpp
+    LIBRARIES exosnap_capability exosnap_engine exosnap_app_log_test_support exosnap_update
+        Qt6::Core Shell32.lib tomlplusplus::tomlplusplus
 )
 target_include_directories(app_settings_store_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 target_compile_definitions(app_settings_store_tests PRIVATE NOMINMAX)
@@ -785,6 +907,7 @@ exosnap_add_gtest(
     TEST_PREFIX diagnostics.
     SOURCES
         tests/test_diagnostics.cpp
+        tests/test_dpc_trace_sample.cpp
     LIBRARIES exosnap_diagnostics_test_support exosnap_capability exosnap_engine
 )
 target_include_directories(diagnostics_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
@@ -821,18 +944,32 @@ exosnap_add_gtest(
 )
 target_include_directories(codec_labels_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 
-# ELEVATION-FOUNDATION-R1: elevation provider stub + relaunch handoff
-# arg builder/parser + RelaunchResult contract. Pure logic; no Win32 invocation.
 exosnap_add_gtest(
     NAME elevation_tests
     TEST_PREFIX elevation.
     SOURCES
         tests/test_elevation.cpp
-        services/ElevatedRelaunch.cpp
-    LIBRARIES exosnap_capability exosnap_engine exosnap_app_log_test_support Qt6::Core Shell32.lib
+        tests/test_privileged_diagnostics_protocol.cpp
+        diagnostics/PrivilegedDiagnosticsIntegrity.cpp
+        diagnostics/PrivilegedDiagnosticsPath.cpp
+    LIBRARIES exosnap::update exosnap_monocypher advapi32 bcrypt ole32 shell32
 )
 target_include_directories(elevation_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 target_compile_definitions(elevation_tests PRIVATE NOMINMAX)
+
+exosnap_add_gtest(
+    NAME privileged_diagnostics_trace_guard_tests
+    TEST_PREFIX privileged_diagnostics_trace_guard.
+    PHASE vm
+    LABELS live
+    SOURCES
+        tests/test_privileged_diagnostics_trace_guard.cpp
+        diagnostics/PrivilegedDiagnosticsIntegrity.cpp
+        diagnostics/PrivilegedDiagnosticsPath.cpp
+        diagnostics/PrivilegedDiagnosticsTraceGuard.cpp
+    LIBRARIES exosnap::update advapi32 bcrypt ole32 shell32
+)
+target_include_directories(privileged_diagnostics_trace_guard_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 
 # present-diagnostics provider. PresentMonProvider owns a
 # PresentMonEtwSession and attempts the trace when the session opt-in asks for
@@ -904,6 +1041,8 @@ exosnap_add_gtest(
         tests/test_timeline_thumbnail_source.cpp
         services/TimelineThumbnailSource.h
         services/TimelineThumbnailSource.cpp
+        services/ThumbnailCache.h
+        services/ThumbnailCache.cpp
     LIBRARIES Qt6::Core Qt6::Gui exosnap_engine
 )
 target_include_directories(timeline_thumbnail_source_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
@@ -927,13 +1066,13 @@ target_include_directories(test_edit_context PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}
 exosnap_add_gtest(
     NAME edit_timeline_model_tests
     TEST_PREFIX edit_timeline_model.
-    SOURCES tests/test_edit_timeline_model.cpp
+    SOURCES tests/test_edit_timeline_model.cpp tests/test_edit_projects.cpp tests/test_edit_project_store.cpp services/EditProjectStore.cpp tests/test_edit_workspace.cpp tests/test_edit_pointer_geometry.cpp tests/test_edit_qualification.cpp
     LIBRARIES Qt6::Core
 )
-target_include_directories(edit_timeline_model_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+target_include_directories(edit_timeline_model_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${PROJECT_SOURCE_DIR}/libs/engine/include)
 
 # Pure helpers behind UpdateService::LaunchUpdater: staging file list, updater
-# argv (round-tripped through the updater's own parser), Scoop-path detection.
+# argv (round-tripped through the updater's own parser), distribution eligibility.
 exosnap_add_gtest(
     NAME update_launch_plan_tests
     TEST_PREFIX update_launch.
@@ -1009,8 +1148,10 @@ exosnap_add_gtest(
     SOURCES tests/test_recording_preset_registry.cpp
             models/RecordingPresetRegistry.cpp
             models/RecordingPreset.cpp
+            models/AudioRoutingMigration.cpp
             models/OutputSettingsModel.cpp
     LIBRARIES exosnap_capability exosnap_engine)
+target_link_libraries(recording_preset_registry_tests PRIVATE exosnap_visual_config)
 target_include_directories(recording_preset_registry_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(recording_preset_registry_tests PRIVATE ole32.lib shell32.lib)
 
@@ -1018,12 +1159,32 @@ exosnap_add_gtest(
     NAME recording_preset_store_tests
     TEST_PREFIX preset.
     SOURCES tests/test_recording_preset_store.cpp
+            tests/test_visual_preset_store_cutover.cpp
+            tests/test_visual_persistence_identity.cpp
+            models/RecordingPresetRegistry.cpp
             settings/RecordingPresetStore.cpp
             models/RecordingPreset.cpp
+            models/AudioRoutingMigration.cpp
             models/OutputSettingsModel.cpp
     LIBRARIES exosnap_capability exosnap_engine Qt6::Core)
+target_link_libraries(recording_preset_store_tests PRIVATE exosnap_visual_config)
 target_include_directories(recording_preset_store_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(recording_preset_store_tests PRIVATE ole32.lib shell32.lib tomlplusplus::tomlplusplus)
+
+exosnap_add_gtest(
+    NAME audio_routing_adapter_tests
+    TEST_PREFIX audio.
+    SOURCES tests/test_audio_routing_adapter.cpp
+            quick/ExoSnap/Quick/AudioRoutingAdapter.cpp
+            quick/ExoSnap/Quick/AudioRoutingAdapter.h
+            settings/RecordingPresetStore.cpp
+            models/RecordingPreset.cpp
+            models/AudioRoutingMigration.cpp
+            models/OutputSettingsModel.cpp
+    LIBRARIES exosnap_capability exosnap_engine Qt6::Core Qt6::Qml)
+target_link_libraries(audio_routing_adapter_tests PRIVATE exosnap_visual_config)
+target_include_directories(audio_routing_adapter_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+target_link_libraries(audio_routing_adapter_tests PRIVATE ole32.lib shell32.lib tomlplusplus::tomlplusplus)
 
 # PRESET-EXPORT-IMPORT-R1 tests
 exosnap_add_gtest(
@@ -1032,9 +1193,11 @@ exosnap_add_gtest(
     SOURCES tests/test_preset_export_import.cpp
             settings/RecordingPresetStore.cpp
             models/RecordingPreset.cpp
+            models/AudioRoutingMigration.cpp
             models/RecordingPresetRegistry.cpp
             models/OutputSettingsModel.cpp
     LIBRARIES exosnap_capability exosnap_engine Qt6::Core)
+target_link_libraries(preset_export_import_tests PRIVATE exosnap_visual_config)
 target_include_directories(preset_export_import_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(preset_export_import_tests PRIVATE ole32.lib shell32.lib tomlplusplus::tomlplusplus)
 
@@ -1045,8 +1208,10 @@ exosnap_add_gtest(
     SOURCES tests/test_audio_gain_preset.cpp
             settings/RecordingPresetStore.cpp
             models/RecordingPreset.cpp
+            models/AudioRoutingMigration.cpp
             models/OutputSettingsModel.cpp
     LIBRARIES exosnap_capability exosnap_engine Qt6::Core)
+target_link_libraries(audio_gain_preset_tests PRIVATE exosnap_visual_config)
 target_include_directories(audio_gain_preset_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(audio_gain_preset_tests PRIVATE ole32.lib shell32.lib tomlplusplus::tomlplusplus)
 
@@ -1243,6 +1408,8 @@ exosnap_add_gtest(
     TEST_PREFIX capture.targets.
     SOURCES
         tests/test_capture_target_notifier.cpp
+        tests/test_hidden_capture_targets.cpp
+        models/HiddenCaptureTargets.cpp
     LIBRARIES exosnap_device_service_test_support Qt6::Core Qt6::Gui exosnap_capability exosnap_engine)
 target_include_directories(capture_target_notifier_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(capture_target_notifier_tests PRIVATE ole32.lib user32.lib)
@@ -1256,6 +1423,9 @@ if(NOT CMAKE_BUILD_TYPE STREQUAL "Release")
         SOURCES
             tests/test_capture_frame.cpp
             services/RecordingCoordinator.cpp
+            services/RecordingCoordinatorClips.cpp
+            services/RecordingClipJobs.cpp
+        services/RecordingArtifactRegistry.cpp
             services/RecordingAdmission.cpp
             services/AtomicFileOps.cpp
             models/CaptureTargetPresentation.cpp
@@ -1274,7 +1444,7 @@ if(NOT CMAKE_BUILD_TYPE STREQUAL "Release")
         NOMINMAX EXOSNAP_ENABLE_VISUAL_TEST_HARNESS=1)
     # mfreadwrite.lib removed (MF/SinkWriter path deleted).
     target_link_libraries(capture_frame_tests PRIVATE
-        mfplat.lib mf.lib mfuuid.lib ole32.lib)
+        mfplat.lib mf.lib mfuuid.lib ole32.lib tomlplusplus::tomlplusplus)
     set_target_properties(capture_frame_tests PROPERTIES AUTOMOC ON)
 endif()
 
@@ -1309,6 +1479,9 @@ if(NOT CMAKE_BUILD_TYPE STREQUAL "Release")
         SOURCES
             tests/test_recording_markers.cpp
             services/RecordingCoordinator.cpp
+            services/RecordingCoordinatorClips.cpp
+            services/RecordingClipJobs.cpp
+        services/RecordingArtifactRegistry.cpp
             services/RecordingAdmission.cpp
             services/AtomicFileOps.cpp
             models/CaptureTargetPresentation.cpp
@@ -1325,7 +1498,7 @@ if(NOT CMAKE_BUILD_TYPE STREQUAL "Release")
     target_include_directories(recording_marker_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
     target_compile_definitions(recording_marker_tests PRIVATE
         NOMINMAX EXOSNAP_ENABLE_VISUAL_TEST_HARNESS=1)
-    target_link_libraries(recording_marker_tests PRIVATE mfplat.lib mf.lib mfuuid.lib ole32.lib)
+    target_link_libraries(recording_marker_tests PRIVATE tomlplusplus::tomlplusplus mfplat.lib mf.lib mfuuid.lib ole32.lib)
     set_target_properties(recording_marker_tests PROPERTIES AUTOMOC ON)
 endif()
 
@@ -1413,90 +1586,6 @@ exosnap_add_gtest(
 target_include_directories(recording_error_detail_text_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 set_target_properties(recording_error_detail_text_tests PROPERTIES AUTOMOC ON)
 
-find_program(EXOSNAP_PWSH pwsh)
-if(EXOSNAP_PWSH)
-    # The client's endpoint naming. Deriving the updater child's pipe name
-    # wrongly fails as a connect timeout, which is indistinguishable from "the
-    # child never started" -- the most expensive way to learn about a typo.
-    add_test(NAME live_verify.endpoint_names
-        COMMAND "${EXOSNAP_PWSH}" -NoProfile -File
-            "${PROJECT_SOURCE_DIR}/scripts/tests/live-verify-endpoints.tests.ps1")
-    set_tests_properties(live_verify.endpoint_names PROPERTIES TIMEOUT 120 LABELS "live_verify")
-    exosnap_set_test_phase(live_verify.endpoint_names hermetic)
-
-    # The packaging version-drift gate is Rust, not PowerShell: the contract is
-    # `cargo test -p exo-dev release::version::`, not a CTest case here.
-
-    # The third-party identity the release manifest records is Rust:
-    # `cargo test -p exo-verify package::dependency_identity`.
-
-    # The publication policy, offline half only: what packaging/publication-policy.json
-    # is allowed to say about each channel. The feed half is advisory by design, so
-    # it is not a test; its contract is `cargo test -p exo-dev release::feed_drift`.
-
-    # The Hyper-V verification guest recipe. Registered here for the reason the
-    # release-runner cases are: what it is worth testing about a virtual machine is
-    # what happens before one exists -- the three refusals a first attempt hits (not
-    # elevated, not in Hyper-V Administrators, no installation ISO), the plan each
-    # host script would execute, and the pins provisioning refuses to install without.
-    # Every case reads a plan or a refusal; none of them touches Hyper-V, a disk
-    # image, the network or the machine's configuration, so the suite is the same on
-    # a machine that has never had the feature enabled.
-    add_test(NAME live_verify.vm_recipe
-        COMMAND "${EXOSNAP_PWSH}" -NoProfile -File
-            "${PROJECT_SOURCE_DIR}/scripts/tests/vm-recipe.tests.ps1")
-    set_tests_properties(live_verify.vm_recipe PROPERTIES TIMEOUT 300 LABELS "live_verify")
-    exosnap_set_test_phase(live_verify.vm_recipe hermetic)
-
-    # The contracts of the checks the local gate runs. These belong in CTest and
-    # not only in `cargo exo-dev verify`, which runs the checks themselves: a
-    # check that reports PASS is worth nothing until it has been shown to report
-    # FAIL when it should, and running its contracts only from inside the gate it
-    # serves would let a broken gate pass itself. The orchestrator's own
-    # contracts are Rust tests, run by cargo directly in CI for the same reason.
-    #
-    # Label "pipeline", deliberately not "live_verify": these cases guard the
-    # local pipeline rather than the Live Verify runner, and nothing here queries
-    # hardware.
-    #
-    # The Qt/build drift guard (qt-version-consistency, setup-qt-centralized,
-    # no-qmake-project, qt-sdk-path-allowlist) and the source-hygiene
-    # provenance scan are Rust, not PowerShell: their contracts are
-    # `cargo test -p exo-dev drift::` and `cargo test -p exo-dev
-    # source_hygiene::`, not a CTest case here.
-
-    # The subject grammar, the changelog assembler and the release-notes
-    # renderer share one parser, and the release cut is the first place a
-    # disagreement between them would surface -- after the tag is pushed.
-    # Their contract is `cargo test -p exo-dev commit_policy::` and
-    # `cargo test -p exo-dev release::changelog`, not a CTest case here.
-
-    # The cost contract that a pull request title correction cannot re-trigger
-    # the Windows build matrix, and that the metadata verdict is not the same
-    # status context as the code verdict, is `cargo test -p exo-dev pr::`, not
-    # a CTest case here.
-
-    # The hard-wrapped prose guard is retired (StepId::ProseLines removed):
-    # scripts/check-prose-lines.ps1 and its test suite no longer exist.
-
-    # The entry point every other gate runs the suite through, and the digest a
-    # test result is attributed to, are Rust, not PowerShell: the contracts are
-    # `cargo test -p exo-dev test::runner::` and `cargo test -p exo-dev
-    # test::fingerprint::`, not a CTest case here.
-
-    # The host-wide build/tree/device locks (holds and contention from real
-    # child processes, inheritance to a child, an abandoned holder's release)
-    # are Rust, not PowerShell: the contract is `cargo test -p exo-dev
-    # host_lock::`, not a CTest case here.
-elseif(EXOSNAP_REQUIRE_TEST_TOOLS)
-    message(FATAL_ERROR
-        "pwsh was not found, so none of the Live Verify and pipeline script tests would be registered "
-        "-- including the publish lock and the signature verifier. Install PowerShell 7 or configure "
-        "with -DEXOSNAP_REQUIRE_TEST_TOOLS=OFF to accept a reduced suite.")
-else()
-    message(STATUS "pwsh not found: the Live Verify and pipeline script tests will not be registered.")
-endif()
-
 # ---------------------------------------------------------------------------
 # Install — target-independent payload
 # ---------------------------------------------------------------------------
@@ -1506,17 +1595,17 @@ endif()
 # its recorded QML imports. What stays here is the payload that has no target:
 # licenses and the portable documentation.
 if(WIN32 AND Qt6_FOUND)
-    # Root project license, third-party notices, and release-facing portable
-    # documentation (before TARGETS so they install even if the exe target is
-    # missing during dev iteration). These are the only docs shipped in the
-    # portable artifact; CMake install is the sole authority for the tree.
     install(
         FILES
             "${PROJECT_SOURCE_DIR}/LICENSE"
             "${PROJECT_SOURCE_DIR}/THIRD_PARTY_NOTICES.md"
+        DESTINATION licenses
+    )
+    install(
+        FILES
             "${PROJECT_SOURCE_DIR}/KNOWN_LIMITATIONS.md"
             "${PROJECT_SOURCE_DIR}/README-PORTABLE.md"
-        DESTINATION "."
+        DESTINATION docs
     )
 
     # Qt LGPLv3 license text staged with a clean name alongside other
@@ -1543,6 +1632,7 @@ endif()
 # at generate time.
 #
 # Unconditional: this subdirectory defines `exosnap`, the shipped application.
+add_subdirectory(quick/ExoSnap/Controller3D)
 add_subdirectory(quick/ExoSnap/Quick)
 
 exosnap_add_gtest(
@@ -1552,3 +1642,57 @@ exosnap_add_gtest(
     LIBRARIES dxgi
 )
 target_include_directories(gpu_telemetry_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${PROJECT_SOURCE_DIR}/libs/engine/include)
+
+exosnap_add_gtest(
+    NAME update_service_distribution_tests
+    TEST_PREFIX update_service.
+    SOURCES
+        tests/test_update_service_distribution.cpp
+        services/UpdateService.cpp
+        services/UpdateLaunchPlan.cpp
+        services/UpdateCheckGate.cpp
+        services/WhatsNewPayload.cpp
+        services/RecordingCoordinator.cpp
+        services/RecordingCoordinatorClips.cpp
+        services/RecordingClipJobs.cpp
+        services/RecordingArtifactRegistry.cpp
+        services/RecordingAdmission.cpp
+        services/AtomicFileOps.cpp
+        models/CaptureTargetPresentation.cpp
+        services/DisplayNumbering.cpp
+        settings/RecoveryManifestStore.cpp
+    LIBRARIES
+        exosnap_output_model_test_support
+        exosnap_device_service_test_support
+        exosnap_diagnostics_test_support
+        Qt6::Core Qt6::Gui
+        exosnap_capability exosnap_engine
+        exosnap::update exosnap::update_handoff exosnap::control
+)
+target_include_directories(update_service_distribution_tests PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_BINARY_DIR})
+target_compile_definitions(update_service_distribution_tests PRIVATE NOMINMAX)
+target_link_libraries(update_service_distribution_tests PRIVATE tomlplusplus::tomlplusplus
+    mfplat.lib mf.lib mfuuid.lib ole32.lib user32.lib shell32.lib)
+add_dependencies(update_service_distribution_tests exosnap_build_info)
+
+exosnap_add_gtest(
+    NAME recording_artifact_lease_tests
+    TEST_PREFIX recording_artifacts.
+    SOURCES tests/test_recording_artifact_leases.cpp services/RecordingArtifactRegistry.cpp
+    LIBRARIES exosnap_engine Qt6::Core
+)
+target_include_directories(recording_artifact_lease_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+target_compile_definitions(recording_artifact_lease_tests PRIVATE NOMINMAX)
+
+
+exosnap_add_gtest(
+    NAME recording_clip_jobs_tests
+    TEST_PREFIX recording_clips.
+    SOURCES tests/test_recording_clip_jobs.cpp tests/test_recording_clip_publication.cpp services/RecordingClipJobs.cpp
+        services/RecordingArtifactRegistry.cpp services/AtomicFileOps.cpp
+    LIBRARIES exosnap_engine exosnap_diagnostics_test_support exosnap_app_log_test_support FFmpeg::mux Qt6::Core Qt6::Gui
+)
+target_include_directories(recording_clip_jobs_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}
+    ${PROJECT_SOURCE_DIR}/libs/engine/src ${PROJECT_SOURCE_DIR}/libs/engine/tests)
+target_compile_definitions(recording_clip_jobs_tests PRIVATE NOMINMAX)

@@ -181,6 +181,30 @@ class EditPlayerTextureNode final : public QSGNode {
         return true;
     }
 
+    bool upload(const exosnap::engine::TimelineVideoFrame& frame, QString& error) {
+        if (!ensureTextures(frame.output.width, frame.output.height, error))
+            return false;
+        window_->beginExternalCommands();
+        context_->ClearState();
+        std::string message;
+        bool ok = true;
+        if (!timeline_compositor_) {
+            timeline_compositor_ = std::make_unique<exosnap::engine::EditTimelineCompositor>();
+            ok = timeline_compositor_->Init(device_, context_, frame.output, message);
+        }
+        if (ok)
+            ok = timeline_compositor_->Compose(frame.layers, message);
+        if (ok) {
+            context_->CopyResource(converted_texture_.Get(), timeline_compositor_->Result());
+            ok = rgba_converter_->convert(message);
+        }
+        window_->endExternalCommands();
+        if (!ok)
+            error = QString::fromStdString(message);
+        has_frame_ = ok;
+        return ok;
+    }
+
     // Contain-fit: the decoded frame keeps its aspect ratio inside the item, and
     // the letterbox bands stay the player frame's own background.
     void setGeometryForRect(const QRectF& bounds, qreal radius) {
@@ -208,6 +232,7 @@ class EditPlayerTextureNode final : public QSGNode {
         }
         rgba_converter_.reset();
         frame_converter_.reset();
+        timeline_compositor_.reset();
         display_texture_.Reset();
         converted_texture_.Reset();
         width_ = 0;
@@ -226,6 +251,7 @@ class EditPlayerTextureNode final : public QSGNode {
     }
 
   private:
+    std::unique_ptr<exosnap::engine::EditTimelineCompositor> timeline_compositor_;
     void updateClipGeometry(const QRectF& rect, qreal radius) {
         if (clip_node_ == nullptr)
             return;
@@ -310,7 +336,33 @@ const QString& ExoEditPlayerItem::errorText() const noexcept {
     return error_text_;
 }
 
+QVariant ExoEditPlayerItem::presentedTimeUs() const {
+    return presented_time_us_ ? QVariant::fromValue<qint64>(*presented_time_us_) : QVariant{};
+}
+
+QVariant ExoEditPlayerItem::sceneGraphConsumedRevision() const {
+    return presented_presentation_ ? QVariant::fromValue(presented_presentation_->revision) : QVariant{};
+}
+
+void ExoEditPlayerItem::scheduleUpdate() {
+    if (update_pending_.exchange(true, std::memory_order_acq_rel))
+        return;
+    QMetaObject::invokeMethod(
+        this,
+        [this]() {
+            update_pending_.store(false, std::memory_order_release);
+            update();
+        },
+        Qt::QueuedConnection);
+}
+
 void ExoEditPlayerItem::presentFrame(exosnap::engine::RawDecodedVideoFrame frame) {
+    const auto timeline_time_us = frame.pts_us;
+    presentFrame(std::move(frame), timeline_time_us);
+}
+
+void ExoEditPlayerItem::presentFrame(exosnap::engine::RawDecodedVideoFrame frame, int64_t timeline_time_us,
+                                     std::optional<EditFramePresentation> presentation) {
     // Present-gate, ahead of any GPU work: the playback clock has already passed
     // this frame's own timestamp, so drawing it would show the past.
     const int64_t clock = clock_us_.load(std::memory_order_relaxed);
@@ -324,36 +376,73 @@ void ExoEditPlayerItem::presentFrame(exosnap::engine::RawDecodedVideoFrame frame
         if (pending_.frame)
             exosnap::engine::RecordPerformanceEvent(exosnap::engine::PerformanceStage::MailboxReplaced);
         pending_.frame = std::move(frame);
+        pending_.timeline.reset();
+        pending_.timeline_time_us = timeline_time_us;
+        pending_.presentation = presentation;
         pending_.clear = false;
         pending_.generation = next_generation_++;
         active_generation_.store(pending_.generation, std::memory_order_release);
     }
     // update() belongs to the GUI thread; this call arrives on the decoder's.
-    QMetaObject::invokeMethod(this, [this]() { update(); }, Qt::QueuedConnection);
+    scheduleUpdate();
 }
 
 void ExoEditPlayerItem::setClockUs(int64_t media_time_us) noexcept {
     clock_us_.store(media_time_us, std::memory_order_relaxed);
 }
 
-void ExoEditPlayerItem::clearFrame() {
+void ExoEditPlayerItem::presentTimelineFrame(exosnap::engine::TimelineVideoFrame frame,
+                                             std::optional<EditFramePresentation> presentation) {
     {
         QMutexLocker lock(&pending_mutex_);
         pending_.frame.reset();
-        pending_.clear = true;
+        pending_.timeline_time_us = frame.time_us;
+        pending_.presentation = presentation;
+        pending_.timeline = std::move(frame);
+        pending_.clear = false;
         pending_.generation = next_generation_++;
         active_generation_.store(pending_.generation, std::memory_order_release);
     }
+    scheduleUpdate();
+}
+
+void ExoEditPlayerItem::clearFrame() {
+    quint64 generation = 0;
+    {
+        QMutexLocker lock(&pending_mutex_);
+        pending_.frame.reset();
+        pending_.timeline.reset();
+        pending_.clear = true;
+        pending_.timeline_time_us.reset();
+        pending_.presentation.reset();
+        pending_.generation = next_generation_++;
+        active_generation_.store(pending_.generation, std::memory_order_release);
+        generation = pending_.generation;
+    }
     clock_us_.store(-1, std::memory_order_relaxed);
-    applyRenderState(false, {}, {});
-    QMetaObject::invokeMethod(this, [this]() { update(); }, Qt::QueuedConnection);
+    postRenderState(generation, false, {}, {});
+    scheduleUpdate();
+}
+
+void ExoEditPlayerItem::supersedePendingFrame() {
+    QMutexLocker lock(&pending_mutex_);
+    pending_.frame.reset();
+    pending_.timeline.reset();
+    pending_.timeline_time_us.reset();
+    pending_.presentation.reset();
+    pending_.generation = next_generation_++;
+    active_generation_.store(pending_.generation, std::memory_order_release);
+    clock_us_.store(-1, std::memory_order_relaxed);
 }
 
 ExoEditPlayerItem::PendingFrame ExoEditPlayerItem::takePendingFrame() {
     QMutexLocker lock(&pending_mutex_);
     PendingFrame result = std::move(pending_);
     pending_.frame.reset();
+    pending_.timeline.reset();
     pending_.clear = false;
+    pending_.timeline_time_us.reset();
+    pending_.presentation.reset();
     pending_.generation = 0;
     return result;
 }
@@ -369,20 +458,21 @@ QSGNode* ExoEditPlayerItem::updatePaintNode(QSGNode* old_node, UpdatePaintNodeDa
     }
 
     if (node == nullptr) {
-        if (!pending.frame.has_value())
+        if (!pending.frame.has_value() && !pending.timeline.has_value())
             return nullptr;
         node = new EditPlayerTextureNode;
     }
 
-    if (pending.frame.has_value()) {
+    if (pending.frame.has_value() || pending.timeline.has_value()) {
         node->setGeneration(pending.generation);
         QString error;
         if (!node->bind(window(), error)) {
             postRenderState(pending.generation, false, {}, error);
-        } else if (!node->upload(*pending.frame, error)) {
+        } else if (!(pending.timeline ? node->upload(*pending.timeline, error) : node->upload(*pending.frame, error))) {
             postRenderState(pending.generation, false, node->sourceSize(), error);
         } else {
-            postRenderState(pending.generation, true, node->sourceSize(), {});
+            postRenderState(pending.generation, true, node->sourceSize(), {}, pending.timeline_time_us,
+                            pending.presentation);
         }
     }
 
@@ -417,7 +507,16 @@ void ExoEditPlayerItem::itemChange(ItemChange change, const ItemChangeData& valu
         connect(value.window, &QQuickWindow::sceneGraphInitialized, this, [this]() { update(); });
 }
 
-void ExoEditPlayerItem::applyRenderState(bool ready, const QSize& size, const QString& error) {
+void ExoEditPlayerItem::applyRenderState(bool ready, const QSize& size, const QString& error,
+                                         std::optional<int64_t> timeline_time_us,
+                                         std::optional<EditFramePresentation> presentation) {
+    if (!ready && !error.isEmpty() && has_frame_) {
+        if (error_text_ != error) {
+            error_text_ = error;
+            emit errorTextChanged();
+        }
+        return;
+    }
     if (has_frame_ != ready) {
         has_frame_ = ready;
         emit hasFrameChanged();
@@ -430,21 +529,37 @@ void ExoEditPlayerItem::applyRenderState(bool ready, const QSize& size, const QS
         error_text_ = error;
         emit errorTextChanged();
     }
+    const auto presented = ready ? timeline_time_us : std::nullopt;
+    const auto consumed = ready ? presentation : std::nullopt;
+    if (presented_time_us_ != presented || presented_presentation_ != consumed) {
+        presented_time_us_ = presented;
+        presented_presentation_ = consumed;
+        emit presentedTimeChanged();
+    }
+    if (ready && timeline_time_us) {
+        emit framePresented(*timeline_time_us);
+        if (consumed)
+            emit frameConsumedWithRevision(*timeline_time_us, consumed->request_generation, consumed->revision);
+    }
 }
 
-void ExoEditPlayerItem::postRenderState(quint64 generation, bool ready, QSize size, QString error) {
+void ExoEditPlayerItem::postRenderState(quint64 generation, bool ready, QSize size, QString error,
+                                        std::optional<int64_t> timeline_time_us,
+                                        std::optional<EditFramePresentation> presentation) {
     QMetaObject::invokeMethod(
         this,
-        [this, generation, ready, size, error = std::move(error)]() {
+        [this, generation, ready, size, error = std::move(error), timeline_time_us, presentation]() {
             if (generation != active_generation_.load(std::memory_order_acquire))
                 return;
-            applyRenderState(ready, size, error);
+            applyRenderState(ready, size, error, timeline_time_us, presentation);
         },
         Qt::QueuedConnection);
 }
 
-void ExoEditPlayerItem::publishRenderStateFromRenderThread(quint64 generation, bool ready, QSize size, QString error) {
-    postRenderState(generation, ready, size, std::move(error));
+void ExoEditPlayerItem::publishRenderStateFromRenderThread(quint64 generation, bool ready, QSize size, QString error,
+                                                           std::optional<int64_t> timeline_time_us,
+                                                           std::optional<EditFramePresentation> presentation) {
+    postRenderState(generation, ready, size, std::move(error), timeline_time_us, presentation);
 }
 
 } // namespace exosnap::quick

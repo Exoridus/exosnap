@@ -1,6 +1,8 @@
 #include "RecordViewModel.h"
+#include <QCoreApplication>
 
 #include "../diagnostics/error_message.h"
+#include "../models/AudioRoutingMigration.h"
 #include "../models/CaptureTargetPresentation.h"
 #include "../services/DisplayNumbering.h"
 #include "../settings/RecordingHistoryStore.h"
@@ -110,7 +112,7 @@ bool RecordViewModel::CanStart() const noexcept {
     if (state != UiRecordingState::Ready && state != UiRecordingState::Completed && state != UiRecordingState::Failed) {
         return false;
     }
-    return HasStartableTarget();
+    return audio_configuration_valid && HasStartableTarget();
 }
 
 bool RecordViewModel::CanStop() const noexcept {
@@ -133,7 +135,7 @@ bool RecordViewModel::CanResume() const noexcept {
     // manifest does not record the capture target, so that press needs one
     // chosen the way a first start does.
     if (state == UiRecordingState::ArmedFromRecovery)
-        return HasStartableTarget();
+        return audio_configuration_valid && HasStartableTarget();
     return false;
 }
 
@@ -167,48 +169,48 @@ void RecordViewModel::SetState(UiRecordingState new_state) {
 
     switch (new_state) {
     case UiRecordingState::LoadingCapabilities:
-        state_text = L"Checking capabilities...";
+        state_text = QCoreApplication::translate("RecordingState", "Checking capabilities...").toStdWString();
         break;
     case UiRecordingState::Ready:
-        state_text = L"Ready";
+        state_text = QCoreApplication::translate("RecordingState", "Ready").toStdWString();
         break;
     case UiRecordingState::Blocked:
-        state_text = L"Blocked";
+        state_text = QCoreApplication::translate("RecordingState", "Blocked").toStdWString();
         break;
     case UiRecordingState::Countdown:
-        state_text = L"Countdown";
+        state_text = QCoreApplication::translate("RecordingState", "Countdown").toStdWString();
         break;
     case UiRecordingState::Preparing:
-        state_text = L"Preparing...";
+        state_text = QCoreApplication::translate("RecordingState", "Preparing...").toStdWString();
         break;
     case UiRecordingState::RegionSelecting:
-        state_text = L"Select Region...";
+        state_text = QCoreApplication::translate("RecordingState", "Select Region...").toStdWString();
         break;
     case UiRecordingState::Recording:
-        state_text = L"Recording";
+        state_text = QCoreApplication::translate("RecordingState", "Recording").toStdWString();
         break;
     case UiRecordingState::Paused:
-        state_text = L"Paused";
+        state_text = QCoreApplication::translate("RecordingState", "Paused").toStdWString();
         break;
     case UiRecordingState::ArmedFromRecovery:
-        state_text = L"Paused — recovery ready";
+        state_text = QCoreApplication::translate("RecordingState", "Paused — recovery ready").toStdWString();
         break;
     case UiRecordingState::Stopping:
-        state_text = L"Stopping...";
+        state_text = QCoreApplication::translate("RecordingState", "Stopping...").toStdWString();
         break;
     case UiRecordingState::Saving:
-        state_text = L"Saving...";
+        state_text = QCoreApplication::translate("RecordingState", "Saving...").toStdWString();
         break;
     case UiRecordingState::Completed:
-        state_text = L"Completed";
+        state_text = QCoreApplication::translate("RecordingState", "Completed").toStdWString();
         break;
     case UiRecordingState::Failed:
-        state_text = L"Failed";
+        state_text = QCoreApplication::translate("RecordingState", "Failed").toStdWString();
         break;
     }
 }
 
-void RecordViewModel::UpdateMeterRms(const std::array<float, 3>& per_track_rms) {
+void RecordViewModel::UpdateMeterRms(const std::array<float, exosnap::engine::kMaxAudioTracks>& per_track_rms) {
     audio_rms_app = 0.0f;
     audio_rms_sys = 0.0f;
     audio_rms_mic = 0.0f;
@@ -461,13 +463,21 @@ void RecordViewModel::ApplyTargetKind(capability::CaptureTargetKind kind) {
     RebuildAudioPlan();
 }
 
-void RecordViewModel::ApplyTargetKindPreservingAudio(capability::CaptureTargetKind kind) {
+void RecordViewModel::ApplyTargetKindPreservingAudio(capability::CaptureTargetKind kind,
+                                                     const engine::AudioIntent* intent) {
     audio_ui_state.target_kind = kind;
     if (kind != capability::CaptureTargetKind::Window) {
         audio_ui_state.selected_window_pid.reset();
     }
 
-    if (kind == capability::CaptureTargetKind::Window) {
+    if (intent) {
+        // Capture selection changes the environment, not the authored source graph.
+        // A projection-only App row would invalidate later legacy settings edits.
+        if (const auto* legacy = std::get_if<engine::LegacyRows25Intent>(intent))
+            ProjectLegacyAudioIntent(*legacy, audio_ui_state);
+        else
+            ProjectNativeAudioIntent(std::get<engine::TrackGraph1Intent>(*intent), audio_ui_state);
+    } else if (kind == capability::CaptureTargetKind::Window) {
         using K = exosnap::engine::AudioSourceKind;
         const bool has_app = std::any_of(audio_ui_state.source_rows.begin(), audio_ui_state.source_rows.end(),
                                          [](const exosnap::engine::AudioSourceRow& r) { return r.kind == K::App; });

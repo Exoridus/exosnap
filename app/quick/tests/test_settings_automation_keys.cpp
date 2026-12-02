@@ -20,6 +20,7 @@
 #include <gtest/gtest.h>
 
 #include <QCoreApplication>
+#include <QGuiApplication>
 #include <QJsonArray>
 #include <QJsonObject>
 #include <QSet>
@@ -41,7 +42,7 @@ QCoreApplication* EnsureApplication() {
     static int argc = 1;
     static char app_name[] = "settings_automation_tests";
     static char* argv[] = {app_name, nullptr};
-    static QCoreApplication app(argc, argv);
+    static QGuiApplication app(argc, argv);
     return &app;
 }
 
@@ -60,6 +61,12 @@ QJsonValue Read(const SettingsAdapter& adapter, const char* key) {
     const QJsonObject json = ReadKeys(adapter, QString::fromLatin1(key), &error);
     EXPECT_TRUE(error.isEmpty()) << error.toStdString();
     return json.value(QStringLiteral("values")).toObject().value(QString::fromLatin1(key));
+}
+
+TEST(SettingsAutomationKeys, ObsoleteEditorPreferenceIsNotExposed) {
+    const auto adapter = MakeAdapter();
+    EXPECT_EQ(FindKey(QStringLiteral("app.openEditorWhenFinished")), nullptr);
+    EXPECT_EQ(adapter->metaObject()->indexOfProperty("openEditorWhenFinished"), -1);
 }
 
 TEST(SettingsAutomationKeys, EveryKeyIsUniqueReadableAndDescribed) {

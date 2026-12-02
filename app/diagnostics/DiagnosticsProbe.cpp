@@ -1,5 +1,6 @@
 #include "DiagnosticsProbe.h"
 
+#include "ConfigSummary.h"
 #include "DiskSpaceProvider.h"
 #include "DxgiVideoMemoryProvider.h"
 #include "FilesystemProvider.h"
@@ -12,10 +13,8 @@
 namespace exosnap::diagnostics {
 
 std::string DriveLabelForPath(const std::filesystem::path& path) {
-    std::string drive = path.root_name().string();
-    if (drive.empty())
-        drive = path.string();
-    return drive;
+    const auto root = path.root_name();
+    return PathAsUtf8(root.empty() ? path : root);
 }
 
 DiagnosticsController::ProbeResult RunDiagnosticsProbe(const DiagnosticsProbeRequest& request) {
@@ -38,7 +37,7 @@ DiagnosticsController::ProbeResult RunDiagnosticsProbe(const DiagnosticsProbeReq
         result.total_bytes = static_cast<uint64_t>(storage.bytesTotal());
 
     result.drive_label = DriveLabelForPath(request.output_folder);
-    result.output_path_writable = SelfTestRunner::CheckOutputPathWritable(request.output_folder.string()).passed;
+    result.output_path_writable = SelfTestRunner::CheckOutputPathWritable(request.output_folder).passed;
 
     if (request.run_self_test) {
         SelfTestRunner runner;

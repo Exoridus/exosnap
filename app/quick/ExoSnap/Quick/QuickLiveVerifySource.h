@@ -63,6 +63,7 @@ class QuickLiveVerifySource final : public QObject, public live_verify::LiveVeri
     [[nodiscard]] QJsonObject RecordResult() const override;
     [[nodiscard]] QJsonObject OverlaySnapshot() const override;
     [[nodiscard]] QJsonObject EditorSnapshot() const override;
+    [[nodiscard]] QJsonObject ReviewSnapshot() const override;
     [[nodiscard]] QJsonObject DiagnosticsSnapshot() const override;
 
     [[nodiscard]] QJsonObject PipelineSnapshot() const override;
@@ -74,7 +75,7 @@ class QuickLiveVerifySource final : public QObject, public live_verify::LiveVeri
     [[nodiscard]] QJsonObject SessionReport(const QString& recording_session_id) const override;
 
     bool MoveWindowToScreen(const QString& screen_name, QString* error) override;
-    bool SelectRecordTarget(const QString& kind, const QString& title_filter, QString* error) override;
+    bool SelectRecordTarget(const QString& kind, const QString& title_filter, quintptr hwnd, QString* error) override;
     bool SelectRecordRegion(const QString& display_device, int x, int y, int width, int height,
                             QString* error) override;
     bool OpenRegionSelector(const QString& display_device, QString* error) override;
@@ -90,6 +91,21 @@ class QuickLiveVerifySource final : public QObject, public live_verify::LiveVeri
     [[nodiscard]] QJsonObject SettingsDescribe() const override;
     [[nodiscard]] QJsonObject SettingsGet(const QString& key, QString* error) const override;
     bool SettingsSet(const QString& key, const QJsonValue& value, QString* error) override;
+    [[nodiscard]] QJsonObject GamepadSnapshot() const override;
+    bool SelectGamepadDevice(const QString& source_id, const QString& item_id, const QString& edit_revision,
+                             const QString& choice, QString* error) override;
+    bool SelectGamepadLayout(const QString& source_id, const QString& item_id, const QString& edit_revision,
+                             const QString& choice, QString* error) override;
+    [[nodiscard]] QJsonObject AudioRoutingSnapshot() const override;
+    bool AddAudioTrack(quint64 expected_revision, QString* error) override;
+    bool AssignAudioSource(const QString& source_id, const QString& track_id, int mode, quint64 expected_revision,
+                           QString* error) override;
+    bool SetAudioTrackRecordEnabled(const QString& track_id, bool enabled, quint64 expected_revision,
+                                    QString* error) override;
+    [[nodiscard]] QJsonObject ClipSnapshot() const override;
+    bool ClipRequest(const QString& duration_seconds, QString* error) override;
+    bool ClipConfirm(const QString& job_id, const QString& generation, QString* error) override;
+    bool ClipOpen(const QString& asset_id, QString* error) override;
     bool WebcamOverlaySet(const QJsonObject& fields, QJsonObject* applied, QString* error) override;
     bool SettingsReset(QString* error) override;
 
@@ -121,6 +137,42 @@ class QuickLiveVerifySource final : public QObject, public live_verify::LiveVeri
 
     bool ExportStart(QString* error) override;
     bool ExportCancel(QString* error) override;
+    bool ExportSetOptions(const QJsonObject& options, QString* error) override;
+    bool ExportConfirm(QString* error) override;
+    bool ExportDiscard(QString* error) override;
+    bool ExportReset(QString* error) override;
+
+    [[nodiscard]] EditOutcome LastEditOutcome() const override;
+    EditIntent EditImportMedia(const QString& path, bool append, qint64 at_ms, QString* error) override;
+    EditIntent EditAppendRecording(const QString& path, qint64 at_ms, QString* error) override;
+    EditIntent EditAppendMedia(quint64 media_id, qint64 at_ms, QString* error) override;
+    EditIntent EditSelectClip(quint64 clip_id, QString* error) override;
+    EditIntent EditSelectTransition(quint64 outgoing_clip_id, QString* error) override;
+    EditIntent EditSelectGap(quint64 track_id, qint64 at_ms, QString* error) override;
+    EditIntent EditMoveClip(quint64 clip_id, qint64 at_ms, bool snap, QString* error) override;
+    EditIntent EditTrimClip(quint64 clip_id, qint64 in_ms, qint64 out_ms, QString* error) override;
+    EditIntent EditSplit(QString* error) override;
+    EditIntent EditDelete(bool ripple, QString* error) override;
+    EditIntent EditCloseGap(QString* error) override;
+    EditIntent EditDeleteTrack(quint64 track_id, bool confirmed, QString* error) override;
+    EditIntent EditUndo(QString* error) override;
+    EditIntent EditRedo(QString* error) override;
+    EditIntent EditApplyCrossfade(quint64 clip_id, qint64 duration_ms, QString* error) override;
+    EditIntent EditRemoveTransition(QString* error) override;
+    EditIntent EditSetJunctionWindow(qint64 start_ms, qint64 end_ms, QString* error) override;
+    EditIntent EditSetJunctionCurve(const QString& curve, double bias, QString* error) override;
+    EditIntent EditSetJunctionAudioLaw(const QString& law, QString* error) override;
+    EditIntent EditSetJunctionCut(qint64 at_ms, QString* error) override;
+    EditIntent EditSetClipFade(quint64 clip_id, bool incoming, qint64 duration_ms, QString* error) override;
+    EditIntent EditSetFixedTimelineEnd(bool fixed, qint64 end_ms, QString* error) override;
+    EditIntent EditSetOption(const QString& option, bool enabled, QString* error) override;
+    EditIntent EditSetSelectionBoundary(bool out, QString* error) override;
+    EditIntent EditSetPlaying(bool playing, QString* error) override;
+    EditIntent EditFrameStep(int direction, QString* error) override;
+    EditIntent EditSetVolume(double volume, QString* error) override;
+    EditIntent EditConfirmMonitoring(const QStringList& track_ids, bool overlap_confirmed, QString* error) override;
+    EditIntent EditSetPanel(const QString& panel, bool open, bool pinned, QString* error) override;
+    EditIntent EditSetSourceTab(const QString& tab, QString* error) override;
 
     bool Navigate(const QString& page, QString* error) override;
     [[nodiscard]] RevealOutcome Reveal(const QString& surface, const QString& target, QString* error) override;
@@ -131,6 +183,9 @@ class QuickLiveVerifySource final : public QObject, public live_verify::LiveVeri
     bool ClearNotifications(QString* error) override;
 
     bool EditOpen(QString* error) override;
+    bool ReviewPlayPause(QString* error) override;
+    bool ReviewSeek(qint64 position_ms, QString* error) override;
+    bool ReviewEdit(QString* error) override;
     bool EditPlayPause(QString* error) override;
     bool EditSeek(qint64 position_ms, QString* error) override;
     bool EditSetTrimIn(qint64 position_ms, QString* error) override;

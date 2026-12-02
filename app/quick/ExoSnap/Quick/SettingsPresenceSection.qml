@@ -7,17 +7,26 @@ ExoCard {
     required property SettingsAdapter settings
     required property bool stacked
 
-    // The three capture-excluded overlays moved to SettingsOverlaysSection when
-    // they gained content configuration, and the PresentMon opt-in to Developer:
-    // an elevation-gated measurement probe is not presence. What stays is how the
-    // app announces itself while it runs -- a toast, what happens when a recording
-    // finishes, and the pair below: where the window goes when it is put away, and
-    // whether it is in anyone's capture while it stays.
     title: qsTr("App behaviour")
 
     ExoSettingRow {
+        label: qsTr("Preview frame rate")
+        hint: qsTr("Preview only · the recording is unaffected")
+        stacked: root.stacked
+        Layout.fillWidth: true
+
+        ExoSelect {
+            options: root.settings.previewFrameRateOptions
+            value: root.settings.previewFrameRate
+            Layout.fillWidth: true
+            Accessible.name: qsTr("Preview frame rate")
+            onValueActivated: value => root.settings.previewFrameRate = value
+        }
+    }
+
+    ExoSettingRow {
         label: qsTr("Notifications")
-        hint: qsTr("Toasts for saved / low disk / stops")
+        hint: qsTr("Saved, low disk space, stopped")
         stacked: root.stacked
         controlWidth: ExoTheme.controlSlotSwitch
         Layout.fillWidth: true
@@ -32,7 +41,6 @@ ExoCard {
 
     ExoSettingRow {
         label: qsTr("Minimize ExoSnap to the system tray")
-        hint: qsTr("Minimizing hides the window; the tray icon brings it back")
         stacked: root.stacked
         controlWidth: ExoTheme.controlSlotSwitch
         Layout.fillWidth: true
@@ -50,7 +58,7 @@ ExoCard {
         // The reach is the part the label cannot carry: this is a Windows
         // property of the window itself, so it applies to every capture on the
         // machine, not only ExoSnap's own.
-        hint: qsTr("Applies to all capture software — calls, screen sharing, screenshots")
+        hint: qsTr("Hidden in calls, screen sharing and screenshots")
         stacked: root.stacked
         controlWidth: ExoTheme.controlSlotSwitch
         Layout.fillWidth: true
@@ -60,20 +68,6 @@ ExoCard {
             Accessible.name: qsTr("Hide the ExoSnap window from screen capture")
             Layout.alignment: Qt.AlignRight | Qt.AlignVCenter
             onToggledByUser: value => root.settings.hideWindowFromCapture = value
-        }
-    }
-
-    ExoSettingRow {
-        label: qsTr("Open editor when finished")
-        stacked: root.stacked
-        controlWidth: ExoTheme.controlSlotSwitch
-        Layout.fillWidth: true
-
-        ExoSwitch {
-            checked: root.settings.openEditorWhenFinished
-            Accessible.name: qsTr("Open editor when finished")
-            Layout.alignment: Qt.AlignRight | Qt.AlignVCenter
-            onToggledByUser: value => root.settings.openEditorWhenFinished = value
         }
     }
 }

@@ -1,19 +1,48 @@
+#include <algorithm>
+#include <array>
+#include <cstdint>
+#include <exosnap/engine/color_metadata.h>
+#include <exosnap/engine/edit_types.h>
+#include <exosnap/engine/performance_measurements.h>
 #include <gtest/gtest.h>
+#include <ios>
+#include <iostream>
+#include <iterator>
+#include <optional>
+#include <ratio>
+#include <system_error>
+#include <utility>
 
 #include "edit_playback_pacing.h"
 #include "exosnap/engine/edit_player_engine.h"
+#include "exosnap/engine/edit_player_session.h"
+#include "media_timestamp_origin.h"
+#include "test_timestamp_media.h"
+#include <exosnap/engine/audio_media_manifest.h>
+#include <exosnap/engine/edit_timeline_export.h>
+#include <exosnap/engine/mp4_remuxer.h>
 
 extern "C" {
-#include <libavcodec/avcodec.h>
+#include <libavcodec/codec_id.h>
+#include <libavcodec/codec_par.h>
+#include <libavcodec/defs.h>
+#include <libavcodec/packet.h>
 #include <libavformat/avformat.h>
+#include <libavformat/avio.h>
+#include <libavutil/avutil.h>
 #include <libavutil/channel_layout.h>
 #include <libavutil/dict.h>
+#include <libavutil/frame.h>
 #include <libavutil/log.h>
+#include <libavutil/mem.h>
+#include <libavutil/pixfmt.h>
+#include <libavutil/samplefmt.h>
 }
 
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -27,6 +56,8 @@ using exosnap::engine::AudioTrackDescription;
 using exosnap::engine::DemuxedThroughUs;
 using exosnap::engine::DemuxReadAheadWaitUs;
 using exosnap::engine::EditPlayerEngine;
+using exosnap::engine::ExtrapolatedClockUs;
+using exosnap::engine::PresentationHoldUs;
 using exosnap::engine::ShouldAdmitDemuxedPacket;
 using exosnap::engine::ShouldConvertDecodedFrame;
 using exosnap::engine::ShouldDemuxMorePackets;
@@ -79,7 +110,8 @@ class ScopedQuietAvLog {
 // One audio track per entry; an EMPTY name writes no container track name at
 // all, which is exactly what a recording made before names were muxed looks
 // like.
-bool WriteTestMkv(const std::filesystem::path& path, const std::vector<std::string>& audio_names) {
+bool WriteTestMkv(const std::filesystem::path& path, const std::vector<std::string>& audio_names,
+                  int audio_rate = kTestAudioRate, int64_t impulse_sample = -1, int64_t audio_offset_ms = 0) {
     AVFormatContext* fmt = nullptr;
     if (avformat_alloc_output_context2(&fmt, nullptr, "matroska", nullptr) < 0 || fmt == nullptr)
         return false;
@@ -111,7 +143,7 @@ bool WriteTestMkv(const std::filesystem::path& path, const std::vector<std::stri
         ast->codecpar->codec_type = AVMEDIA_TYPE_AUDIO;
         ast->codecpar->codec_id = AV_CODEC_ID_PCM_S16LE;
         ast->codecpar->format = AV_SAMPLE_FMT_S16;
-        ast->codecpar->sample_rate = kTestAudioRate;
+        ast->codecpar->sample_rate = audio_rate;
         ast->codecpar->bits_per_coded_sample = 16;
         av_channel_layout_default(&ast->codecpar->ch_layout, 2);
         ast->time_base = AVRational{1, 1000};
@@ -132,7 +164,7 @@ bool WriteTestMkv(const std::filesystem::path& path, const std::vector<std::stri
     // layout the container declares. The payload itself is filler.
     constexpr int kNalBytes = 32;
     const int video_bytes = 4 + kNalBytes;
-    const int audio_bytes = static_cast<int>(kTestAudioRate * kTestAudioBlockMs / 1000) * 2 * 2;
+    const int audio_bytes = static_cast<int>(audio_rate * kTestAudioBlockMs / 1000) * 2 * 2;
     const int blocks_per_frame = static_cast<int>(kTestVideoFrameMs / kTestAudioBlockMs);
 
     for (int i = 0; i < kTestVideoFrames && ok; ++i) {
@@ -158,8 +190,14 @@ bool WriteTestMkv(const std::filesystem::path& path, const std::vector<std::stri
                 if (!ok)
                     break;
                 std::memset(pkt->data, 0, static_cast<size_t>(audio_bytes));
+                const auto first = (frame_ms + block * kTestAudioBlockMs) * audio_rate / 1000;
+                if (impulse_sample >= first && impulse_sample < first + audio_bytes / 4) {
+                    const std::array<int16_t, 2> impulse{16384, 16384};
+                    std::memcpy(pkt->data + (impulse_sample - first) * 4, impulse.data(), sizeof(impulse));
+                }
                 pkt->stream_index = static_cast<int>(track) + 1;
-                pkt->pts = pkt->dts = frame_ms + block * kTestAudioBlockMs;
+                pkt->pts = pkt->dts =
+                    frame_ms + block * kTestAudioBlockMs + (track + 1 == audio_names.size() ? audio_offset_ms : 0);
                 pkt->duration = kTestAudioBlockMs;
                 pkt->flags |= AV_PKT_FLAG_KEY;
                 ok = av_interleaved_write_frame(fmt, pkt) >= 0;
@@ -184,6 +222,7 @@ class ScopedTestMkv {
     ~ScopedTestMkv() {
         std::error_code ec;
         std::filesystem::remove(path_, ec);
+        std::filesystem::remove(std::filesystem::path(path_.wstring() + L".exosnap.json"), ec);
     }
     ScopedTestMkv(const ScopedTestMkv&) = delete;
     ScopedTestMkv& operator=(const ScopedTestMkv&) = delete;
@@ -197,11 +236,126 @@ class ScopedTestMkv {
     std::filesystem::path path_;
 };
 
+TEST(EditPlayerSessionAdmission, ExternalVideoClockDoesNotAdmitUnconfirmedSourceAudio) {
+    ScopedTestMkv file("edit_player_external_clock_admission.mkv");
+    ASSERT_TRUE(WriteTestMkv(file.path(), {""}));
+    exosnap::engine::EditPlayerSession session;
+    std::string error;
+    ASSERT_TRUE(session.Open(file.path(), error)) << error;
+    ASSERT_TRUE(session.MonitoringConfirmationRequired());
+    session.Play(100'000);
+    EXPECT_LT(session.ClockSnapshotUs(), 0);
+    int64_t clock = 250'000;
+    session.PlayWithExternalClock(clock, 1, [&]() { return clock; });
+    EXPECT_EQ(session.CurrentPositionUs(), 250'000);
+    clock = 350'000;
+    EXPECT_EQ(session.CurrentPositionUs(), 350'000);
+    EXPECT_TRUE(session.MonitoringConfirmationRequired());
+    session.Pause();
+    EXPECT_EQ(session.CurrentPositionUs(), 350'000);
+    EXPECT_LT(session.ClockSnapshotUs(), 0);
+    session.Play(100'000);
+    EXPECT_LT(session.ClockSnapshotUs(), 0);
+}
+
+TEST(EditPlayerEngine, DecodedAudioCoverageDistinguishesSilenceFromTailPadding) {
+    ScopedTestMkv file("edit_player_audio_coverage.mkv");
+    ASSERT_TRUE(WriteTestMkv(file.path(), {""}));
+    EditPlayerEngine engine;
+    std::string error;
+    ASSERT_TRUE(engine.OpenAudioStream(file.path(), 1, error)) << error;
+    std::vector<float> samples;
+    ASSERT_TRUE(engine.ReadAudioStreamSequential(1, 23800, 600, samples, error)) << error;
+    ASSERT_EQ(samples.size(), 1200u);
+    EXPECT_TRUE(std::all_of(samples.begin(), samples.end(), [](float sample) { return sample == 0; }));
+    const std::vector<exosnap::engine::AudioSampleSpan> expected{{23800, 24000}};
+    EXPECT_EQ(engine.AudioDecodedCoverage(), expected);
+    ASSERT_TRUE(engine.ReadAudioStreamSequential(1, 24400, 100, samples, error)) << error;
+    EXPECT_TRUE(engine.AudioDecodedCoverage().empty());
+    engine.Close();
+    EXPECT_TRUE(engine.AudioDecodedCoverage().empty());
+}
+
+TEST(EditPlayerEngine, DecodedAudioCoverageExcludesALeadingSourceGap) {
+    ScopedTestMkv file("edit_player_audio_coverage_gap.mkv");
+    ASSERT_TRUE(WriteTestMkv(file.path(), {"anchor", "delayed"}, 48000, -1, 50));
+    const auto metadata = exosnap::engine::ProbeEditMedia(file.path());
+    ASSERT_TRUE(metadata.error.empty()) << metadata.error;
+    ASSERT_TRUE(metadata.timestamp_origin_us);
+    EXPECT_EQ(*metadata.timestamp_origin_us, 0);
+    EditPlayerEngine engine;
+    std::string error;
+    ASSERT_TRUE(engine.OpenAudioStream(file.path(), 2, error)) << error;
+    std::vector<float> samples;
+    ASSERT_TRUE(engine.ReadAudioStreamSequential(2, 0, 4800, samples, error)) << error;
+    ASSERT_EQ(samples.size(), 9600u);
+    EXPECT_TRUE(std::all_of(samples.begin(), samples.end(), [](float sample) { return sample == 0; }));
+    const std::vector<exosnap::engine::AudioSampleSpan> expected{{2400, 4800}};
+    EXPECT_EQ(engine.AudioDecodedCoverage(), expected);
+}
+
+TEST(EditPlayerEngine, DecodedAudioCoverageUsesTheCommonMediaOrigin) {
+    ScopedTestMkv file("edit_player_audio_shifted_origin.mkv");
+    ASSERT_TRUE(WriteTestMkv(file.path(), {"delayed"}, 48000, -1, 50));
+    const auto metadata = exosnap::engine::ProbeEditMedia(file.path());
+    ASSERT_TRUE(metadata.error.empty()) << metadata.error;
+    ASSERT_TRUE(metadata.timestamp_origin_us);
+    EXPECT_EQ(*metadata.timestamp_origin_us, 50000);
+    EditPlayerEngine engine;
+    std::string error;
+    ASSERT_TRUE(engine.OpenAudioStream(file.path(), 1, error)) << error;
+    std::vector<float> samples;
+    ASSERT_TRUE(engine.ReadAudioStreamSequential(1, 0, 4800, samples, error)) << error;
+    const std::vector<exosnap::engine::AudioSampleSpan> expected{{0, 4800}};
+    EXPECT_EQ(engine.AudioDecodedCoverage(), expected);
+}
+
+TEST(EditPlayerEngine, NormalizedDetailWindowKeepsImpulseAlignmentAcrossSourceRates) {
+    for (const auto rate : {44100, 48000, 96000}) {
+        SCOPED_TRACE(rate);
+        ScopedTestMkv file("edit_player_audio_detail_alignment.mkv");
+        ASSERT_TRUE(WriteTestMkv(file.path(), {""}, rate, rate / 4));
+        EditPlayerEngine reference;
+        EditPlayerEngine detail;
+        std::string error;
+        ASSERT_TRUE(reference.OpenAudioStream(file.path(), 1, error)) << error;
+        ASSERT_TRUE(detail.OpenAudioStream(file.path(), 1, error)) << error;
+        std::vector<float> canonical, window;
+        ASSERT_TRUE(reference.ReadAudioStreamSequential(1, 0, 24000, canonical, error)) << error;
+        ASSERT_TRUE(detail.ReadAudioStreamSequential(1, 11800, 600, window, error)) << error;
+        ASSERT_EQ(window.size(), 1200u);
+        const std::vector<exosnap::engine::AudioSampleSpan> expected{{11800, 12400}};
+        EXPECT_EQ(detail.AudioDecodedCoverage(), expected);
+        for (std::size_t i = 0; i < window.size(); ++i)
+            ASSERT_NEAR(window[i], canonical[23600 + i], 1e-6) << "sample=" << i / 2;
+        const auto peak = std::max_element(window.begin(), window.end());
+        ASSERT_NE(peak, window.end());
+        EXPECT_GT(*peak, 0.1f);
+        EXPECT_NEAR(static_cast<double>(std::distance(window.begin(), peak) / 2), 200, 1);
+    }
+}
+
 TEST(EditPlayerEngine, OpenNonexistentFileFails) {
     EditPlayerEngine engine;
     std::string err;
     EXPECT_FALSE(engine.Open(std::filesystem::path("Z:/does/not/exist.mkv"), err));
     EXPECT_FALSE(err.empty());
+}
+
+TEST(EditPlayerEngine, OpeningCancellationDoesNotSurviveIntoPlayback) {
+    const auto fixture = std::filesystem::path(__FILE__).parent_path() / "fixtures" / "reordered_h264.mp4";
+    EditPlayerEngine engine;
+    std::string error;
+    {
+        std::atomic<bool> cancelled{true};
+        EXPECT_FALSE(engine.Open(fixture, error, &cancelled));
+        EXPECT_FALSE(engine.HasVideoStream());
+        cancelled.store(false);
+        ASSERT_TRUE(engine.Open(fixture, error, &cancelled)) << error;
+        cancelled.store(true);
+    }
+    EXPECT_TRUE(engine.DecodeFrameAt(0));
+    EXPECT_TRUE(engine.DecodeFrameAt(1000000));
 }
 
 TEST(EditPlayerEngine, OpenGarbageFileFails) {
@@ -395,6 +549,29 @@ TEST(EditPlaybackPacing, ClockAtZeroStillDiscardsEarlierFrames) {
     EXPECT_FALSE(ShouldConvertDecodedFrame(-1, 0));
 }
 
+// ---- Presentation hold (video waits for the audio clock) -----------------
+
+TEST(EditPlaybackPacing, FrameAheadOfTheClockIsHeldForItsLead) {
+    EXPECT_EQ(PresentationHoldUs(1'500'000, 1'000'000), 500'000);
+}
+
+TEST(EditPlaybackPacing, DueOrPastFrameIsNotHeld) {
+    EXPECT_EQ(PresentationHoldUs(1'000'000, 1'000'000), 0);
+    EXPECT_EQ(PresentationHoldUs(900'000, 1'000'000), 0);
+}
+
+TEST(EditPlaybackPacing, NoClockNeverHolds) {
+    EXPECT_EQ(PresentationHoldUs(1'000'000, -1), 0);
+}
+
+TEST(EditPlaybackPacing, ClockIsExtrapolatedBetweenSamplesUpToTheBound) {
+    EXPECT_EQ(ExtrapolatedClockUs(1'000'000, 12'000, 100'000), 1'012'000);
+    // A clock that stopped advancing must not let video run on without it.
+    EXPECT_EQ(ExtrapolatedClockUs(1'000'000, 5'000'000, 100'000), 1'100'000);
+    EXPECT_EQ(ExtrapolatedClockUs(1'000'000, -3'000, 100'000), 1'000'000);
+    EXPECT_EQ(ExtrapolatedClockUs(-1, 12'000, 100'000), -1);
+}
+
 // ---- ShouldAdmitDemuxedPacket (the demuxer's soft/hard queue rule) --------
 
 // Soft 1s / hard 8s / 8192 packets / peer low water 250ms -- the shipped
@@ -565,6 +742,68 @@ std::filesystem::path TestFixturePath(const char* filename) {
     return std::filesystem::path(EXOSNAP_SOURCE_DIR) / ".workspace" / "test-fixtures" / filename;
 }
 
+TEST(EditPlayerEngine, HardwareSeekReadsBackOnlySelectedAndLookaheadFrames) {
+    using namespace exosnap::engine;
+    const auto fixture = TestFixturePath("audiotest_60fps.mkv");
+    if (!std::filesystem::exists(fixture))
+        GTEST_SKIP() << "optional long-GOP hardware fixture unavailable";
+    struct MeasurementsScope {
+        MeasurementsScope() {
+            EnablePerformanceMeasurements(true);
+        }
+        ~MeasurementsScope() {
+            EnablePerformanceMeasurements(false);
+        }
+    } scope;
+    EditPlayerEngine engine;
+    std::string error;
+    ASSERT_TRUE(engine.Open(fixture, error)) << error;
+    const auto measure = [&](const char* path, auto decode) {
+        const auto readback = ReadPerformanceMeasurement(PerformanceStage::DecodeReadback);
+        const auto normalize = ReadPerformanceMeasurement(PerformanceStage::DecodeNormalize);
+        const auto start = std::chrono::steady_clock::now();
+        const bool succeeded = decode();
+        const auto wall = std::chrono::steady_clock::now() - start;
+        const auto after = ReadPerformanceMeasurement(PerformanceStage::DecodeReadback);
+        std::cout << "seek_measurement path=" << path << " readbacks=" << after.calls - readback.calls
+                  << " readback_ms=" << (after.total_ns - readback.total_ns) / 1e6 << " normalize_ms="
+                  << (ReadPerformanceMeasurement(PerformanceStage::DecodeNormalize).total_ns - normalize.total_ns) / 1e6
+                  << " wall_ms=" << std::chrono::duration<double, std::milli>(wall).count() << '\n';
+        EXPECT_TRUE(succeeded);
+        return after.calls - readback.calls;
+    };
+    const auto cpu_readbacks = measure("bgra", [&] {
+        const auto frame = engine.DecodeFrameAt(800'000);
+        EXPECT_TRUE(frame);
+        if (frame) {
+            EXPECT_GE(frame->pts_us, 800'000);
+            EXPECT_LT(frame->pts_us, 817'000);
+        }
+        return frame.has_value();
+    });
+    if (!cpu_readbacks)
+        GTEST_SKIP() << "D3D11 decode unavailable; software fallback is not a hardware measurement";
+    EXPECT_LE(cpu_readbacks, 1u);
+    std::optional<RawDecodedVideoFrame> held;
+    const auto raw_readbacks = measure("raw", [&] {
+        held = engine.ReadFrameAtRaw(800'000, VideoReadMode::Sequential, 1);
+        return held.has_value();
+    });
+    EXPECT_LE(raw_readbacks, 2u);
+    ASSERT_TRUE(held);
+    EXPECT_LE(held->pts_us, 800'500);
+    EXPECT_LT(800'000 - held->pts_us, 17'000);
+    const auto pixel = held->y_plane[0];
+    const auto before = ReadPerformanceMeasurement(PerformanceStage::DecodeReadback).calls;
+    const auto cached = engine.ReadFrameAtRaw(800'001, VideoReadMode::Sequential, 1);
+    ASSERT_TRUE(cached);
+    EXPECT_EQ(cached->pts_us, held->pts_us);
+    EXPECT_EQ(ReadPerformanceMeasurement(PerformanceStage::DecodeReadback).calls, before);
+    ASSERT_TRUE(engine.ReadFrameAtRaw(100'000, VideoReadMode::RandomAccess));
+    engine.Close();
+    EXPECT_EQ(held->y_plane[0], pixel);
+}
+
 // Sums the Y plane's first row. Not a meaningful image checksum by itself --
 // it exists only to prove the bytes behind y_plane are still the SAME real
 // decoded pixel data across two points in time (a freed/reused buffer would
@@ -612,6 +851,14 @@ TEST(EditPlayerEngine, DecodeRawDeliversRefcountedFramesThatOutliveEngineTeardow
         std::string err;
         ASSERT_TRUE(engine.Open(fixture, err)) << err;
         ASSERT_TRUE(engine.HasVideoStream());
+
+        const auto metadata = engine.AudioMetadata();
+        exosnap::engine::MonitorSelectionSnapshot selection;
+        selection.media_id = metadata.selection_media_id;
+        selection.revision = {1};
+        selection.overlap_confirmed = true;
+        selection.unverified_asset_binding = metadata.unverified_asset_binding;
+        ASSERT_TRUE(engine.SetMonitorSelection(selection, err)) << err;
 
         // No media clock: nothing is presenting these frames, so nothing is
         // discarded before conversion (ShouldConvertDecodedFrame) -- every
@@ -687,4 +934,309 @@ TEST(EditPlayerEngine, DecodeFrameAtRawDetectsNativeHdr10Source) {
     EXPECT_GT(frame->height, 0u);
 }
 
+// The fixture's 1/15360 s time base: a stored timestamp stands for any instant
+// within half a tick of it.
+constexpr int64_t kFixtureHalfTickUs = 32;
+
+TEST(EditPlayerEngine, ForwardPlaybackDoesNotReseekEachFrame) {
+    const auto fixture = std::filesystem::path(__FILE__).parent_path() / "fixtures" / "reordered_h264.mp4";
+    EditPlayerEngine engine;
+    std::string error;
+    ASSERT_TRUE(engine.Open(fixture, error)) << error;
+    for (int64_t index = 0; index < 30; ++index) {
+        const auto target = index * 1'000'000 / 30;
+        const auto frame = engine.ReadFrameAtRaw(target, exosnap::engine::VideoReadMode::Sequential, 1);
+        ASSERT_TRUE(frame) << index;
+        EXPECT_LE(frame->pts_us, target + kFixtureHalfTickUs);
+        EXPECT_LT(target - frame->pts_us, 34'000);
+    }
+    const auto measurements = engine.VideoReadStats();
+    EXPECT_EQ(measurements.seeks, 1u);
+    EXPECT_EQ(measurements.flushes, 1u);
+    EXPECT_EQ(measurements.selected, 30u);
+    EXPECT_LE(measurements.decoded, 31u);
+}
+
+TEST(EditPlayerEngine, ForwardCursorRetainsOwnedFrameAndReseeksOnDiscontinuity) {
+    const auto fixture = std::filesystem::path(__FILE__).parent_path() / "fixtures" / "reordered_h264.mp4";
+    EditPlayerEngine engine;
+    std::string error;
+    ASSERT_TRUE(engine.Open(fixture, error)) << error;
+    const auto first = engine.ReadFrameAtRaw(0, exosnap::engine::VideoReadMode::Sequential, 1);
+    ASSERT_TRUE(first);
+    const auto pixel = first->y_plane[0];
+    ASSERT_TRUE(engine.ReadFrameAtRaw(1'000'000, exosnap::engine::VideoReadMode::Sequential, 1));
+    ASSERT_TRUE(engine.ReadFrameAtRaw(100'000, exosnap::engine::VideoReadMode::Sequential, 1));
+    EXPECT_EQ(engine.VideoReadStats().seeks, 2u);
+    ASSERT_TRUE(engine.ReadFrameAtRaw(200'000, exosnap::engine::VideoReadMode::Sequential, 2));
+    EXPECT_EQ(engine.VideoReadStats().seeks, 3u);
+    engine.Close();
+    EXPECT_EQ(first->y_plane[0], pixel);
+}
+
+TEST(EditPlayerEngine, ForwardCursorHoldsSelectedFrameWithoutDecodingAgain) {
+    const auto fixture = std::filesystem::path(__FILE__).parent_path() / "fixtures" / "reordered_h264.mp4";
+    EditPlayerEngine engine;
+    std::string error;
+    ASSERT_TRUE(engine.Open(fixture, error)) << error;
+    const auto first = engine.ReadFrameAtRaw(1, exosnap::engine::VideoReadMode::Sequential);
+    ASSERT_TRUE(first);
+    const auto decoded = engine.VideoReadStats().decoded;
+    const auto held = engine.ReadFrameAtRaw(2, exosnap::engine::VideoReadMode::Sequential);
+    ASSERT_TRUE(held);
+    EXPECT_EQ(first->pts_us, held->pts_us);
+    EXPECT_EQ(engine.VideoReadStats().decoded, decoded);
+    EXPECT_EQ(engine.VideoReadStats().held, 1u);
+}
+
+TEST(EditPlayerEngine, ForwardCursorNeverSelectsPastRequestedSourceTime) {
+    const auto fixture = std::filesystem::path(__FILE__).parent_path() / "fixtures" / "reordered_h264.mp4";
+    EditPlayerEngine engine;
+    std::string error;
+    ASSERT_TRUE(engine.Open(fixture, error)) << error;
+    constexpr int64_t source_in = 1'000'000;
+    for (const auto mode : {exosnap::engine::VideoReadMode::RandomAccess, exosnap::engine::VideoReadMode::Sequential}) {
+        const auto first = engine.ReadFrameAtRaw(source_in, mode, 7);
+        ASSERT_TRUE(first);
+        ASSERT_EQ(first->pts_us, source_in);
+        const auto before_next = engine.ReadFrameAtRaw(source_in + 33'333 - kFixtureHalfTickUs - 1, mode, 7);
+        ASSERT_TRUE(before_next);
+        EXPECT_EQ(before_next->pts_us, source_in);
+        const auto after_next = engine.ReadFrameAtRaw(source_in + 33'334, mode, 7);
+        ASSERT_TRUE(after_next);
+        EXPECT_GT(after_next->pts_us, source_in);
+        EXPECT_LE(after_next->pts_us, source_in + 33'334);
+        const auto backward = engine.ReadFrameAtRaw(source_in + 1, mode, 8);
+        ASSERT_TRUE(backward);
+        EXPECT_EQ(backward->pts_us, source_in);
+        EXPECT_EQ(first->y_plane[0], backward->y_plane[0]);
+    }
+}
+
+// Stream-copies `source` into Matroska with its default millisecond time base,
+// the way most third-party Matroska files store a 30 fps stream: every third
+// frame's instant (66.667 ms, 166.667 ms, ...) is stamped rounded UP.
+bool RemuxToMillisecondMatroska(const std::filesystem::path& source, const std::filesystem::path& destination) {
+    AVFormatContext* input = nullptr;
+    if (avformat_open_input(&input, source.string().c_str(), nullptr, nullptr) < 0)
+        return false;
+    bool ok = avformat_find_stream_info(input, nullptr) >= 0;
+    AVFormatContext* output = nullptr;
+    ok = ok && avformat_alloc_output_context2(&output, nullptr, "matroska", nullptr) >= 0 && output != nullptr;
+    int video = -1;
+    for (unsigned index = 0; ok && index < input->nb_streams; ++index) {
+        if (input->streams[index]->codecpar->codec_type != AVMEDIA_TYPE_VIDEO || video >= 0)
+            continue;
+        AVStream* stream = avformat_new_stream(output, nullptr);
+        ok = stream != nullptr && avcodec_parameters_copy(stream->codecpar, input->streams[index]->codecpar) >= 0;
+        if (ok) {
+            stream->codecpar->codec_tag = 0;
+            stream->time_base = AVRational{1, 1000};
+            video = static_cast<int>(index);
+        }
+    }
+    ok = ok && video >= 0 && avio_open(&output->pb, destination.string().c_str(), AVIO_FLAG_WRITE) >= 0;
+    ok = ok && avformat_write_header(output, nullptr) >= 0;
+    AVPacket* packet = av_packet_alloc();
+    while (ok && packet != nullptr && av_read_frame(input, packet) >= 0) {
+        if (packet->stream_index == video) {
+            av_packet_rescale_ts(packet, input->streams[video]->time_base, output->streams[0]->time_base);
+            packet->stream_index = 0;
+            packet->pos = -1;
+            ok = av_interleaved_write_frame(output, packet) >= 0;
+        }
+        av_packet_unref(packet);
+    }
+    av_packet_free(&packet);
+    if (ok)
+        ok = av_write_trailer(output) >= 0;
+    if (output != nullptr) {
+        if (output->pb != nullptr)
+            avio_closep(&output->pb);
+        avformat_free_context(output);
+    }
+    avformat_close_input(&input);
+    return ok;
+}
+
+TEST(EditPlayerEngine, MillisecondStampsStillYieldEveryFrameOfTheSourceGrid) {
+    const auto fixture = std::filesystem::path(__FILE__).parent_path() / "fixtures" / "reordered_h264.mp4";
+    ScopedTestMkv remuxed("exosnap-ms-stamped-30fps.mkv");
+    ASSERT_TRUE(RemuxToMillisecondMatroska(fixture, remuxed.path()));
+    EditPlayerEngine engine;
+    std::string error;
+    ASSERT_TRUE(engine.Open(remuxed.path(), error)) << error;
+    // The frame grid of a 30 fps output, rounded to whole microseconds the way
+    // a timeline position is. Strictly at-or-before selection held the
+    // previous frame wherever the stamp was rounded up, showing one frame
+    // twice and the next one never.
+    int64_t previous = -1;
+    for (int64_t index = 0; index < 30; ++index) {
+        const auto target = (index * 1'000'000 + 15) / 30;
+        const auto frame = engine.ReadFrameAtRaw(target, exosnap::engine::VideoReadMode::Sequential, 1);
+        ASSERT_TRUE(frame) << index;
+        EXPECT_GT(frame->pts_us, previous) << "frame " << index << " repeated its predecessor";
+        EXPECT_LE(std::abs(frame->pts_us - target), 500) << index;
+        previous = frame->pts_us;
+    }
+}
+
+TEST(EditPlayerEngine, SourceRelativeTimePreservesSignedOrigins) {
+    EXPECT_EQ(exosnap::engine::SourceRelativeTimeUs(-9'800'000, -10'000'000), 200'000);
+    EXPECT_EQ(exosnap::engine::SourceTimestampUs(200'000, -10'000'000), -9'800'000);
+    EXPECT_EQ(exosnap::engine::SourceRelativeTimeUs(10'200'000, 10'000'000), 200'000);
+    EXPECT_EQ(exosnap::engine::SourceTimestampUs(200'000, 10'000'000), 10'200'000);
+    EXPECT_EQ(exosnap::engine::SourceRelativeFrameTimeUs(-9800, {1, 1000}, -10'000'000), 200'000);
+    EXPECT_EQ(exosnap::engine::SourceRelativeFrameTimeUs(10200, {1, 1000}, 10'000'000), 200'000);
+    EXPECT_EQ(exosnap::engine::SourceRelativeFrameTimeUs(AV_NOPTS_VALUE, {1, 1000}, 10'000'000), 0);
+    EXPECT_EQ(exosnap::engine::SourceRelativeFrameTimeUs(AV_NOPTS_VALUE, {1, 1000}, -10'000'000), 0);
+}
+
+TEST(EditPlayerEngine, SourceRelativeVideoAndAudioIgnoreShiftedContainerOrigins) {
+    const auto fixture = std::filesystem::path(__FILE__).parent_path() / "fixtures" / "timestamp_av.mkv";
+    EditPlayerEngine reference;
+    std::string error;
+    ASSERT_TRUE(reference.Open(fixture, error)) << error;
+    for (const int64_t offset : {0LL, 10'000'000LL}) {
+        ScopedTestMkv shifted("exosnap-timestamp-origin.mkv");
+        ASSERT_TRUE(RemuxTimestampMedia(shifted.path(), offset));
+        const auto metadata = exosnap::engine::ProbeEditMedia(shifted.path());
+        ASSERT_TRUE(metadata.timestamp_origin_us);
+        EXPECT_EQ(*metadata.timestamp_origin_us > 0, offset > 0);
+        const auto keyframes = exosnap::engine::ExtractKeyframeTimestamps(shifted.path());
+        ASSERT_FALSE(keyframes.empty());
+        EXPECT_EQ(keyframes.front(), 0);
+        EditPlayerEngine engine;
+        ASSERT_TRUE(engine.Open(shifted.path(), error)) << error;
+        for (const int64_t target : {200'000LL, 700'000LL, 300'000LL}) {
+            const auto expected = reference.ReadFrameAtRaw(target, exosnap::engine::VideoReadMode::RandomAccess);
+            const auto actual = engine.ReadFrameAtRaw(target, exosnap::engine::VideoReadMode::RandomAccess);
+            ASSERT_TRUE(expected);
+            ASSERT_TRUE(actual) << offset << ": " << target;
+            EXPECT_EQ(actual->pts_us, expected->pts_us);
+            EXPECT_EQ(actual->y_plane[0], expected->y_plane[0]);
+            const auto thumbnail = engine.DecodeFrameAt(target);
+            ASSERT_TRUE(thumbnail);
+            EXPECT_GE(thumbnail->pts_us, target);
+            EXPECT_LT(thumbnail->pts_us, target + 34'000);
+        }
+        std::vector<float> expected_audio, actual_audio;
+        ASSERT_TRUE(reference.DecodeAudioStreamRange(1, 9600, 480, expected_audio, error)) << error;
+        ASSERT_TRUE(engine.DecodeAudioStreamRange(1, 9600, 480, actual_audio, error)) << error;
+        ASSERT_EQ(actual_audio.size(), expected_audio.size());
+        for (size_t i = 0; i < actual_audio.size(); ++i)
+            ASSERT_NEAR(actual_audio[i], expected_audio[i], 0.0005f) << offset << ": " << i;
+        const auto audio = engine.AudioMetadata();
+        ASSERT_EQ(audio.actual_tracks.size(), 1u);
+        const exosnap::engine::MonitorSelectionSnapshot selection{audio.selection_media_id,
+                                                                  {1},
+                                                                  {{audio.actual_tracks.front().track_id, 1.0f, false}},
+                                                                  true,
+                                                                  audio.unverified_asset_binding};
+        ASSERT_TRUE(engine.SetMonitorSelection(selection, error)) << error;
+        ASSERT_TRUE(engine.DecodeAudioRange(9600, 480, actual_audio, error)) << error;
+        ASSERT_EQ(actual_audio.size(), expected_audio.size());
+        for (size_t i = 0; i < actual_audio.size(); ++i)
+            ASSERT_NEAR(actual_audio[i], expected_audio[i], 0.0005f) << offset << ": " << i;
+    }
+}
+
+TEST(EditPlayerEngine, StreamCopyTrimUsesSourceRelativeBoundariesWithShiftedOrigins) {
+    for (const int64_t offset : {0LL, 10'000'000LL}) {
+        ScopedTestMkv shifted("exosnap-copy-origin-source.mkv");
+        ScopedTestMkv copied("exosnap-copy-origin-result.mp4");
+        ASSERT_TRUE(RemuxTimestampMedia(shifted.path(), offset));
+        ASSERT_TRUE(exosnap::engine::ProbeEditMedia(shifted.path()).timestamp_origin_us);
+        const auto result = exosnap::engine::RemuxToProgressiveMp4(shifted.path(), copied.path(),
+                                                                   exosnap::engine::RemuxNoopCallback(), {0, 200'000});
+        ASSERT_TRUE(result.success) << result.message;
+        const auto metadata = exosnap::engine::ProbeEditMedia(copied.path());
+        EXPECT_GT(metadata.duration_us, 0);
+        EXPECT_LE(metadata.duration_us, 1'100'000);
+        EditPlayerEngine engine;
+        std::string error;
+        ASSERT_TRUE(engine.Open(copied.path(), error)) << error;
+        ASSERT_TRUE(engine.ReadFrameAtRaw(100'000, exosnap::engine::VideoReadMode::RandomAccess));
+    }
+}
+
+TEST(EditPlayerEngine, LegacyRawSeekStillSelectsAtOrAfterRequestedTime) {
+    const auto fixture = std::filesystem::path(__FILE__).parent_path() / "fixtures" / "reordered_h264.mp4";
+    EditPlayerEngine engine;
+    std::string error;
+    ASSERT_TRUE(engine.Open(fixture, error)) << error;
+    const auto frame = engine.DecodeFrameAtRaw(1'033'332);
+    ASSERT_TRUE(frame);
+    EXPECT_GE(frame->pts_us, 1'033'332);
+}
+
+TEST(EditPlayerEngine, Decodes420And444WithHardwarePermittedAndForcedSoftware) {
+    struct DecodeMode {
+        std::optional<std::string> previous;
+        DecodeMode() {
+            if (const char* value = std::getenv("EXOSNAP_EDIT_SOFTWARE_DECODE"))
+                previous = value;
+        }
+        ~DecodeMode() {
+            _putenv_s("EXOSNAP_EDIT_SOFTWARE_DECODE", previous ? previous->c_str() : "");
+        }
+    } decode_mode;
+    using exosnap::engine::DecodedPixelFormat;
+    struct Fixture {
+        const char* filename;
+        DecodedPixelFormat format;
+        exosnap::engine::ColorRange range = exosnap::engine::ColorRange::Limited;
+    };
+    const Fixture fixtures[] = {
+        {"h264_420_8.mp4", DecodedPixelFormat::Yuv420P8},
+        {"h264_420_8_full.mp4", DecodedPixelFormat::Yuv420P8, exosnap::engine::ColorRange::Full},
+        {"hevc_420_10.mp4", DecodedPixelFormat::Yuv420P10},
+        {"h264_444_8.mp4", DecodedPixelFormat::Yuv444P8},
+        {"hevc_444_8.mp4", DecodedPixelFormat::Yuv444P8},
+    };
+    for (const bool software : {false, true}) {
+        ASSERT_EQ(_putenv_s("EXOSNAP_EDIT_SOFTWARE_DECODE", software ? "1" : ""), 0);
+        for (const auto& [filename, format, range] : fixtures) {
+            SCOPED_TRACE(filename);
+            SCOPED_TRACE(software ? "forced software" : "hardware permitted");
+            const auto path = std::filesystem::path(__FILE__).parent_path() / "fixtures" / filename;
+            EditPlayerEngine engine;
+            std::string error;
+            ASSERT_TRUE(engine.Open(path, error)) << error;
+            for (const int64_t target : {0LL, 100'000LL, 200'000LL}) {
+                const auto raw = engine.DecodeFrameAtRaw(target);
+                ASSERT_TRUE(raw) << target;
+                EXPECT_EQ(raw->format, format);
+                EXPECT_EQ(raw->range, range);
+                EXPECT_EQ(raw->width, 32u);
+                EXPECT_EQ(raw->height, 32u);
+                ASSERT_NE(raw->y_plane, nullptr);
+                ASSERT_NE(raw->u_plane, nullptr);
+                ASSERT_NE(raw->v_plane, nullptr);
+                if (range == exosnap::engine::ColorRange::Full) {
+                    EXPECT_EQ(raw->y_plane[0], 64);
+                    EXPECT_EQ(raw->y_plane[16], 192);
+                    const auto* decoded = static_cast<const AVFrame*>(raw->backing_frame.get());
+                    EXPECT_EQ(decoded->color_range, AVCOL_RANGE_JPEG);
+                    EXPECT_EQ(decoded->colorspace, AVCOL_SPC_BT709);
+                    if (software)
+                        EXPECT_EQ(decoded->format, AV_PIX_FMT_YUVJ420P);
+                }
+            }
+            const auto frame = engine.DecodeFrameAt(0);
+            ASSERT_TRUE(frame);
+            ASSERT_NE(frame->bgra, nullptr);
+            if (range == exosnap::engine::ColorRange::Full) {
+                for (const int channel : {0, 1, 2}) {
+                    EXPECT_NEAR(frame->bgra[channel], 64, 1);
+                    EXPECT_NEAR(frame->bgra[16 * 4 + channel], 192, 1);
+                }
+            } else {
+                EXPECT_LT(frame->bgra[0], 80);
+                EXPECT_LT(frame->bgra[1], 80);
+                EXPECT_GT(frame->bgra[2], 180);
+            }
+        }
+    }
+}
 } // namespace

@@ -55,6 +55,7 @@ using exosnap::diagnostics::TracePresentEvent;
 // that is not a flip/fullscreen variant classifies as Composed.
 constexpr int kModeComposedFlip = 4;            // PresentMode::Composed_Flip -> Composed
 constexpr int kModeHardwareIndependentFlip = 3; // PresentMode::Hardware_Independent_Flip -> IndependentFlip
+constexpr int kModeHardwareLegacyFlip = 1;      // PresentMode::Hardware_Legacy_Flip -> ExclusiveFullscreen
 
 // A bounded poll of an actual condition -- not a synchronisation sleep. The predicate
 // is the measurement; the ceiling only bounds a hang.
@@ -105,10 +106,22 @@ class FakeTraceBackend final : public IPresentTraceBackend {
         return out;
     }
 
+    std::optional<uint64_t> DrainLostPresentCount() override {
+        std::lock_guard lk(mutex_);
+        const uint64_t lost = lost_pending_;
+        lost_pending_ = 0;
+        return lost;
+    }
+
     // --- test controls -----------------------------------------------------
     void Publish(const TracePresentEvent& event) {
         std::lock_guard lk(mutex_);
         queued_.push_back(event);
+    }
+
+    void LosePresents(uint64_t count) {
+        std::lock_guard lk(mutex_);
+        lost_pending_ += count;
     }
 
     // The trace dying under us: the consume call returns although Stop() never asked.
@@ -128,6 +141,7 @@ class FakeTraceBackend final : public IPresentTraceBackend {
     std::condition_variable closed_cv_;
     bool closed_ = false;
     std::vector<TracePresentEvent> queued_;
+    uint64_t lost_pending_ = 0;
 };
 
 std::function<std::shared_ptr<IPresentTraceBackend>()> FactoryFor(const std::shared_ptr<FakeTraceBackend>& backend) {
@@ -366,6 +380,40 @@ TEST(PresentSession, SettingATargetIsAnAttributionBoundary) {
     session.Stop();
 }
 
+TEST(PresentSession, LostPresentEvidenceSurvivesBatchesAndResetsPerRecording) {
+    auto backend = std::make_shared<FakeTraceBackend>();
+    PresentMonEtwSession session(FactoryFor(backend));
+    ASSERT_TRUE(session.Start());
+    ASSERT_TRUE(WaitUntil([&] { return session.IsOpen(); }));
+
+    const auto pid = ::GetCurrentProcessId();
+    session.SetTargetProcessId(pid);
+    backend->LosePresents(3);
+    backend->Publish(Present(pid, 1'000'000, kModeComposedFlip));
+    auto sample = session.Latest();
+    ASSERT_TRUE(sample.available);
+    ASSERT_TRUE(sample.trace_lost_present_count.has_value());
+    EXPECT_EQ(sample.trace_lost_present_count.value(), 3u);
+    // Lost observations must not inflate the count of decoded presents.
+    EXPECT_EQ(sample.present_count, 1u);
+
+    backend->Publish(Present(pid, 1'100'000, kModeComposedFlip));
+    sample = session.Latest();
+    // New completed presents must preserve previously observed losses.
+    EXPECT_EQ(sample.trace_lost_present_count.value(), 3u);
+
+    backend->LosePresents(2);
+    sample = session.Latest();
+    EXPECT_EQ(sample.trace_lost_present_count.value(), 5u);
+
+    session.SetTargetProcessId(pid);
+    backend->Publish(Present(pid, 2'000'000, kModeComposedFlip));
+    sample = session.Latest();
+    // A subsequent recording has a new attribution window.
+    EXPECT_EQ(sample.trace_lost_present_count.value(), 0u);
+    session.Stop();
+}
+
 TEST(PresentSession, TheBoundaryIsUnconditionalSoAStopToPidZeroStillResets) {
     // This is the case a pid-equality guard would skip and the recording-stop edge
     // depends on: a Monitor or Region recording targets pid 0 exactly like the idle
@@ -388,6 +436,104 @@ TEST(PresentSession, TheBoundaryIsUnconditionalSoAStopToPidZeroStillResets) {
         << "a finished recording's totals must not describe the idle desktop";
     EXPECT_FALSE(session.Latest().available);
     session.Stop();
+}
+
+TEST(PresentSession, DelayedPresentFromBeforeASamePidBoundaryStaysUnavailable) {
+    auto backend = std::make_shared<FakeTraceBackend>();
+    uint64_t current_qpc = 1'000'000;
+    PresentMonEtwSession session(FactoryFor(backend), [&current_qpc] { return current_qpc; });
+    ASSERT_TRUE(session.Start());
+    ASSERT_TRUE(WaitUntil([&] { return session.IsOpen(); }));
+
+    const auto pid = ::GetCurrentProcessId();
+    session.SetTargetProcessId(pid);
+    current_qpc = 2'000'000;
+    session.SetTargetProcessId(pid);
+
+    // The consumer can complete a previous present after the reader resets attribution.
+    backend->Publish(Present(pid, current_qpc - 1, kModeHardwareLegacyFlip, true));
+    EXPECT_FALSE(session.Latest().available);
+    backend->Publish(Present(pid, current_qpc, kModeHardwareLegacyFlip, true));
+    EXPECT_FALSE(session.Latest().available);
+
+    ++current_qpc;
+    backend->Publish(Present(pid, current_qpc, kModeComposedFlip));
+    const auto sample = session.Latest();
+    ASSERT_TRUE(sample.available);
+    EXPECT_EQ(sample.mode, PresentMode::Composed);
+    EXPECT_EQ(sample.present_count, 1u);
+    EXPECT_EQ(sample.discarded_count, 0u);
+    EXPECT_EQ(sample.mode_flip_count, 0u);
+}
+
+TEST(PresentSession, QueuedPresentDoesNotBecomeFreshWhenDrained) {
+    auto backend = std::make_shared<FakeTraceBackend>();
+    const auto ticks_per_second = static_cast<uint64_t>(backend->frequency);
+    uint64_t current_qpc = 100 * ticks_per_second;
+    PresentMonEtwSession session(FactoryFor(backend), [&current_qpc] { return current_qpc; });
+    ASSERT_TRUE(session.Start());
+    ASSERT_TRUE(WaitUntil([&] { return session.IsOpen(); }));
+
+    const auto pid = ::GetCurrentProcessId();
+    session.SetTargetProcessId(pid);
+    backend->Publish(Present(pid, current_qpc + ticks_per_second, kModeHardwareLegacyFlip, true));
+    current_qpc += 17 * ticks_per_second;
+
+    const auto stale = session.Latest();
+    EXPECT_FALSE(stale.available);
+    EXPECT_FALSE(stale.FreshForTarget(pid, std::chrono::steady_clock::now()));
+    EXPECT_EQ(stale.trace_matched_count, 1u);
+    EXPECT_EQ(stale.present_count, 1u);
+
+    backend->Publish(Present(pid, current_qpc - ticks_per_second, kModeComposedFlip));
+    const auto fresh = session.Latest();
+    EXPECT_TRUE(fresh.FreshForTarget(pid, std::chrono::steady_clock::now()));
+    EXPECT_EQ(fresh.mode, PresentMode::Composed);
+    EXPECT_EQ(fresh.present_count, 2u);
+    EXPECT_EQ(fresh.discarded_count, 1u);
+    EXPECT_EQ(fresh.mode_flip_count, 1u);
+
+    backend->Publish(Present(pid, current_qpc + ticks_per_second, kModeHardwareLegacyFlip, true));
+    const auto invalid = session.Latest();
+    EXPECT_EQ(invalid.mode, PresentMode::Composed);
+    EXPECT_EQ(invalid.present_count, 2u);
+    EXPECT_EQ(invalid.trace_drained_count, 1u);
+    EXPECT_EQ(invalid.trace_matched_count, 0u);
+}
+
+TEST(PresentSession, OlderCompletionDoesNotReplaceTheLatestPresent) {
+    auto backend = std::make_shared<FakeTraceBackend>();
+    const auto ticks_per_second = static_cast<uint64_t>(backend->frequency);
+    uint64_t current_qpc = 100 * ticks_per_second;
+    PresentMonEtwSession session(FactoryFor(backend), [&current_qpc] { return current_qpc; });
+    ASSERT_TRUE(session.Start());
+    ASSERT_TRUE(WaitUntil([&] { return session.IsOpen(); }));
+
+    const auto pid = ::GetCurrentProcessId();
+    session.SetTargetProcessId(pid);
+    current_qpc += 17 * ticks_per_second;
+    backend->Publish(Present(pid, current_qpc, kModeComposedFlip));
+    backend->Publish(Present(pid, current_qpc - 16 * ticks_per_second, kModeHardwareLegacyFlip, true));
+
+    const auto latest = session.Latest();
+    EXPECT_TRUE(latest.available);
+    EXPECT_EQ(latest.mode, PresentMode::Composed);
+    EXPECT_EQ(latest.trace_drained_count, 2u);
+    EXPECT_EQ(latest.trace_matched_count, 2u);
+    EXPECT_EQ(latest.present_count, 2u);
+    EXPECT_EQ(latest.discarded_count, 1u);
+
+    backend->Publish(Present(pid, current_qpc - 1, kModeHardwareIndependentFlip));
+    const auto later_drain = session.Latest();
+    EXPECT_EQ(later_drain.mode, PresentMode::Composed);
+    EXPECT_EQ(later_drain.metadata.observed_at, latest.metadata.observed_at);
+    EXPECT_EQ(later_drain.trace_drained_count, 1u);
+    EXPECT_EQ(later_drain.trace_matched_count, 1u);
+    EXPECT_EQ(later_drain.present_count, 3u);
+
+    current_qpc += ticks_per_second / 100;
+    backend->Publish(Present(pid, current_qpc, kModeComposedFlip));
+    EXPECT_DOUBLE_EQ(session.Latest().present_interval_ms, 10.0);
 }
 
 TEST(PresentSession, PresentsFromAnotherProcessNeverEnterTheAttributionWindow) {

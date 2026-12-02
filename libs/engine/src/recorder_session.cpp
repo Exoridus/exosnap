@@ -1,16 +1,38 @@
+#include "audio_runtime_graph.h"
+#include <cstdint>
+#include <cwchar>
+#include <exosnap/engine/background_io.h>
+#include <exosnap/engine/mic_dsp_config.h>
+#include <exosnap/engine/record_request_id.h>
 #include <exosnap/engine/recorder_session.h>
+#include <exosnap/engine/recording_media_types.h>
 
 #include "audio_thread.h"
 #include "brickwall_limiter.h"
+#include "exosnap/engine/audio_track_model.h"
+#include "exosnap/engine/codec_types.h"
+#include "exosnap/engine/error_types.h"
+#include "exosnap/engine/interfaces/IAudioCaptureSource.h"
+#include "exosnap/engine/output_geometry.h"
+#include "exosnap/engine/pipeline_diagnostics.h"
+#include "exosnap/engine/preview_tap.h"
+#include "exosnap/engine/session_stats.h"
+#include "exosnap/engine/split_trigger_source.h"
 #include "finalize_join_policy.h"
 #include "mic_dsp_audio_src.h"
 #include "mixed_audio_src.h"
 #include "mux_thread.h"
+#include "pipeline_diagnostics_aggregator.h"
+#include "premux_state.h"
+#include "production_runtime.h"
+#include "recording_media_index.h"
 #include "session_callback_gate.h"
 #include "session_internal.h"
 #include "session_outcome.h"
+#include "session_request_gate.h"
 #include "session_stats_collector.h"
 #include "session_stop_reset.h"
+#include "shared_audio_capture.h"
 #include "split_sentinel_policy.h"
 #include "video_thread.h"
 #include "wasapi_capture_src.h"
@@ -27,8 +49,14 @@
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
+#include <functional>
 #include <memory>
+#include <mutex>
+#include <optional>
+#include <span>
 #include <string>
+#include <system_error>
+#include <utility>
 #include <vector>
 
 namespace exosnap::engine {
@@ -138,15 +166,12 @@ struct RecorderSession::Impl {
     // session gets an untouched one.
     std::mutex state_mutex;
     std::shared_ptr<SessionState> state = std::make_shared<SessionState>();
+    std::shared_ptr<ProductionRuntime> runtime = std::make_shared<ProductionRuntime>();
+    uint64_t output_generation = 0;
     bool workers_leaked = false; // guarded by state_mutex
-    // A Stop() that arrives outside Record()'s active-recording window (see
-    // session_stop_reset.h). Deliberately NOT on SessionState: it must survive
-    // the state swap above. Guarded by state_mutex.
-    PendingStopTracker pending_stop;
-    // The request the currently running Record() call was started with, so Stop()
-    // can tell a stop meant for this recording from one left over by an earlier
-    // one. Guarded by state_mutex.
-    RecordRequestId active_request = kUnscopedRecordRequest;
+    // Request admission and pre-start cancellation outlive each SessionState.
+    // Their shared-state selection uses this same mutex.
+    SessionRequestGate requests;
     // Outbound-callback gate of the running Record() call (session_callback_gate.h).
     // Replaced, never reopened, per call; guarded by state_mutex. Null until the
     // first Record().
@@ -158,19 +183,14 @@ struct RecorderSession::Impl {
     PreviewSharedHandleCallback preview_shared_handle_callback;
     PreviewFramePublishedCallback preview_frame_published_callback;
     SegmentCallback segment_callback;
+    BackgroundIoAdmission background_io_admission;
     uint64_t diagnostics_generation{0};
-    std::atomic<bool> recording{false};
-
-    std::shared_ptr<SessionState> State() {
-        std::lock_guard lk(state_mutex);
-        return state;
-    }
 
     // The state a live command naming request_id may act on, or null when that
     // request is not the one Record() is running (see RecordRequestMatches).
     std::shared_ptr<SessionState> StateForRequest(RecordRequestId request_id) {
         std::lock_guard lk(state_mutex);
-        if (!RecordRequestMatches(active_request, request_id))
+        if (!RecordRequestMatches(requests.active_request, request_id))
             return nullptr;
         return state;
     }
@@ -186,6 +206,7 @@ RecorderSession::RecorderSession() : m_impl(new Impl{}) {
 RecorderSession::~RecorderSession() {
     if (m_impl->gate)
         m_impl->gate->Close();
+    m_impl->runtime->RequestShutdown();
     delete m_impl;
 }
 
@@ -412,9 +433,9 @@ bool RecorderSession::Validate(const RecorderConfig& config, RecorderResult* out
         }
     }
 
-    if (config.record_audio) {
+    if (!config.resolved_audio_plan && config.record_audio) {
         if (config.audio_track_plan.tracks.size() > CodecPrivateData::kMaxAudioTracks) {
-            return fail(E_INVALIDARG, ErrorPhase::Prepare, "audio_track_plan: max 3 audio tracks supported");
+            return fail(E_INVALIDARG, ErrorPhase::Prepare, "audio_track_plan: max 8 audio tracks supported");
         }
 
         // track_index is the position a worker writes into -- codec-private slots,
@@ -477,21 +498,9 @@ bool RecorderSession::Validate(const RecorderConfig& config, RecorderResult* out
 // ---------------------------------------------------------------------------
 
 void RecorderSession::Stop(RecordRequestId request_id) {
-    std::shared_ptr<SessionState> st;
-    {
-        std::lock_guard lk(m_impl->state_mutex);
-        const bool recording = m_impl->recording.load();
-        // A stop that names a recording other than the one running belongs to a
-        // recording that has already ended; applying it would cut short a session
-        // its caller never meant to touch.
-        if (recording && !RecordRequestMatches(m_impl->active_request, request_id)) {
-            return;
-        }
-        st = m_impl->state;
-        // Only a Stop() outside the active-recording window needs to survive into
-        // the next Record() call — see session_stop_reset.h.
-        m_impl->pending_stop.NoteStop(recording, request_id);
-    }
+    const auto st = m_impl->requests.SelectForStop(m_impl->state_mutex, m_impl->state, request_id);
+    if (!st)
+        return;
     st->pause_requested.store(false);
     st->caller_stop_requested.store(true);
     st->RequestCleanStop();
@@ -501,7 +510,7 @@ void RecorderSession::Pause(RecordRequestId request_id) {
     std::shared_ptr<SessionState> st;
     {
         std::lock_guard lk(m_impl->state_mutex);
-        if (!RecordRequestMatches(m_impl->active_request, request_id))
+        if (!RecordRequestMatches(m_impl->requests.active_request, request_id))
             return;
         st = m_impl->state;
     }
@@ -512,7 +521,7 @@ void RecorderSession::Resume(RecordRequestId request_id) {
     std::shared_ptr<SessionState> st;
     {
         std::lock_guard lk(m_impl->state_mutex);
-        if (!RecordRequestMatches(m_impl->active_request, request_id))
+        if (!RecordRequestMatches(m_impl->requests.active_request, request_id))
             return;
         st = m_impl->state;
     }
@@ -525,18 +534,11 @@ bool RecorderSession::RequestSplit(SplitTriggerSource source, RecordRequestId re
     // meaning, and the mux samples the sequence counter when it starts, so an
     // increment made before that would be absorbed without a boundary. The
     // caller learns of the drop so its own pending flag does not outlive it.
-    if (!m_impl->recording.load())
+    const auto st = m_impl->requests.SelectForSplit(m_impl->state_mutex, m_impl->state, request_id);
+    if (!st)
         return false;
-    {
-        // Same reason Stop() checks: a split queued for a recording that has
-        // ended must not land in the one that followed it.
-        std::lock_guard lk(m_impl->state_mutex);
-        if (!RecordRequestMatches(m_impl->active_request, request_id))
-            return false;
-    }
     // Record the trigger (for logging) before bumping the sequence so the
     // observing thread sees a consistent (seq, trigger) pair.
-    const auto st = m_impl->State();
     // Compare-exchange, not a store: two requesters (a hotkey and the size
     // monitor) must not lose each other's trigger bit, and the sequence and the
     // trigger have to become visible together or the consumer can pair a
@@ -548,6 +550,17 @@ bool RecorderSession::RequestSplit(SplitTriggerSource source, RecordRequestId re
     return true;
 }
 
+bool RecorderSession::SetAudioSourceMuted(const AudioSourceId& id, bool muted, RecordRequestId request_id) {
+    const auto state = m_impl->StateForRequest(request_id);
+    if (!state)
+        return false;
+    std::shared_ptr<AudioRuntimeGraph> graph;
+    {
+        std::lock_guard lock(state->attachment_mutex);
+        graph = state->audio_runtime_graph;
+    }
+    return graph && graph->SetSourceMuted(id, muted);
+}
 void RecorderSession::SetAudioSourceMuted(AudioSourceKind kind, bool muted, RecordRequestId request_id) noexcept {
     // Gated on the request, not on the workers being up: between Record()'s
     // state reset and its worker start the mask already belongs to this
@@ -569,38 +582,65 @@ void RecorderSession::SetSegmentCallback(SegmentCallback cb) {
     m_impl->segment_callback = std::move(cb);
 }
 
-void RecorderSession::RequestFrameSnapshot(FrameSnapshotCallback callback, RecordRequestId request_id) {
-    std::shared_ptr<SessionState> st;
-    std::shared_ptr<SessionCallbackGate> gate;
-    {
-        std::lock_guard lk(m_impl->state_mutex);
-        if (!RecordRequestMatches(m_impl->active_request, request_id) || !m_impl->gate)
-            return;
-        st = m_impl->state;
-        gate = m_impl->gate;
-    }
-    std::lock_guard lk(st->snapshot_callback_mutex);
-    if (st->snapshot_requested.load())
-        return; // already pending -- ignore
-    // The video thread fires this; it is one of the workers Record() may abandon.
-    st->snapshot_callback = [gate, cb = std::move(callback)](bool ok, uint32_t w, uint32_t h, std::vector<uint8_t> bgra,
-                                                             const std::string& err) {
-        gate->Invoke([&] { cb(ok, w, h, std::move(bgra), err); });
-    };
-    st->snapshot_requested.store(true);
+void RecorderSession::SetBackgroundIoAdmission(BackgroundIoAdmission admission) {
+    std::lock_guard lock(m_impl->state_mutex);
+    m_impl->background_io_admission = std::move(admission);
 }
 
-std::optional<AppliedWebcamOverlay> RecorderSession::UpdateWebcamOverlay(const WebcamOverlayLive& overlay,
-                                                                         RecordRequestId request_id) {
+bool RecorderSession::HasCommittedRecordingClipInterval(RecordRequestId request_id) const {
+    const auto state = m_impl->StateForRequest(request_id);
+    if (!state)
+        return false;
+    std::shared_ptr<RecordingMediaIndex> index;
+    {
+        std::lock_guard lock(state->attachment_mutex);
+        index = state->media_index;
+    }
+    return index && index->has_closed_clip_interval();
+}
+
+Outcome<MediaIndexSnapshot> RecorderSession::FreezeRecordingMediaIndex(RecordRequestId request_id) {
+    const auto state = m_impl->StateForRequest(request_id);
+    std::shared_ptr<RecordingMediaIndex> index;
+    if (state) {
+        std::lock_guard lock(state->attachment_mutex);
+        index = state->media_index;
+    }
+    if (!index) {
+        EngineError error;
+        error.code = EngineErrorCode::IndexNotReady;
+        error.owner = EngineModule::MediaIndex;
+        error.context = "No committed index is attached to this recording";
+        error.retryability = Retryability::Transient;
+        return error;
+    }
+    return index->Freeze();
+}
+
+void RecorderSession::RequestFrameSnapshot(FrameSnapshotCallback callback, RecordRequestId request_id) {
+    std::shared_ptr<SessionState> st;
+    {
+        std::lock_guard lk(m_impl->state_mutex);
+        if (!RecordRequestMatches(m_impl->requests.active_request, request_id) || !m_impl->gate)
+            return;
+        st = m_impl->state;
+    }
+    st->AdmitSnapshot(std::move(callback));
+}
+
+std::optional<ConfigRevision> RecorderSession::CompositedVisualSceneRevision(RecordRequestId request_id) const {
     const auto st = m_impl->StateForRequest(request_id);
     if (!st)
         return std::nullopt;
-    if (st->config.webcam.frame_provider == nullptr) {
-        return std::nullopt;
-    }
-    return st->UpdateWebcamOverlay(overlay);
+    return ConfigRevision{st->composited_visual_scene_revision.load(std::memory_order_acquire)};
 }
 
+std::optional<uint64_t> RecorderSession::CompositedVisualSceneSequence(RecordRequestId request_id) const {
+    const auto st = m_impl->StateForRequest(request_id);
+    if (!st)
+        return std::nullopt;
+    return st->composited_visual_scene_sequence.load(std::memory_order_acquire);
+}
 // ---------------------------------------------------------------------------
 // Record  (blocking)
 // ---------------------------------------------------------------------------
@@ -612,6 +652,11 @@ RecordRequestId NextRecordRequestId() noexcept {
 }
 
 RecorderResult RecorderSession::Record(const RecorderConfig& config, RecordRequestId request_id) {
+    return RecordImpl(config, request_id, {});
+}
+
+RecorderResult RecorderSession::RecordImpl(const RecorderConfig& config, RecordRequestId request_id,
+                                           const std::function<void()>& on_prepared_output) {
     // Validate first
     RecorderResult validationResult;
     if (!Validate(config, &validationResult)) {
@@ -619,7 +664,7 @@ RecorderResult RecorderSession::Record(const RecorderConfig& config, RecordReque
         // applied to the next Record() instead, which is a different recording.
         {
             std::lock_guard lk(m_impl->state_mutex);
-            (void)m_impl->pending_stop.Consume(request_id);
+            (void)m_impl->requests.pending_stop.Consume(request_id);
         }
         return validationResult;
     }
@@ -628,6 +673,9 @@ RecorderResult RecorderSession::Record(const RecorderConfig& config, RecordReque
     // When the user selected MP4, redirect the engine to a transient MKV path;
     // the app layer handles the remux and deletion after this call returns.
     RecorderConfig engine_config = config;
+    const bool record_audio =
+        config.resolved_audio_plan ? !config.resolved_audio_plan->tracks.empty() : config.record_audio;
+    engine_config.record_audio = record_audio;
     if (config.container == Container::Mp4) {
         engine_config.container = Container::Matroska;
         engine_config.output_path = DeriveTransientMkvPath(config.output_path);
@@ -640,20 +688,25 @@ RecorderResult RecorderSession::Record(const RecorderConfig& config, RecordReque
     std::shared_ptr<SessionState> state_ptr;
     std::shared_ptr<SessionCallbackGate> gate;
     bool pre_stop = false;
+    SessionRequestScope request_scope(m_impl->state_mutex, m_impl->requests);
     {
         std::lock_guard lk(m_impl->state_mutex);
-        if (m_impl->workers_leaked) {
-            m_impl->state = std::make_shared<SessionState>();
+        if (m_impl->workers_leaked || m_impl->runtime->gpu_stalled()) {
+            m_impl->runtime->RequestShutdown();
+            m_impl->runtime = std::make_shared<ProductionRuntime>();
             m_impl->workers_leaked = false;
         }
+        m_impl->state = std::make_shared<SessionState>();
         state_ptr = m_impl->state;
-        m_impl->active_request = request_id;
+        state_ptr->background_io_admission = m_impl->background_io_admission;
+        m_impl->requests.active_request = request_id;
         // Consumed here (under the same lock as the swap above) so a Stop() that
         // raced ahead of this Record() call is honored regardless of whether the
         // swap just happened — see session_stop_reset.h. A stop naming a different
         // request is dropped by the same call.
-        pre_stop = m_impl->pending_stop.Consume(request_id);
+        pre_stop = m_impl->requests.pending_stop.Consume(request_id);
         gate = m_impl->gate = std::make_shared<SessionCallbackGate>();
+        state_ptr->callback_gate = gate;
 
         // Reset session state -- still under the lock. A Stop(), Pause(), mute or
         // snapshot that lands after the consume above then cannot be wiped by the
@@ -669,13 +722,14 @@ RecorderResult RecorderSession::Record(const RecorderConfig& config, RecordReque
         // stop token this call must start with is the last word.
         ResetStopRequestedForNewSession(st, pre_stop);
         st.config = engine_config;
-        st.SeedWebcamOverlayFromConfig();
-        if (!config.record_audio) {
+        st.production_runtime = m_impl->runtime;
+        if (!record_audio) {
             st.audio_track_count = 0;
         } else {
-            st.audio_track_count = config.audio_track_plan.tracks.empty()
-                                       ? 1u
-                                       : static_cast<uint32_t>(config.audio_track_plan.tracks.size());
+            st.audio_track_count =
+                config.resolved_audio_plan ? static_cast<uint32_t>(config.resolved_audio_plan->tracks.size())
+                : config.audio_track_plan.tracks.empty() ? 1u
+                                                         : static_cast<uint32_t>(config.audio_track_plan.tracks.size());
         }
         {
             LARGE_INTEGER qpc, freq;
@@ -719,15 +773,41 @@ RecorderResult RecorderSession::Record(const RecorderConfig& config, RecordReque
         st.diagnostics.Reset(++m_impl->diagnostics_generation, MakeDiagnosticsStaticConfig(engine_config));
     }
 
+    auto retireSnapshot = [&](const std::string& detail) {
+        if (auto pending = state_ptr->RetireSnapshot())
+            pending(false, 0, 0, {}, detail);
+    };
     auto failPrepare = [&](int32_t hr, const std::string& detail) -> RecorderResult {
+        state_ptr->RequestCleanStop();
+        if (state_ptr->audio_runtime_graph)
+            state_ptr->audio_runtime_graph->Start();
+        retireSnapshot("recording preparation ended before a frame could be captured");
         RecorderResult r;
         r.succeeded = false;
         r.error_code = hr;
         r.error_phase = ErrorPhase::Prepare;
         r.error_detail = detail;
-        m_impl->recording.store(false);
+        m_impl->requests.recording.store(false);
         return r;
     };
+
+    const auto runtime = state_ptr->production_runtime;
+    if (!runtime->audio_registry())
+        runtime->SetAudioRegistry(std::make_shared<SharedAudioCaptureRegistry>());
+    RuntimeOutputCommand output_command;
+    output_command.command_id = NewId<CommandId>();
+    output_command.expected_revision = runtime->revision();
+    output_command.output_generation = {++m_impl->output_generation};
+    output_command.content_key = RuntimeConfigContentKey(engine_config);
+    const auto prepared_output = runtime->PrepareOutput(state_ptr, std::move(output_command));
+    if (!prepared_output.succeeded())
+        return failPrepare(E_FAIL, prepared_output.error()->context);
+    {
+        std::lock_guard lock(state_ptr->attachment_mutex);
+        state_ptr->file_output = *prepared_output.value();
+    }
+    if (on_prepared_output)
+        on_prepared_output();
 
     auto createAudioSource = [&](AudioSourceKind kind) -> std::unique_ptr<IAudioCaptureSource> {
         switch (kind) {
@@ -767,8 +847,24 @@ RecorderResult RecorderSession::Record(const RecorderConfig& config, RecordReque
     };
 
     std::vector<std::shared_ptr<AudioThread>> audioWorkers;
-    if (!config.record_audio) {
+    if (!record_audio) {
         // Video-only path: no audio workers.
+    } else if (config.resolved_audio_plan) {
+        std::string error;
+        auto graph = AudioRuntimeGraph::Prepare(
+            *config.resolved_audio_plan, runtime->audio_registry(), state_ptr->session_start_qpc_100ns * 100,
+            config.audio_codec == AudioCodec::Opus ? 48000u : config.audio_sample_rate, config.audio_channels,
+            config.audio_clock_slaving_enabled, error);
+        if (!graph)
+            return failPrepare(E_FAIL, error);
+        {
+            std::lock_guard lock(state_ptr->attachment_mutex);
+            state_ptr->audio_runtime_graph = graph;
+        }
+        auto tracks = graph->TakeTracks();
+        for (size_t index = 0; index < tracks.size(); ++index)
+            audioWorkers.push_back(
+                std::make_shared<AudioThread>(state_ptr, std::move(tracks[index]), static_cast<uint32_t>(index)));
     } else if (config.audio_track_plan.tracks.empty()) {
         auto source = std::make_unique<WasapiLoopbackSrc>();
         audioWorkers.push_back(std::make_shared<AudioThread>(
@@ -840,7 +936,19 @@ RecorderResult RecorderSession::Record(const RecorderConfig& config, RecordReque
         }
     }
 
-    m_impl->recording.store(true);
+    const auto attached_output = runtime->AttachOutput(state_ptr->file_output);
+    if (!attached_output.succeeded())
+        return failPrepare(E_FAIL, attached_output.error()->context);
+    if (state_ptr->stop_requested.load())
+        state_ptr->RequestCleanStop();
+    if (state_ptr->audio_runtime_graph) {
+        std::weak_ptr<SessionState> weak_state = state_ptr;
+        state_ptr->audio_runtime_graph->Start([weak_state](std::string error) {
+            if (const auto state = weak_state.lock())
+                state->RecordFailure(E_FAIL, ErrorPhase::AudioCapture, error);
+        });
+    }
+    m_impl->requests.recording.store(true);
 
     // Start stats collector (Stop() joins its thread before Record returns, so
     // a plain reference into the shared state is safe here).
@@ -853,7 +961,7 @@ RecorderResult RecorderSession::Record(const RecorderConfig& config, RecordReque
     // Workers are shared_ptr-owned: each Start() hands the running thread shared
     // ownership of its worker (and through it the SessionState), so abandoning a
     // stalled worker below leaks the thread but never dangles what it touches.
-    auto videoThread = std::make_shared<VideoThread>(state_ptr);
+    auto videoThread = runtime->AcquireVideoWorker(state_ptr);
     auto muxThread = std::make_shared<MuxThread>(state_ptr);
 
     for (auto& worker : audioWorkers) {
@@ -874,7 +982,7 @@ RecorderResult RecorderSession::Record(const RecorderConfig& config, RecordReque
     // handle becomes invalid once the std::thread is joined.
     std::vector<HANDLE> allHandles;
     allHandles.reserve(audioWorkers.size() + 2);
-    allHandles.push_back(videoThread->NativeHandle());
+    allHandles.push_back(state_ptr->file_output->VideoEndedHandle());
     for (auto& worker : audioWorkers) {
         allHandles.push_back(worker->NativeHandle());
     }
@@ -941,7 +1049,10 @@ RecorderResult RecorderSession::Record(const RecorderConfig& config, RecordReque
         // destructors don't detach a still-running thread (order matches producerHandles:
         // video at 0, audio at 1..n). Timed-out workers stay unsignaled and are detached.
         if (!jr.signaled.empty() && jr.signaled[0]) {
-            videoJoined = videoThread->Join(0);
+            videoJoined = true;
+            if (const auto native = videoThread->NativeHandle();
+                native && WaitForSingleObject(native, 0) == WAIT_OBJECT_0)
+                (void)videoThread->Join(0);
         }
         for (size_t i = 0; i < audioWorkers.size(); ++i) {
             if (jr.signaled[1 + i]) {
@@ -1023,7 +1134,7 @@ RecorderResult RecorderSession::Record(const RecorderConfig& config, RecordReque
     // Stop stats collector
     statsCollector.Stop();
 
-    m_impl->recording.store(false);
+    m_impl->requests.recording.store(false);
 
     // Any worker that missed its join is now abandoned — but it stays alive
     // through its own shared ownership (worker thread -> worker -> state).
@@ -1042,19 +1153,7 @@ RecorderResult RecorderSession::Record(const RecorderConfig& config, RecordReque
         }
     }
 
-    // A snapshot nobody served (requested before the first frame of a recording
-    // that never got one) would otherwise leave its caller waiting forever.
-    {
-        FrameSnapshotCallback pending;
-        {
-            std::lock_guard lk(state_ptr->snapshot_callback_mutex);
-            pending = std::move(state_ptr->snapshot_callback);
-            state_ptr->snapshot_callback = nullptr;
-            state_ptr->snapshot_requested.store(false);
-        }
-        if (pending)
-            pending(false, 0, 0, {}, "the recording ended before a frame could be captured");
-    }
+    retireSnapshot("the recording ended before a frame could be captured");
 
     // From here no worker may reach the caller: a joined one is gone, an
     // abandoned one finds the gate closed (session_callback_gate.h).
@@ -1068,12 +1167,11 @@ RecorderResult RecorderSession::Record(const RecorderConfig& config, RecordReque
     {
         auto& st = *state_ptr;
 
-        std::lock_guard flk(st.failure_mutex);
-        if (st.failure_recorded) {
+        if (const auto failure = st.FailureSnapshot()) {
             result.succeeded = false;
-            result.error_code = st.failure.error_code;
-            result.error_phase = st.failure.error_phase;
-            result.error_detail = st.failure.error_detail;
+            result.error_code = failure->error_code;
+            result.error_phase = failure->error_phase;
+            result.error_detail = failure->error_detail;
         } else {
             result.succeeded = true;
             result.error_code = S_OK;
@@ -1113,22 +1211,6 @@ RecorderResult RecorderSession::Record(const RecorderConfig& config, RecordReque
                                        ": no byte progress for " + std::to_string(kFinalizeStallWindowMs) + " ms]";
             }
         }
-    }
-
-    // Cancel any pending frame snapshot request — VideoThread has stopped so the
-    // callback will never fire from the capture loop.  Fire it with an error here.
-    {
-        FrameSnapshotCallback pending_cb;
-        {
-            std::lock_guard slk(state_ptr->snapshot_callback_mutex);
-            if (state_ptr->snapshot_requested.load()) {
-                pending_cb = std::move(state_ptr->snapshot_callback);
-                state_ptr->snapshot_callback = nullptr;
-                state_ptr->snapshot_requested.store(false);
-            }
-        }
-        if (pending_cb)
-            pending_cb(false, 0, 0, {}, "recording session ended before snapshot completed");
     }
 
     // Final stats snapshot
@@ -1189,12 +1271,10 @@ RecorderResult RecorderSession::Record(const RecorderConfig& config, RecordReque
         }
     }
 
-    // Compute skew in result stats
-    if (result.stats.video_duration_ns > 0 && result.stats.audio_duration_ns > 0) {
-        double vd = static_cast<double>(result.stats.video_duration_ns) / 1e6;
-        double ad = static_cast<double>(result.stats.audio_duration_ns) / 1e6;
-        result.stats.duration_skew_ms = (vd > ad) ? (vd - ad) : (ad - vd);
-    }
+    const DurationSkew skew =
+        ComputeDurationSkew(result.stats.mux_video_progress_ns, result.stats.aligned_audio_duration_ns);
+    result.stats.duration_skew_ms = skew.ms;
+    result.stats.duration_skew_available = skew.available;
 
     // Final frozen diagnostics snapshot (Completed/Failed). The stats collector is
     // already stopped, so this is the single source of the terminal snapshot and no
@@ -1203,18 +1283,11 @@ RecorderResult RecorderSession::Record(const RecorderConfig& config, RecordReque
         const auto diag_now = std::chrono::steady_clock::now();
         const DiagnosticsLifecycle lifecycle =
             result.succeeded ? DiagnosticsLifecycle::Completed : DiagnosticsLifecycle::Failed;
-        const RecordingDiagnosticsSnapshot snapshot =
+        RecordingDiagnosticsSnapshot snapshot =
             state_ptr->diagnostics.BuildSnapshot(diag_now, result.stats, lifecycle, result.stats.elapsed_seconds);
+        if (state_ptr->config.visual_scene)
+            snapshot.visual_runtime = state_ptr->config.visual_scene->Counters();
         m_impl->diagnostics_callback(snapshot);
-    }
-
-    // Discard any Stop() that arrived after m_impl->recording dropped above (e.g.
-    // an extra click during finalize) — it targets this already-finishing session,
-    // not the next Record() call.
-    {
-        std::lock_guard lk(m_impl->state_mutex);
-        m_impl->pending_stop.Clear();
-        m_impl->active_request = kUnscopedRecordRequest;
     }
 
     return result;

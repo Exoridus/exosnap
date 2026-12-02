@@ -4,6 +4,24 @@ ExoSnap is built with and distributes components from the following third-party
 projects. This document identifies each component, its version (where
 deterministically known), its license, and its linkage or deployment role.
 
+## Setup bootstrapper dependencies
+
+The offline Setup bundle contains its own UI runtime, separate from the
+application installed by the MSI. Its native bootstrapper links the official
+WiX Toolset 4.0.5 `WixToolset.BalUtil` and `WixToolset.DUtil` static libraries and
+uses the `WixToolset.BootstrapperCore.Native` headers. The NuGet archives are
+pinned by SHA-256 in `apps/setup/CMakeLists.txt`.
+
+- **Project:** https://github.com/wixtoolset/wix
+- **License:** Microsoft Reciprocal License (MS-RL)
+- **Bundled license:** `licenses/wix.txt` in the Setup UI payload
+- **Source:** https://github.com/wixtoolset/wix/tree/v4.0.5
+
+Setup also embeds the same Qt and font license texts as the application and
+private Microsoft Visual C++ runtime DLLs to render its UI before the system
+redistributable is installed. The permanent chained redistributable remains the
+application's shared runtime prerequisite.
+
 ## Bundled dependencies
 
 The license text for each shipped dependency is installed into the `licenses/`
@@ -113,6 +131,81 @@ directory alongside the ExoSnap binary.
   vendored unmodified; provenance and per-file hashes are in
   `libs/update/third_party/monocypher/NOTICE.md`.
 
+### SDL3
+
+- **Version:** 3.4.20 (official Visual C++ development archive, pinned by SHA-256)
+- **Project:** https://github.com/libsdl-org/SDL
+- **License:** zlib, Copyright (C) 1997-2026 Sam Lantinga.
+- **Linkage:** dynamic; the Windows x64 runtime is loaded from the application directory.
+- **Bundled files:** `SDL3.dll` from the official archive's `lib/x64` directory,
+  next to `exosnap.exe` in MSI and portable packages.
+- **Bundled licenses:** `licenses/sdl3.txt` (the archive's `LICENSE.txt`).
+- **Role:** gamepad input for the recording overlay.
+
+### Controller artwork
+
+- **2D artwork revisions and additional layouts:** ExoSnap contributors.
+  All controller layouts were substantially reworked, including the Steam
+  Controller and Steam Deck layouts. Contributions include redrawn wireframe
+  contours and controls, consistent line weights, separate moving parts,
+  pressure and knockout surfaces, clipping and additional variants.
+- **Source:** AL2009man / Al. Lopez, Gamepad Asset Pack
+- **License:** MIT, Copyright (c) 2024 Al. Lopez
+- **Bundled license and credits:** `licenses/gamepad-al2009man.txt` and
+  `licenses/gamepad-al2009man-notice.txt`
+- **Role:** editable SVG sources and JSON mappings compiled into the native
+  controller widget's resources, also used by the HTML artwork viewer.
+- **Modifications:** transparent line artwork, separate moving controls, pressure
+  surfaces, alternate layouts and vendor-neutral generic controls.
+- **Generic controller body:** redrawn from `Others/Amazon Luna/Luna_Diagram_Simple.png`
+  in Nicolae (Xelu) Berbece's Free Controller & Key Prompts, updated by Paul Paun
+  (2021), https://thoseawesomeguys.com/prompts/ (CC0-1.0). The controls remain
+  adapted from the MIT-licensed AL2009man pack.
+- **GameCube artwork:** retraced from `styles/gcn/gamecube_*.svg` in
+  https://github.com/datkat21/ControllerOverlays (GPL-3.0-only). Modified as
+  transparent line artwork with separate controls and pressure surfaces,
+  without decorative branding. Its GPL version 3 terms are retained separately
+  from the application's GPL-3.0-or-later license. The GPL text is included in
+  the root `LICENSE`. Editable sources are `gamecube/source.svg` and `mapping.json`
+  in the repository's controller artwork directory.
+- **GameCube label:** START/PAUSE is outlined Inter SemiBold, Copyright (c) 2016
+  The Inter Project Authors, https://github.com/rsms/inter (OFL-1.1).
+  No Inter font file is bundled. Rendered artwork is covered by the OFL's
+  document exception: https://openfontlicense.org/ofl-faq/
+- **Steam Controller 2026 fallback:** exact copies of the Generic controller's
+  CC0 Xelu/Luna geometry and MIT AL2009man controls credited above, recorded as
+  MIT AND CC0-1.0. The editable source and all element exports use this generic
+  geometry. No Steam Controller 2026 model-derived geometry is bundled in this
+  layout. The drawing does not claim the physical controller's silhouette or
+  qualified hardware support. Source links and attribution are retained in the
+  bundled controller source notice.
+- **Additional provenance:** source URLs and modification details for these
+  artwork sources are retained in `licenses/gamepad-al2009man-notice.txt`.
+- **Controller 3D models:** `model.glb` in the `lab/` directory of eleven controller
+  packs (DualSense, DualShock 4, Xbox One, Xbox 360, Switch Pro, Joy-Con Grip,
+  left and right Joy-Con, GameCube, WaveBird, and the generated Generic Pro).
+  The meshes are Larf's 3D Controller Overlay,
+  https://github.com/larfingshnew/3d-controller-overlay (MIT, Copyright (c) 2024
+  Larf). Their pivots and part manifests come from 3dco+,
+  https://github.com/Khyretos/3dco-plus, revision
+  `73b3a602a0b2afeb2fc7a2e9db940f9d2004ef9c` (MIT, Copyright (c) 2024 Larf and
+  2024-2026 Khyretos). The Generic Pro model is generated from the Xbox One mesh
+  and the CC0-1.0 Xelu/Luna body credited above. The Controller Lab reports every
+  visible source OBJ as byte-identical to the Larf repository. That includes the
+  Xbox One meshes, whose 3dco+ `info.json` names an unrelated Sketchfab URL. That
+  URL is not a license source for these files. The packs are exported unmodified
+  by https://github.com/Exoridus/exosnap-controller-lab at the commit pinned in
+  `controller-packs.lock.json`, with SHA-256 hashes per file. The license texts
+  are `LICENSE-models-larf.txt` and `LICENSE-models-3dco-plus.txt` in the
+  controller artwork directory. They are installed as
+  `controller-models-larf.txt` and `controller-models-3dco-plus.txt`. The models
+  are compiled into the application's Controller3D scene resources and installed
+  with the application. Models from PadForge, CGTrader or other sources without
+  verified redistribution rights are excluded.
+- **Legacy fixtures:** Nicolae (Xelu) Berbece, Free Controller & Key Prompts,
+  https://thoseawesomeguys.com/prompts/ (CC0), remain in compatibility tests.
+  Their original notice is retained as `licenses/gamepad-artwork.txt`.
+
 ### PresentMon (ETW present-diagnostics consumer)
 
 - **Version:** v1.10.0 (pinned by commit SHA
@@ -129,15 +222,16 @@ directory alongside the ExoSnap binary.
 
 ### Qt
 
-- **Version:** 6.11.2 (open source edition)
+- **Version:** 6.12.0 (open source edition)
 - **Project:** https://www.qt.io
 - **License:** Available under LGPLv3, GPLv2, GPLv3, or Qt Commercial License.
   This distribution uses the open source edition.
 - **Linkage:** dynamic, in two groups:
-  - linked by ExoSnap: Core, Gui, Widgets, Svg, Qml, Quick, QuickControls2, QuickDialogs2, LabsPlatform
+  - linked by ExoSnap: Core, Gui, Widgets, Svg, Qml, Quick, QuickControls2, QuickDialogs2, Quick3D, LabsPlatform
   - added by `windeployqt` because the above need them: the remaining Qml, Quick and Basic Controls style libraries, Network, OpenGL, and the platform, image format, icon engine, network information and style plugins
 
   The shipped tree carries only the Basic Quick Controls style ExoSnap selects, and no QML debugger/profiler/preview (`qmltooling`) plugins. `exo-verify package` prunes other styles and the tooling plugins and refuses their return. The package manifest is the authoritative list: it names every deployed file with its SHA-256.
+- **Qt Quick 3D:** Used under GPLv3 by the recording application's Controller3D scene and by the separate developer pilot. It is linked into the recording application and deployed with it. ExoSnap is GPL-3.0-or-later, so the combined binary is distributed under GPLv3 with corresponding source available. The imported controller models are compiled into the application resources.
 - **Bundled license:** `licenses/qt.txt` (canonical LGPLv3 text from the Free
   Software Foundation)
 - **Note:** Qt DLLs are deployed alongside the ExoSnap binary by `windeployqt`.
@@ -231,6 +325,14 @@ not download, link, or ship any of the three components below, and does not prod
 These components are used during the build process and are not included in the
 distributed binary.
 
+### SVGO
+
+- **Version:** 4.1.0
+- **Project:** https://github.com/svg/svgo
+- **License:** MIT
+- **Role:** optional development tool for controller-layer exports. It is
+  installed separately and is not included in the application distribution.
+
 ### GoogleTest
 
 - **Version:** 1.14.0
@@ -245,22 +347,14 @@ distributed binary.
   shipped. NVENC runtime support is provided by the NVIDIA display driver,
   which is a system component.
 
-## System/runtime dependencies (not shipped)
+## System/runtime dependencies
 
-ExoSnap uses the following Windows system APIs and redistributables. These are
-provided by the Windows operating system and are not bundled.
+ExoSnap uses Windows system APIs and the following redistributable.
 
 - **Direct3D 11, DXGI** — Windows graphics infrastructure
 - **Media Foundation** — Windows multimedia framework
 - **WASAPI** — Windows audio session API
-- **Microsoft Visual C++ Runtime** — `exosnap.exe` and the shipped Qt6 DLLs
-  link the dynamic MSVC runtime (`/MD`). It is **not bundled** in any ExoSnap
-  artifact (MSI or portable ZIP). The WinGet
-  package declares `Microsoft.VCRedist.2015+.x64` as a dependency and installs
-  it automatically. The Chocolatey package declares `vcredist140` as its runtime dependency.
-  Users installing via the MSI, the portable ZIP, or Scoop must install the Microsoft Visual C++ 2015-2022
-  Redistributable (x64) themselves from
-  <https://aka.ms/vs/17/release/vc_redist.x64.exe> if it is not already present.
+- **Microsoft Visual C++ Runtime** — The recorder, updater and Qt DLLs link the dynamic x64 MSVC runtime. The portable ZIP contains the required app-local DLLs from the Microsoft toolchain redistributable. Offline Setup uses a private runtime for its UI and installs the shared redistributable for the installed product when necessary. The raw MSI requires the shared runtime. WinGet declares `Microsoft.VCRedist.2015+.x64` and Chocolatey declares `vcredist140`.
 
 ---
 *This document is maintained in the ExoSnap repository. For questions, see

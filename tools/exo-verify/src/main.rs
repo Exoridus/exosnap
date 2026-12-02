@@ -8,8 +8,10 @@ mod capability;
 mod context;
 mod control;
 mod control_cli;
+mod diagnostics_pair;
 mod disposable;
 mod docs;
+mod edit_reference;
 mod feed;
 #[cfg(windows)]
 mod holders;
@@ -17,6 +19,7 @@ mod job;
 mod manifest;
 mod media;
 mod model;
+mod overlay_presentation;
 mod package;
 mod pattern;
 mod pe;
@@ -41,7 +44,7 @@ use std::process::ExitCode;
 
 use crate::capability::Capability;
 use crate::model::LaneResult;
-use crate::plan::{Decision, DecisionKind, Decisions, PLAN_SCHEMA, PlannedScenario, ReleasePlan};
+use crate::plan::{Decision, DecisionKind, Decisions, ReleasePlan};
 use crate::scenario::Lane;
 
 #[derive(Parser)]
@@ -129,11 +132,17 @@ enum Command {
     /// Deterministic sample regressions against committed or generated media.
     #[command(subcommand)]
     Samples(samples::SamplesCommand),
+    /// Check explicit compact media references through real editor exports.
+    EditReference(edit_reference::Args),
     /// Disposable Windows backends (Windows Sandbox, Hyper-V).
     #[command(subcommand)]
     Disposable(DisposableCommand),
     /// Show the deterministic verification stimulus window (used by GPU scenarios).
     Stimulus(stimulus::StimulusArgs),
+    /// Measure real overlay cadence and target presentation in isolated recordings.
+    OverlayPresentation(overlay_presentation::Args),
+    /// Diagnose repeated DISPLAY1 recording ownership without a presentation matrix.
+    DxgiLifecycle(overlay_presentation::LifecycleArgs),
     /// Serve a local HTTPS update feed (used by the update lane).
     #[command(hide = true)]
     Feed(feed::FeedArgs),
@@ -322,10 +331,47 @@ enum ManifestCommand {
         #[arg(long)]
         portable: PathBuf,
     },
+    /// Sign the recorder and privileged diagnostics helper as a pair.
+    SignDiagnosticsPair {
+        #[command(flatten)]
+        files: DiagnosticsPairFiles,
+        #[arg(long)]
+        out: PathBuf,
+        /// Environment variable holding the base64 Ed25519 seed.
+        #[arg(long, default_value = "EXOSNAP_UPDATE_SIGNING_KEY")]
+        key_env: String,
+    },
+    /// Verify the detached pair signature and the exact executable hashes.
+    VerifyDiagnosticsPair {
+        #[command(flatten)]
+        files: DiagnosticsPairFiles,
+        #[arg(long)]
+        pair_dir: PathBuf,
+    },
+}
+
+#[derive(Args)]
+struct DiagnosticsPairFiles {
+    #[arg(long)]
+    recorder: PathBuf,
+    #[arg(long)]
+    helper: PathBuf,
+    /// Public key the product embeds, hex.
+    #[arg(long)]
+    public_key_hex: String,
 }
 
 #[derive(Subcommand)]
 enum DisposableCommand {
+    /// Build, provision and seal a Hyper-V base image using the native guest agent.
+    #[cfg(windows)]
+    CreateBase(disposable::hyperv::recipe::CreateArgs),
+    /// Measure console, display and driver facts inside a disposable guest.
+    #[cfg(windows)]
+    GuestFacts,
+    /// Follow a running guest's log until its exit file appears, without changing it.
+    #[cfg(windows)]
+    Watch(disposable::hyperv::watch::Args),
     /// Show which disposable backends this host can use.
     Probe,
     /// Register the guest agent Hyper-V socket service on this host (elevated, once).
@@ -608,26 +654,7 @@ fn real_main() -> Result<ExitCode> {
         Command::Plan(PlanCommand::Create { bundle: path, out }) => {
             let b = bundle::open_any(&path)?;
             let registry = scenarios::registry();
-            let scenarios = registry
-                .iter()
-                .filter(|s| s.lane.is_release())
-                .map(|s| PlannedScenario {
-                    id: s.id.into(),
-                    scenario_revision: s.revision,
-                    lane: s.lane.name().into(),
-                    tier: s.tier,
-                    title: s.title.into(),
-                })
-                .collect();
-            let plan = ReleasePlan {
-                schema: PLAN_SCHEMA.into(),
-                product_version: b.inventory.product_version.clone(),
-                bundle_sha256: b.sha256.clone(),
-                candidate_id: b.inventory.candidate_id.clone(),
-                source_commit: b.inventory.source_commit.clone(),
-                created_at: model::now_rfc3339(),
-                scenarios,
-            };
+            let plan = ReleasePlan::create(&b, &registry);
             write_json(&out, &plan)?;
             println!(
                 "{} scenarios planned for {}",
@@ -810,6 +837,26 @@ fn real_main() -> Result<ExitCode> {
             )?;
             println!("manifest signature and package hashes verified");
         }
+        Command::Manifest(ManifestCommand::SignDiagnosticsPair {
+            files,
+            out,
+            key_env,
+        }) => {
+            let key = manifest::signing_key_from_env(&key_env)?;
+            manifest::check_key_pair(&key, &files.public_key_hex)?;
+            diagnostics_pair::sign_to_directory(&out, &files.recorder, &files.helper, &key)?;
+            println!("signed {}", diagnostics_pair::MANIFEST_NAME);
+        }
+        Command::Manifest(ManifestCommand::VerifyDiagnosticsPair { files, pair_dir }) => {
+            let public = manifest::public_key_from_hex(&files.public_key_hex)?;
+            diagnostics_pair::verify_in_directory(
+                &pair_dir,
+                &files.recorder,
+                &files.helper,
+                &public,
+            )?;
+            println!("diagnostics pair signature and executable hashes verified");
+        }
         Command::Docs(DocsCommand::Check { repo_root }) => {
             let root = std::fs::canonicalize(&repo_root)?;
             let paths = docs::repository_paths(&root)?;
@@ -870,6 +917,7 @@ fn real_main() -> Result<ExitCode> {
             }
         }
         Command::Samples(command) => return samples::run(command),
+        Command::EditReference(args) => return edit_reference::run(args),
         Command::Disposable(DisposableCommand::Probe) => {
             let caps = capability::probe(&[]);
             for kind in disposable::BackendKind::ALL {
@@ -894,6 +942,21 @@ fn real_main() -> Result<ExitCode> {
                     println!("{key}: {v}");
                 }
             }
+        }
+        #[cfg(windows)]
+        Command::Disposable(DisposableCommand::CreateBase(args)) => {
+            disposable::hyperv::recipe::create(args)?;
+        }
+        #[cfg(windows)]
+        Command::Disposable(DisposableCommand::GuestFacts) => {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&disposable::hyperv::facts::measure()?)?
+            );
+        }
+        #[cfg(windows)]
+        Command::Disposable(DisposableCommand::Watch(args)) => {
+            return disposable::hyperv::watch::run(args);
         }
         #[cfg(windows)]
         Command::Disposable(DisposableCommand::RegisterHypervService) => {
@@ -936,10 +999,13 @@ fn real_main() -> Result<ExitCode> {
             other => bail!("no rehearsal is implemented for channel '{other}'"),
         },
         Command::Package(args) => {
-            let result = package::run(&args)?;
-            println!("{}", serde_json::to_string_pretty(&result)?);
+            if let Some(result) = package::run(&args)? {
+                println!("{}", serde_json::to_string_pretty(&result)?);
+            }
         }
         Command::Stimulus(args) => stimulus::run(args)?,
+        Command::OverlayPresentation(args) => overlay_presentation::run(args)?,
+        Command::DxgiLifecycle(args) => overlay_presentation::run_lifecycle(args)?,
         Command::Feed(args) => feed::serve_forever(args)?,
         Command::Control(args) => return Ok(control_cli::run(&args)),
     }

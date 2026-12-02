@@ -1,11 +1,21 @@
 #include "session_stats_collector.h"
+#include "exosnap/engine/codec_types.h"
+#include "exosnap/engine/pipeline_diagnostics.h"
+#include "exosnap/engine/session_stats.h"
+#include "perf_histogram.h"
+#include "pipeline_diagnostics_aggregator.h"
+#include "session_internal.h"
 
+#include <chrono>
+#include <cstdint>
 #include <exosnap/engine/logging/logging.h>
 
 #include <array>
 #include <cstdio>
+#include <mutex>
 #include <span>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace exosnap::engine {
@@ -168,6 +178,34 @@ void SessionStatsCollector::Run() {
             {
                 std::lock_guard lk(m_state.stats_mutex);
                 meter.per_track_rms = m_state.stats.per_track_rms;
+                if (m_state.config.resolved_audio_plan) {
+                    for (const auto& track : m_state.config.resolved_audio_plan->tracks) {
+                        const auto index = track.mux_index.value;
+                        if (index < meter.per_track_rms.size())
+                            meter.tracks.push_back(
+                                {track.id, m_state.stats.per_track_meter_measured[index], meter.per_track_rms[index]});
+                    }
+                }
+            }
+            if (m_state.audio_runtime_graph) {
+                meter.tracks = m_state.audio_runtime_graph->TrackMeters();
+                meter.physical = m_state.audio_runtime_graph->PhysicalMeters();
+                for (const auto& source : m_state.audio_runtime_graph->SourceMeters())
+                    meter.sources.push_back({source.source_id,
+                                             {source.source_generation},
+                                             source.has_measurement,
+                                             source.rms,
+                                             source.peak,
+                                             source.muted,
+                                             source.clock_id,
+                                             source.reader_count,
+                                             source.processed_blocks,
+                                             source.processed_frames,
+                                             source.missing_frames,
+                                             source.reader_overflow_frames,
+                                             source.history_reset_count,
+                                             source.processing_time_available,
+                                             source.processing_ms});
             }
             m_state.meter_callback(meter);
         }
@@ -191,8 +229,10 @@ void SessionStatsCollector::Run() {
             const DiagnosticsLifecycle lifecycle = m_state.stop_requested.load()    ? DiagnosticsLifecycle::Stopping
                                                    : m_state.pause_requested.load() ? DiagnosticsLifecycle::Paused
                                                                                     : DiagnosticsLifecycle::Recording;
-            const RecordingDiagnosticsSnapshot diagnostics =
+            RecordingDiagnosticsSnapshot diagnostics =
                 m_state.diagnostics.BuildSnapshot(now, stats_copy, lifecycle, elapsed);
+            if (m_state.config.visual_scene)
+                diagnostics.visual_runtime = m_state.config.visual_scene->Counters();
             if (m_state.diagnostics_callback && diag_tick) {
                 m_state.diagnostics_callback(diagnostics);
             }
@@ -242,6 +282,7 @@ void SessionStatsCollector::Run() {
                 fields.push_back({"dropped_backpressure", U64(p.dropped_backpressure)});
                 fields.push_back({"dropped_processing_failure", U64(p.dropped_processing_failure)});
                 fields.push_back({"duplicated_frames", U64(p.duplicated_frames)});
+                fields.push_back({"vfr_encoder_heartbeats", U64(p.vfr_encoder_heartbeats)});
                 fields.push_back({"slot_stalls", U64(p.slot_stalls)});
                 fields.push_back({"queue_saturation_events", U64(p.queue_saturation_events)});
                 fields.push_back({"preset", std::string(init.backend_preset)});
@@ -263,13 +304,10 @@ void SessionStatsCollector::Run() {
             auto now = std::chrono::steady_clock::now();
             snapshot.elapsed_seconds = CapturedSecondsAt(now);
 
-            // Against the aligned audio end, not the encoder's raw one: see
-            // ComputeDurationSkew. Left at 0 while there is nothing to compare;
-            // the availability is carried by the snapshot's own metric plumbing.
             const DurationSkew skew =
-                ComputeDurationSkew(snapshot.video_duration_ns, snapshot.aligned_audio_duration_ns);
-            if (skew.available)
-                snapshot.duration_skew_ms = skew.ms;
+                ComputeDurationSkew(snapshot.mux_video_progress_ns, snapshot.aligned_audio_duration_ns);
+            snapshot.duration_skew_ms = skew.ms;
+            snapshot.duration_skew_available = skew.available;
 
             if (m_state.stats_callback) {
                 m_state.stats_callback(snapshot);
@@ -297,8 +335,7 @@ void SessionStatsCollector::EmitSessionPerfSummary() {
         stats_copy = m_state.stats;
     }
     const DurationSkew skew_result =
-        ComputeDurationSkew(stats_copy.video_duration_ns, stats_copy.aligned_audio_duration_ns);
-    const double duration_skew_ms = skew_result.available ? skew_result.ms : 0.0;
+        ComputeDurationSkew(stats_copy.mux_video_progress_ns, stats_copy.aligned_audio_duration_ns);
 
     std::string res =
         std::to_string(stats_copy.output_size.width) + "x" + std::to_string(stats_copy.output_size.height) + "@" +
@@ -331,6 +368,7 @@ void SessionStatsCollector::EmitSessionPerfSummary() {
     fields.push_back({"frames_emitted", U64(stats_copy.video_frames_captured)});
     fields.push_back({"frames_encoded", U64(stats_copy.encoded_video_packets)});
     fields.push_back({"frames_duplicated", U64(sum.duplicated_frames)});
+    fields.push_back({"vfr_encoder_heartbeats", U64(sum.vfr_encoder_heartbeats)});
     fields.push_back({"frames_dropped_or_skipped", U64(stats_copy.dropped_or_skipped_video_frames)});
     fields.push_back({"dropped_coalesced", U64(sum.dropped_coalesced)});
     fields.push_back({"dropped_cfr", U64(sum.dropped_cfr)});
@@ -338,10 +376,19 @@ void SessionStatsCollector::EmitSessionPerfSummary() {
     fields.push_back({"dropped_processing_failure", U64(sum.dropped_processing_failure)});
     fields.push_back({"slot_stalls", U64(sum.slot_stalls)});
     fields.push_back({"queue_saturation_events", U64(sum.queue_saturation_events)});
-    fields.push_back({"duration_skew_ms", Num(duration_skew_ms)});
+    if (skew_result.available)
+        fields.push_back({"duration_skew_ms", Num(skew_result.ms)});
     fields.push_back({"preset", std::string(sum.encoder_init.backend_preset)});
     fields.push_back({"rc_mode", RateControlToken(sum.encoder_init.rc_mode)});
     fields.push_back({"gop_length", U64(sum.encoder_init.gop_length)});
+    fields.push_back({"bframes", U64(sum.encoder_init.bframes)});
+    fields.push_back({"lookahead_frames", U64(sum.encoder_init.lookahead_frames)});
+    fields.push_back({"temporal_aq", sum.encoder_init.temporal_aq ? "1" : "0"});
+    fields.push_back({"spatial_aq", sum.encoder_init.spatial_aq ? "1" : "0"});
+    fields.push_back({"backend_b_ref_mode", std::string(sum.encoder_init.backend_b_ref_mode)});
+    fields.push_back({"backend_multipass", std::string(sum.encoder_init.backend_multipass)});
+    fields.push_back({"input_slots", U64(sum.encoder_init.input_slots)});
+    fields.push_back({"output_depth", U64(sum.encoder_init.output_depth)});
     fields.push_back({"codec", CodecToken(stats_copy.video_codec)});
     fields.push_back({"resolution", res});
     logging::log(logging::LogLevel::Info, "perf", "session-perf-summary",
