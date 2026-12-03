@@ -11,6 +11,7 @@
 #include <exosnap/engine/edit_timeline_render.h>
 #include <exosnap/engine/edit_types.h>
 #include <exosnap/engine/mp4_remuxer.h>
+#include <exosnap/engine/performance_measurements.h>
 #include <exosnap/engine/recorder_session.h>
 #include <exosnap/engine/recording_media_types.h>
 #include <exosnap/engine/sdr_transfer.h>
@@ -306,7 +307,16 @@ TEST(EditTimelineMedia, SharedReaderSeeksAudioAndRealExportReopens) {
     std::error_code ignored;
     std::filesystem::remove(output, ignored);
     TimelineRenderMeasurements stats;
+    const auto copies = ReadPerformanceMeasurement(PerformanceStage::DecodeGpuCopy).calls;
+    const auto readbacks = ReadPerformanceMeasurement(PerformanceStage::DecodeReadback).calls;
+    const auto uploads = ReadPerformanceMeasurement(PerformanceStage::GpuUpload).calls;
+    EnablePerformanceMeasurements(true);
     const auto result = RenderEditTimeline(snapshot, plan, config, output, false, RemuxNoopCallback(), &stats);
+    EnablePerformanceMeasurements(false);
+    std::cout << "export_video_transport copies="
+              << ReadPerformanceMeasurement(PerformanceStage::DecodeGpuCopy).calls - copies
+              << " readbacks=" << ReadPerformanceMeasurement(PerformanceStage::DecodeReadback).calls - readbacks
+              << " upload_calls=" << ReadPerformanceMeasurement(PerformanceStage::GpuUpload).calls - uploads << '\n';
     ASSERT_TRUE(result.success) << result.message;
     EXPECT_EQ(stats.video_frames, 105u);
     EXPECT_EQ(stats.audio_frames, 168000u);

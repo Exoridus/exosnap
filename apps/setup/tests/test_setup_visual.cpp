@@ -1,6 +1,9 @@
 #include <gtest/gtest.h>
 
+#include <iostream>
+
 #include <QDir>
+#include <QElapsedTimer>
 #include <QImage>
 #include <QProcess>
 #include <QProcessEnvironment>
@@ -40,6 +43,10 @@ TEST(SetupVisualTest, EveryFinalStateRendersWithoutQmlErrorsAtItsDeclaredSize) {
                 environment.insert(QStringLiteral("QT_QUICK_BACKEND"), QStringLiteral("software"));
                 environment.insert(QStringLiteral("QT_SCALE_FACTOR"), QStringLiteral("1"));
                 process.setProcessEnvironment(environment);
+                const auto preview = QStringLiteral("%1/%2/%3").arg(language, theme, state).toStdString();
+                std::cout << "setup-preview " << preview << " start" << std::endl;
+                QElapsedTimer elapsed;
+                elapsed.start();
                 process.start(QString::fromUtf8(EXOSNAP_SETUP_PREVIEW_EXE),
                               {QStringLiteral("--preview-state"), state, QStringLiteral("--ui-language"), language,
                                QStringLiteral("--theme"), theme, QStringLiteral("--screenshot"), path});
@@ -49,6 +56,8 @@ TEST(SetupVisualTest, EveryFinalStateRendersWithoutQmlErrorsAtItsDeclaredSize) {
                     process.kill();
                     process.waitForFinished(5000);
                 }
+                std::cout << "setup-preview " << preview << " finished=" << finished
+                          << " elapsed_ms=" << elapsed.elapsed() << std::endl;
                 ASSERT_TRUE(finished);
                 const QByteArray errors = process.readAllStandardError();
                 ASSERT_EQ(process.exitCode(), 0) << errors.constData();

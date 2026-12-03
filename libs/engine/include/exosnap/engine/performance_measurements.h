@@ -21,11 +21,13 @@ enum class PerformanceStage {
     PresentDropped,
     MailboxReplaced,
     AudioPollWake,
+    DecodeGpuCopy,
     Count
 };
 inline constexpr std::array<const char*, static_cast<size_t>(PerformanceStage::Count)> kPerformanceStageNames = {
-    "decode_readback", "decode_normalize", "cpu_conversion",  "gpu_upload",       "shader_compile", "resource_creation",
-    "queue_wait",      "decode_dropped",   "present_dropped", "mailbox_replaced", "audio_poll_wake"};
+    "decode_readback", "decode_normalize",  "cpu_conversion",  "gpu_upload",
+    "shader_compile",  "resource_creation", "queue_wait",      "decode_dropped",
+    "present_dropped", "mailbox_replaced",  "audio_poll_wake", "decode_gpu_copy"};
 struct PerformanceMeasurement {
     uint64_t calls = 0;
     uint64_t total_ns = 0;

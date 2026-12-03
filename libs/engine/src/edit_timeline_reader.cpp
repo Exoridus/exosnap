@@ -25,6 +25,7 @@
 #include <string>
 #include <utility>
 #include <vector>
+#include <winrt/base.h>
 
 namespace exosnap::engine {
 
@@ -163,6 +164,10 @@ EditRenderPlan ClassifyEditExport(const TimelineRenderSnapshot& snapshot,
 }
 
 struct EditTimelineReader::Impl {
+    explicit Impl(ID3D11Device* device) {
+        composition_device.copy_from(device);
+    }
+
     struct Decoder {
         uint64_t clip = 0;
         uint64_t asset = 0;
@@ -175,6 +180,7 @@ struct EditTimelineReader::Impl {
         std::optional<uint32_t> stream;
     };
     static constexpr size_t kMaxAudioDecoders = 8;
+    winrt::com_ptr<ID3D11Device> composition_device;
     TimelineRenderSnapshot snapshot;
     TimelineSnapshot source_timeline;
     const std::atomic<bool>* cancelled = nullptr;
@@ -315,7 +321,8 @@ struct EditTimelineReader::Impl {
                     Retire(decoder, false);
             std::erase_if(video_decoders, [](const auto& decoder) { return !decoder.engine; });
             Decoder decoder;
-            decoder.engine = std::make_unique<EditPlayerEngine>(HardwareReadbackLayout::SemiPlanar);
+            decoder.engine =
+                std::make_unique<EditPlayerEngine>(HardwareReadbackLayout::SemiPlanar, composition_device.get());
             static const std::atomic<bool> never_cancelled{false};
             if (before_video_open && *before_video_open &&
                 !(*before_video_open)(cancelled ? *cancelled : never_cancelled)) {
@@ -476,7 +483,8 @@ struct EditTimelineReader::Impl {
     }
 };
 
-EditTimelineReader::EditTimelineReader() : impl_(std::make_unique<Impl>()) {
+EditTimelineReader::EditTimelineReader(ID3D11Device* composition_device)
+    : impl_(std::make_unique<Impl>(composition_device)) {
 }
 EditTimelineReader::~EditTimelineReader() = default;
 
@@ -486,7 +494,7 @@ bool EditTimelineReader::Open(TimelineRenderSnapshot snapshot, const EditRenderP
         error = plan.reason;
         return false;
     }
-    impl_ = std::make_unique<Impl>();
+    impl_ = std::make_unique<Impl>(impl_->composition_device.get());
     impl_->snapshot = std::move(snapshot);
     impl_->plan = plan;
     impl_->cancelled = cancelled;

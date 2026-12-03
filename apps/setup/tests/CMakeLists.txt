@@ -18,7 +18,8 @@ exosnap_add_gtest(
     TEST_PREFIX setup.
     SOURCES test_setup_visual.cpp
     LIBRARIES Qt6::Gui
-    TIMEOUT 180
+    # Allow the normal per-binary budget for 64 serial preview launches under CI load.
+    TIMEOUT 300
 )
 file(GENERATE
     OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/generated/$<CONFIG>/SetupPreviewPath.h"

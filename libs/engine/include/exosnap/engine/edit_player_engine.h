@@ -42,6 +42,9 @@
 #include <string>
 #include <vector>
 
+struct ID3D11Device;
+struct ID3D11ShaderResourceView;
+
 namespace exosnap::engine {
 
 enum class PlaybackAudioMode { MonitorSelection, Disabled };
@@ -95,6 +98,11 @@ enum class DecodedPixelFormat : uint8_t {
     P010,      // Interleaved UV and luma with 10-bit codes in the high bits.
 };
 
+struct DecodedGpuPlanes {
+    ID3D11ShaderResourceView* y = nullptr;
+    ID3D11ShaderResourceView* uv = nullptr;
+};
+
 // One decoded video frame, NOT yet color-converted: the raw planes plus enough
 // metadata for a GPU converter to do it. Deliberately FFmpeg-free (no AVFrame*,
 // no libavutil types) so this header stays includable from Qt/app code without
@@ -126,13 +134,11 @@ struct RawDecodedVideoFrame {
     ColorRange range = ColorRange::Limited;
     ColorPrimaries primaries = ColorPrimaries::Unspecified;
     TransferCharacteristics transfer = TransferCharacteristics::Unspecified;
-    // Keeps the underlying decoder buffer (an FFmpeg AVFrame's ref-counted
-    // data) alive for as long as any copy of this struct references the plane
-    // pointers above. The pointee is meaningless to callers and MUST NOT be
-    // interpreted -- it exists only so the shared_ptr's deleter runs
-    // av_frame_free when the last reference drops. Callers must not retain
-    // y_plane/u_plane/v_plane past this frame's own lifetime.
+    // Owns the mapped CPU buffer or the app-owned GPU plane views. Keep a
+    // frame copy alive whenever using its plane pointers.
     std::shared_ptr<void> backing_frame;
+    // Present for same-device NV12/P010 GPU transfer. The CPU planes are null.
+    std::optional<DecodedGpuPlanes> gpu_planes;
 };
 
 using VideoFrameCallback = std::function<void(RawDecodedVideoFrame)>;
@@ -151,9 +157,11 @@ struct VideoReadMeasurements {
 
 class EditPlayerEngine {
   public:
-    // GPU consumers can retain the hardware readback layout in raw frame APIs.
-    // BGRA decoding continues to use the planar CPU conversion path.
-    explicit EditPlayerEngine(HardwareReadbackLayout readback_layout = HardwareReadbackLayout::Planar);
+    // When supplied, the composition device is retained and receives hardware
+    // frames in the raw APIs. The layout selects the CPU readback fallback.
+    // BGRA decoding uses CPU conversion.
+    explicit EditPlayerEngine(HardwareReadbackLayout readback_layout = HardwareReadbackLayout::Planar,
+                              ID3D11Device* composition_device = nullptr);
     ~EditPlayerEngine();
 
     EditPlayerEngine(const EditPlayerEngine&) = delete;
