@@ -34,9 +34,10 @@ struct FormatBytes {
     uint64_t bytes;
 };
 
-constexpr std::array<FormatBytes, 4> kUintFormats{{{DXGI_FORMAT_R8_UINT, 512},
+constexpr std::array<FormatBytes, 5> kUintFormats{{{DXGI_FORMAT_R8_UINT, 512},
                                                    {DXGI_FORMAT_R8G8_UINT, 1024},
                                                    {DXGI_FORMAT_R16_UINT, 1024},
+                                                   {DXGI_FORMAT_R16G16_UINT, 2048},
                                                    {DXGI_FORMAT_R8G8B8A8_UINT, 2048}}};
 
 TEST(GpuSurfaceInventory, CountsIntegerUploadFormats) {

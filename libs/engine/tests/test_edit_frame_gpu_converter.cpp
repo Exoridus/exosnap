@@ -189,10 +189,10 @@ Planes10 MakePlanes10(bool pq) {
 
 // Runs one frame through the converter and returns the tightly-packed BGRA.
 std::vector<uint8_t> ConvertOnGpu(D3DTestDevice& d3d, EditFrameGpuConverter& converter, const RawDecodedVideoFrame& f,
-                                  float peak_scale = 1.0f) {
+                                  float peak_scale = 1.0f, bool linear_bt709 = false) {
     auto dst = CreateBgraTarget(d3d.device.get(), f.width, f.height);
     std::string err;
-    EXPECT_TRUE(converter.Convert(f, dst.get(), peak_scale, err)) << err;
+    EXPECT_TRUE(converter.Convert(f, dst.get(), peak_scale, err, linear_bt709)) << err;
     return ReadBgra(d3d.device.get(), d3d.context.get(), dst.get());
 }
 
@@ -516,6 +516,58 @@ TEST(EditFrameGpuConverterTest, PqSourceMatchesCpuReferenceAtDisplayPeak) {
     const auto gpu = ConvertOnGpu(
         warp, Frame420P10(p, MatrixCoefficients::Bt2020Ncl, ColorRange::Limited, /*is_pq=*/true), kPeak1000);
     ExpectBgraNear(gpu, CpuPqExact(p, kPeak1000), 2, "pq peak 12.5");
+}
+
+TEST(EditFrameGpuConverterTest, SemiplanarFramesMatchPlanarAcrossFormatSwitches) {
+    auto warp = CreateWarpDevice();
+    ASSERT_NE(warp.device, nullptr);
+    EditFrameGpuConverter converter;
+    std::string error;
+    ASSERT_TRUE(converter.Init(warp.device.get(), warp.context.get(), error)) << error;
+
+    const auto p8 = MakePlanes8(kChromaW, kChromaH);
+    std::vector<uint8_t> nv12_uv(p8.u.size() * 2);
+    for (size_t i = 0; i < p8.u.size(); ++i) {
+        nv12_uv[2 * i] = p8.u[i];
+        nv12_uv[2 * i + 1] = p8.v[i];
+    }
+    auto planar8 = Frame420P8(p8, MatrixCoefficients::Bt709, ColorRange::Full);
+    planar8.primaries = exosnap::engine::ColorPrimaries::Bt709;
+    planar8.transfer = exosnap::engine::TransferCharacteristics::Bt709;
+    auto nv12 = planar8;
+    nv12.format = DecodedPixelFormat::Nv12;
+    nv12.u_plane = nv12_uv.data();
+    nv12.u_stride_bytes *= 2;
+    nv12.v_plane = nullptr;
+    nv12.v_stride_bytes = 0;
+    const auto expected8 = ConvertOnGpu(warp, converter, planar8);
+    EXPECT_EQ(ConvertOnGpu(warp, converter, nv12), expected8);
+    const auto expected_linear = ConvertOnGpu(warp, converter, planar8, 1.0f, true);
+    EXPECT_NE(expected_linear, expected8);
+    EXPECT_EQ(ConvertOnGpu(warp, converter, nv12, 1.0f, true), expected_linear);
+
+    for (const bool pq : {false, true}) {
+        const auto p10 = MakePlanes10(pq);
+        std::vector<uint16_t> p010_y(p10.y.size());
+        std::vector<uint16_t> p010_uv(p10.u.size() * 2);
+        for (size_t i = 0; i < p10.y.size(); ++i)
+            p010_y[i] = static_cast<uint16_t>((p10.y[i] << 6) | 63);
+        for (size_t i = 0; i < p10.u.size(); ++i) {
+            p010_uv[2 * i] = static_cast<uint16_t>((p10.u[i] << 6) | 63);
+            p010_uv[2 * i + 1] = static_cast<uint16_t>((p10.v[i] << 6) | 63);
+        }
+        const auto planar10 = Frame420P10(p10, MatrixCoefficients::Bt2020Ncl, ColorRange::Limited, pq);
+        auto p010 = planar10;
+        p010.format = DecodedPixelFormat::P010;
+        p010.y_plane = reinterpret_cast<const uint8_t*>(p010_y.data());
+        p010.u_plane = reinterpret_cast<const uint8_t*>(p010_uv.data());
+        p010.u_stride_bytes *= 2;
+        p010.v_plane = nullptr;
+        p010.v_stride_bytes = 0;
+        const auto expected10 = ConvertOnGpu(warp, converter, planar10, 12.5f);
+        EXPECT_EQ(ConvertOnGpu(warp, converter, p010, 12.5f), expected10) << "PQ=" << pq;
+    }
+    EXPECT_EQ(ConvertOnGpu(warp, converter, planar8), expected8);
 }
 
 TEST(EditFrameGpuConverterTest, PqSourceMatchesCpuReferenceAtReferenceWhitePeak) {

@@ -36,45 +36,37 @@ VS_OUTPUT main(uint id : SV_VertexID) {
 }
 )";
 
-// SDR YUV -> BGRA. One variant covers all three DecodedPixelFormat values:
-// they differ only in the per-clip matrix/range coefficients (computed on the
-// CPU, see GpuYuvConstantsFor) and in whether the chroma planes are half
-// resolution. The latter is read off the bound textures rather than branched on
-// a constant, so a 4:4:4 plane and a 4:2:0 plane are addressed by the same code.
-//
-// The planes are R8_UINT / R16_UINT, not UNORM: 10-bit YUV420P10LE samples are
-// plain values in [0, 1023] with no P010 <<6 left-justification, so UNORM's
-// automatic /65535 would be wrong. Reading raw integers and letting the
-// CPU-computed coefficients carry the normalisation matches the CPU reference's
-// exact handling (yuv_to_bgra.cpp ConvertFullPlanarYuv420ToBgraScalar).
-const char* kYuvPixelShaderSrc = R"(
+// Integer loads preserve the sample codes used by both color conversions.
+const char* kYuvPlaneLoadHlsl = R"(
 Texture2D<uint> YPlane : register(t0);
-Texture2D<uint> UPlane : register(t1);
+Texture2D<uint2> ChromaPlane : register(t1);
 Texture2D<uint> VPlane : register(t2);
 
+uint3 LoadYuv(int2 px, int2 cpx, uint interleaved, uint sample_shift) {
+    uint2 chroma = ChromaPlane.Load(int3(cpx, 0));
+    uint v = interleaved ? chroma.y : VPlane.Load(int3(cpx, 0));
+    return uint3(YPlane.Load(int3(px, 0)), chroma.x, v) >> sample_shift;
+}
+)";
+
+const char* kYuvPixelShaderSrc = R"(
 cbuffer YuvToBgraConstants : register(b0) {
     float c_rv, c_gu, c_gv, c_bu;
     float y_scale;
     float y_off, c_off, linear_output;
+    uint interleaved, sample_shift, subsampled, pad;
 };
 
 float4 main(float4 position : SV_POSITION, float2 texcoord : TEXCOORD0) : SV_TARGET {
-    uint lumaW, lumaH, chromaW, chromaH;
-    YPlane.GetDimensions(lumaW, lumaH);
-    UPlane.GetDimensions(chromaW, chromaH);
     int2 px = int2(position.xy);
-    int2 cpx = (chromaW == lumaW) ? px : (px / 2); // 4:4:4 vs 4:2:0
-
-    float y = float(YPlane.Load(int3(px, 0)));
-    float u = float(UPlane.Load(int3(cpx, 0)));
-    float v = float(VPlane.Load(int3(cpx, 0)));
+    float3 yuv = float3(LoadYuv(px, subsampled ? px / 2 : px, interleaved, sample_shift));
 
     // c_rv/c_gu/c_gv/c_bu already carry the chroma scale AND the /255 that puts
     // the result in [0, 1] -- exactly like ComputeCoefs folds c_scale in once.
     // Applying a separate chroma scale here would apply it twice.
-    float yn = (y - y_off) * y_scale;
-    float un = u - c_off;
-    float vn = v - c_off;
+    float yn = (yuv.x - y_off) * y_scale;
+    float un = yuv.y - c_off;
+    float vn = yuv.z - c_off;
     float r = yn + c_rv * vn;
     float g = yn - c_gu * un - c_gv * vn;
     float b = yn + c_bu * un;
@@ -90,13 +82,9 @@ float4 main(float4 position : SV_POSITION, float2 texcoord : TEXCOORD0) : SV_TAR
 // -> PqEotf -> Bt2020ToBt709 -> HdrToneMapChannel -> SrgbOetf). The CPU
 // version is the unit-tested source of truth; keep the two in sync.
 const char* kPqPixelShaderSrc = R"(
-Texture2D<uint> YPlane : register(t0);
-Texture2D<uint> UPlane : register(t1); // Cb
-Texture2D<uint> VPlane : register(t2); // Cr
-
 cbuffer PqTonemapConstants : register(b0) {
     float peak_scale; // HdrPeakScale(), >= 1.0
-    float pad0, pad1, pad2;
+    uint interleaved, sample_shift, pad;
 };
 
 static const float kKr2020 = 0.2627f;
@@ -143,10 +131,10 @@ float SrgbOetf(float l) {
 
 float4 main(float4 position : SV_POSITION, float2 texcoord : TEXCOORD0) : SV_TARGET {
     int2 px = int2(position.xy);
-    int2 cpx = px / 2; // native HDR10 is always 4:2:0
-    float yv = (float(YPlane.Load(int3(px, 0))) - 64.0f) / 876.0f;
-    float cbv = (float(UPlane.Load(int3(cpx, 0))) - 512.0f) / 896.0f;
-    float crv = (float(VPlane.Load(int3(cpx, 0))) - 512.0f) / 896.0f;
+    float3 yuv = float3(LoadYuv(px, px / 2, interleaved, sample_shift));
+    float yv = (yuv.x - 64.0f) / 876.0f;
+    float cbv = (yuv.y - 512.0f) / 896.0f;
+    float crv = (yuv.z - 512.0f) / 896.0f;
 
     float rp = yv + crv * (2.0f * (1.0f - kKr2020));
     float bp = yv + cbv * (2.0f * (1.0f - kKb2020));
@@ -165,10 +153,20 @@ float4 main(float4 position : SV_POSITION, float2 texcoord : TEXCOORD0) : SV_TAR
 }
 )";
 
-// b0 layout of kPqPixelShaderSrc.
+struct GpuEditYuvConstants {
+    GpuYuvConstants conversion;
+    uint32_t interleaved;
+    uint32_t sample_shift;
+    uint32_t subsampled;
+    uint32_t pad;
+};
+static_assert(sizeof(GpuEditYuvConstants) == 48);
+
 struct GpuPqConstants {
     float peak_scale;
-    float pad[3];
+    uint32_t interleaved;
+    uint32_t sample_shift;
+    uint32_t pad;
 };
 static_assert(sizeof(GpuPqConstants) == 16);
 
@@ -228,11 +226,12 @@ bool EditFrameGpuConverter::Init(ID3D11Device* device, ID3D11DeviceContext* cont
     // Both pixel shaders are compiled up front: which one a clip needs is known
     // only per frame, and a first-frame compile hitch is exactly the stutter
     // this render path exists to remove.
-    const std::string yuv_source = std::string(kBt709TransferHlsl) + kYuvPixelShaderSrc;
+    const std::string yuv_source = std::string(kBt709TransferHlsl) + kYuvPlaneLoadHlsl + kYuvPixelShaderSrc;
     if (!CompilePixelShader(device_, yuv_source.c_str(), "D3DCompile(edit frame yuv pixel shader)", yuv_shader_, err)) {
         return false;
     }
-    if (!CompilePixelShader(device_, kPqPixelShaderSrc, "D3DCompile(edit frame pq pixel shader)", pq_shader_, err)) {
+    const std::string pq_source = std::string(kYuvPlaneLoadHlsl) + kPqPixelShaderSrc;
+    if (!CompilePixelShader(device_, pq_source.c_str(), "D3DCompile(edit frame pq pixel shader)", pq_shader_, err)) {
         return false;
     }
 
@@ -240,7 +239,7 @@ bool EditFrameGpuConverter::Init(ID3D11Device* device, ID3D11DeviceContext* cont
     const_desc.Usage = D3D11_USAGE_DEFAULT;
     const_desc.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
 
-    const_desc.ByteWidth = sizeof(GpuYuvConstants);
+    const_desc.ByteWidth = sizeof(GpuEditYuvConstants);
     hr = device_->CreateBuffer(&const_desc, nullptr, yuv_constants_.put());
     if (FAILED(hr)) {
         SetHResultError(err, "CreateBuffer(edit frame yuv constants)", hr);
@@ -312,16 +311,19 @@ bool EditFrameGpuConverter::UploadPlane(int index, const uint8_t* src, UINT src_
 
 bool EditFrameGpuConverter::Convert(const RawDecodedVideoFrame& frame, ID3D11Texture2D* dst, float hdr_peak_scale,
                                     std::string& err, bool linear_bt709, ID3D11RenderTargetView* destination_view) {
+    const bool interleaved = frame.format == DecodedPixelFormat::Nv12 || frame.format == DecodedPixelFormat::P010;
     if (context_ == nullptr || device_ == nullptr || vertex_shader_ == nullptr || dst == nullptr || frame.width == 0 ||
-        frame.height == 0 || frame.y_plane == nullptr || frame.u_plane == nullptr || frame.v_plane == nullptr) {
+        frame.height == 0 || frame.y_plane == nullptr || frame.u_plane == nullptr ||
+        (!interleaved && frame.v_plane == nullptr)) {
         err = "EditFrameGpuConverter::Convert called before Init or with invalid arguments";
         return false;
     }
 
-    const bool ten_bit = frame.format == DecodedPixelFormat::Yuv420P10;
-    if (linear_bt709 && (frame.is_pq_source || frame.format != DecodedPixelFormat::Yuv420P8 ||
-                         frame.matrix != MatrixCoefficients::Bt709 || frame.primaries != ColorPrimaries::Bt709 ||
-                         frame.transfer != TransferCharacteristics::Bt709 || frame.range == ColorRange::Unspecified)) {
+    const bool ten_bit = frame.format == DecodedPixelFormat::Yuv420P10 || frame.format == DecodedPixelFormat::P010;
+    const bool sdr420p8 = frame.format == DecodedPixelFormat::Yuv420P8 || frame.format == DecodedPixelFormat::Nv12;
+    if (linear_bt709 && (frame.is_pq_source || !sdr420p8 || frame.matrix != MatrixCoefficients::Bt709 ||
+                         frame.primaries != ColorPrimaries::Bt709 || frame.transfer != TransferCharacteristics::Bt709 ||
+                         frame.range == ColorRange::Unspecified)) {
         err = "Timeline rendering supports only SDR 8-bit BT.709 sources.";
         return false;
     }
@@ -332,22 +334,25 @@ bool EditFrameGpuConverter::Convert(const RawDecodedVideoFrame& frame, ID3D11Tex
     const bool subsampled = frame.format != DecodedPixelFormat::Yuv444P8;
 
     const DXGI_FORMAT plane_format = ten_bit ? DXGI_FORMAT_R16_UINT : DXGI_FORMAT_R8_UINT;
+    const DXGI_FORMAT chroma_format =
+        interleaved ? (ten_bit ? DXGI_FORMAT_R16G16_UINT : DXGI_FORMAT_R8G8_UINT) : plane_format;
     const UINT chroma_w = subsampled ? ((frame.width + 1u) / 2u) : frame.width;
     const UINT chroma_h = subsampled ? ((frame.height + 1u) / 2u) : frame.height;
 
     if (!UploadPlane(0, frame.y_plane, frame.y_stride_bytes, frame.width, frame.height, plane_format, err) ||
-        !UploadPlane(1, frame.u_plane, frame.u_stride_bytes, chroma_w, chroma_h, plane_format, err) ||
-        !UploadPlane(2, frame.v_plane, frame.v_stride_bytes, chroma_w, chroma_h, plane_format, err)) {
+        !UploadPlane(1, frame.u_plane, frame.u_stride_bytes, chroma_w, chroma_h, chroma_format, err) ||
+        (!interleaved && !UploadPlane(2, frame.v_plane, frame.v_stride_bytes, chroma_w, chroma_h, plane_format, err))) {
         return false;
     }
 
     if (!constants_valid_ || frame.matrix != last_matrix_ || frame.range != last_range_ ||
         frame.format != last_format_ || hdr_peak_scale != last_peak_scale_ || linear_bt709 != last_linear_) {
-        GpuYuvConstants yc = GpuYuvConstantsFor(frame.matrix, frame.range, ten_bit);
-        yc.pad0 = linear_bt709 ? 1.0f : 0.0f;
+        const uint32_t sample_shift = frame.format == DecodedPixelFormat::P010 ? 6u : 0u;
+        GpuEditYuvConstants yc{GpuYuvConstantsFor(frame.matrix, frame.range, ten_bit), interleaved, sample_shift,
+                               subsampled, 0u};
+        yc.conversion.pad0 = linear_bt709 ? 1.0f : 0.0f;
         context_->UpdateSubresource(yuv_constants_.get(), 0, nullptr, &yc, 0, 0);
-        GpuPqConstants pc{};
-        pc.peak_scale = hdr_peak_scale;
+        const GpuPqConstants pc{hdr_peak_scale, interleaved, sample_shift, 0u};
         context_->UpdateSubresource(pq_constants_.get(), 0, nullptr, &pc, 0, 0);
         last_matrix_ = frame.matrix;
         last_range_ = frame.range;
@@ -377,7 +382,8 @@ bool EditFrameGpuConverter::Convert(const RawDecodedVideoFrame& frame, ID3D11Tex
 
     ID3D11RenderTargetView* rtv_raw = destination_view ? destination_view : rtv.get();
     ID3D11Buffer* constants = pq ? pq_constants_.get() : yuv_constants_.get();
-    ID3D11ShaderResourceView* srvs[3] = {planes_[0].srv.get(), planes_[1].srv.get(), planes_[2].srv.get()};
+    ID3D11ShaderResourceView* srvs[3] = {planes_[0].srv.get(), planes_[1].srv.get(),
+                                         interleaved ? nullptr : planes_[2].srv.get()};
 
     context_->OMSetRenderTargets(1, &rtv_raw, nullptr);
     context_->RSSetViewports(1, &viewport);

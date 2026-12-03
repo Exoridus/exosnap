@@ -989,7 +989,8 @@ int ForwardCursorProbe(exosnap::engine::EditPlayerEngine& engine, int64_t start_
 }
 int main(int argc, char** argv) {
     if (argc < 2) {
-        printf("usage: probe_edit_playback.exe <path-to-mkv> [start_us] [--forward-cursor [count]]\n");
+        printf("usage: probe_edit_playback.exe <path-to-mkv> [start_us] "
+               "[--decode-only | --decode-upload | --decode-upload-planar | --forward-cursor [count]]\n");
         printf("  start_us: playback start position for the timed steps, default 600000000 (600s).\n");
         printf("            Pass a position inside the clip when probing a short recording.\n");
         return 1;
@@ -1009,16 +1010,20 @@ int main(int argc, char** argv) {
     printf("[probe] path=%s start_us=%lld\n", path.c_str(), static_cast<long long>(startUs));
 
     exosnap::engine::EnablePerformanceMeasurements(true);
-    exosnap::engine::EditPlayerEngine engine;
+    const std::string mode = argc >= 4 ? argv[3] : "";
+    using exosnap::engine::HardwareReadbackLayout;
+    exosnap::engine::EditPlayerEngine engine(mode == "--decode-upload" ? HardwareReadbackLayout::SemiPlanar
+                                                                       : HardwareReadbackLayout::Planar);
     if (!StepA_Open(engine, path)) {
         return 1;
     }
 
-    if (argc >= 4 && std::string(argv[3]) == "--forward-cursor")
+    if (mode == "--forward-cursor")
         return ForwardCursorProbe(engine, startUs, argc >= 5 ? std::atoi(argv[4]) : 90);
 
-    StepB_PlaybackThroughput(engine, startUs, argc >= 4 && std::string(argv[3]) == "--decode-upload");
-    if (argc >= 4 && (std::string(argv[3]) == "--decode-only" || std::string(argv[3]) == "--decode-upload")) {
+    const bool upload = mode == "--decode-upload" || mode == "--decode-upload-planar";
+    StepB_PlaybackThroughput(engine, startUs, upload);
+    if (mode == "--decode-only" || upload) {
         using namespace exosnap::engine;
         for (size_t i = 0; i < static_cast<size_t>(PerformanceStage::Count); ++i) {
             const auto m = ReadPerformanceMeasurement(static_cast<PerformanceStage>(i));
