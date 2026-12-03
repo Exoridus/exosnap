@@ -700,9 +700,10 @@ jobs:
   build-test-release:
     name: build-test (windows-x64-release)
     runs-on: windows-2022
-    # Pull request runs measure a median of about 16 minutes at a 96 % sccache
-    # hit rate and about 54 minutes in the worst observed case.
-    timeout-minutes: 60
+    # Stacked PRs can miss next's cache scope, and a cold Release build can
+    # exceed one hour. Budget for configure, compile and link without requiring
+    # cache hits, plus the test and packaging steps selected for this event.
+    timeout-minutes: 120
     # guardrails for the same cost reason as build-test-debug; see the comment there.
     needs: [changes, guardrails]
     # PR-CI tiering: this leg proves the Release configure/build/link still

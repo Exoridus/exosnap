@@ -126,7 +126,8 @@ jobs:
   cache-warm-release:
     name: cache-warm (windows-x64-ninja-release)
     runs-on: windows-2022
-    timeout-minutes: 60
+    # A complete Release seed must fit even when the compiler cache is empty.
+    timeout-minutes: 120
     concurrency:
       group: cache-warm-release-next
       cancel-in-progress: true
