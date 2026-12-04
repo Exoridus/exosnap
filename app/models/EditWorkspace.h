@@ -1362,7 +1362,7 @@ class Workspace {
             if (contains(ids, clip.id))
                 intervals.push_back({clip.start, clip.end()});
         intervals = unite(std::move(intervals));
-        if (ripple)
+        if (ripple) {
             for (const auto& retained : clips_)
                 if (!contains(ids, retained.id))
                     for (const auto interval : intervals)
@@ -1370,16 +1370,20 @@ class Workspace {
                             fail(EditErrorCode::RippleConflict, {retained.id});
                             return;
                         }
-        std::erase_if(clips_, [&ids](const auto& clip) { return contains(ids, clip.id); });
-        std::erase_if(transitions_,
-                      [&ids](const auto& t) { return contains(ids, t.outgoing) || contains(ids, t.incoming); });
-        if (ripple) {
             for (const auto& spacer : spacers_)
                 for (const auto interval : intervals)
                     if (spacer.start_us < interval.out_us && spacer.end() > interval.in_us) {
                         fail(EditErrorCode::RippleConflict, {spacer.id});
                         return;
                     }
+            for (const auto interval : intervals)
+                if (!checkLinkedSuffix(interval.out_us, ids))
+                    return;
+        }
+        std::erase_if(clips_, [&ids](const auto& clip) { return contains(ids, clip.id); });
+        std::erase_if(transitions_,
+                      [&ids](const auto& t) { return contains(ids, t.outgoing) || contains(ids, t.incoming); });
+        if (ripple) {
             for (auto& spacer : spacers_)
                 spacer.start_us = mapRemoval(spacer.start_us, intervals);
             for (auto& clip : clips_)

@@ -46,7 +46,7 @@ void ExpectUnchanged(const Workspace& workspace, const EditSnapshot& before, siz
     EXPECT_EQ(workspace.historyBytes(), history);
 }
 
-enum class RippleGesture { Move, TrimLeft, TrimRight };
+enum class RippleGesture { Move, TrimLeft, TrimRight, Remove };
 
 class EditLinkedRipple : public ::testing::TestWithParam<RippleGesture> {
   protected:
@@ -55,9 +55,22 @@ class EditLinkedRipple : public ::testing::TestWithParam<RippleGesture> {
             return Trim{selected, TrimEdge::Left, Second / 2, TrimMode::Ripple};
         if (GetParam() == RippleGesture::TrimRight)
             return Trim{selected, TrimEdge::Right, -Second / 2, TrimMode::Ripple};
+        if (GetParam() == RippleGesture::Remove)
+            return RippleRemoveClips{{selected}};
         Move move{{selected}, Second};
         move.ripple = true;
         return move;
+    }
+
+    Time expectedShift() const {
+        switch (GetParam()) {
+        case RippleGesture::Move:
+            return Second;
+        case RippleGesture::Remove:
+            return -Second;
+        default:
+            return -Second / 2;
+        }
     }
 };
 TEST_P(EditLinkedRipple, RefusesToShiftOnlyPartOfAnUnselectedLinkedGroup) {
@@ -105,7 +118,7 @@ TEST_P(EditLinkedRipple, MovesACompleteLinkedSuffixWithAtomicLocksAndOneUndo) {
     const auto preview = PreviewEdit(*workspace.snapshot(), command(selected));
     ASSERT_TRUE(preview.valid);
     ASSERT_EQ(workspace.apply(command(selected), before->revision).status, CommandStatus::Applied);
-    const auto shift = GetParam() == RippleGesture::Move ? Second : -Second / 2;
+    const auto shift = expectedShift();
     EXPECT_EQ(workspace.clip(video)->start, 5 * Second + shift);
     EXPECT_EQ(workspace.clip(audio)->start, 7 * Second + shift);
     EXPECT_EQ(workspace.clips(), preview.clips);
@@ -124,7 +137,7 @@ TEST_P(EditLinkedRipple, ExplicitlyUnlinkedSuffixMembersCanMoveIndependently) {
     const auto before = workspace.clips();
     ASSERT_TRUE(PreviewEdit(*workspace.snapshot(), command(selected)).valid);
     ASSERT_EQ(workspace.apply(command(selected), workspace.revision()).status, CommandStatus::Applied);
-    const auto shift = GetParam() == RippleGesture::Move ? Second : -Second / 2;
+    const auto shift = expectedShift();
     EXPECT_EQ(workspace.clip(video)->start, 0);
     EXPECT_EQ(workspace.clip(audio)->start, 2 * Second + shift);
     EXPECT_EQ(workspace.clip(audio)->group, 0U);
@@ -133,7 +146,8 @@ TEST_P(EditLinkedRipple, ExplicitlyUnlinkedSuffixMembersCanMoveIndependently) {
 }
 
 INSTANTIATE_TEST_SUITE_P(EveryGesture, EditLinkedRipple,
-                         ::testing::Values(RippleGesture::Move, RippleGesture::TrimLeft, RippleGesture::TrimRight),
+                         ::testing::Values(RippleGesture::Move, RippleGesture::TrimLeft, RippleGesture::TrimRight,
+                                           RippleGesture::Remove),
                          [](const auto& test) {
                              switch (test.param) {
                              case RippleGesture::Move:
@@ -142,6 +156,8 @@ INSTANTIATE_TEST_SUITE_P(EveryGesture, EditLinkedRipple,
                                  return "TrimLeft";
                              case RippleGesture::TrimRight:
                                  return "TrimRight";
+                             case RippleGesture::Remove:
+                                 return "Remove";
                              }
                              return "Unknown";
                          });
