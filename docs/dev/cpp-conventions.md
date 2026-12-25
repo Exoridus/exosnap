@@ -1,11 +1,53 @@
-# C++ conventions
+# C++ conventions and coding standards
 
-This is the contributor orientation for C++ layout and naming. [Architecture
-overview](../architecture/overview.md) owns subsystem boundaries and
-constraints; this document owns where code and tests physically live and how
-it reads once you are there. [Build and test](build-and-test.md) owns running
-the build; [static analysis](static-analysis.md) owns the compiler/clang-tidy/
-cppcheck contract.
+This is the contributor orientation for C++ layout, naming and approved coding standards. [Architecture overview](../architecture/overview.md) owns subsystem boundaries and constraints; this document owns where code and tests physically live and how it reads once you are there. [Build and test](build-and-test.md) owns running the build; [static analysis](static-analysis.md) owns the compiler/clang-tidy/cppcheck contract and which rules are automated.
+
+## Coding standards
+
+These decisions are the project default for first-party C++20. Apply them with judgement at native Windows boundaries and in hot paths; do not treat a linter warning as a reason to distort a contract. Automated enforcement is limited to checks with a clean baseline and positive canary; the rest are review criteria and advisory diagnostics.
+
+### Approved practices (A01-A15)
+
+- **A01 Braces:** Control-flow statement bodies use braces unless the whole statement is an obvious single-line guard already idiomatic in its file; do not add braces mechanically across untouched code.
+- **A02 Explicit switch termination and fallthrough:** Every switch clause ends explicitly with `break`, `return`, `throw` or an intentional `[[fallthrough]]`; no accidental fallthrough.
+- **A03 Meaningful initialization:** Initialize values and members before use with a meaningful value; value-initialize only where zero/empty is the domain meaning. Never rely on uninitialized storage.
+- **A04 RAII:** Own resources through RAII objects across every exit path, including cancellation and failure teardown. Error handling must not bypass cleanup.
+- **A05 Clear ownership:** Make ownership transfer explicit in interfaces and call sites; borrowed references must not outlive their owners, and callbacks/workers must retain what they access.
+- **A06 Clear lifetimes:** Treat views, spans, references, iterators, captures and raw pointers as non-owning contracts with a stated lifetime; do not store a view of a temporary or destroyed owner.
+- **A07 Validated lookups and optionals:** Check lookup results and optional values before dereferencing when the boundary or invariant does not already guarantee them. Prefer expressing a proven invariant in the type, a focused assertion or a boundary check, not a blanket null guard.
+- **A08 Bounds-aware views:** Keep lengths and indices in their domain type; a span or view must carry a valid range and stay within its owner's lifetime. Validate sizes before indexing and avoid unbounded pointer arithmetic.
+- **A09 Safe narrowing and arithmetic overflow:** Make narrowing explicit and checked; use checked helpers or preconditions for arithmetic that can overflow. Keep time, byte and sample units distinct.
+- **A10 Typed casts:** Prefer `static_cast`, `std::bit_cast`, `std::memcpy` or typed views over C-style casts and `reinterpret_cast`; the C02 boundary rules below limit low-level casts.
+- **A11 Synchronized shared mutable state:** Protect shared mutable state with the owning primitive and documented lock/atomic contract; atomics are for synchronization facts, not a substitute for ownership.
+- **A12 Predicate waits:** Wait with a predicate or an explicit loop that handles spurious wakeups, timeout and cancellation; never assume one wake means the condition holds.
+- **A13 Explicit error handling:** Propagate or translate failures at boundaries with the project's typed outcomes; empty catches and silently discarded failures need a documented cleanup/lifecycle reason.
+- **A14 No hidden side effects:** Getters, comparisons, logging paths and hot-path observations do not mutate hidden state; state changes belong to explicit actions or commands.
+- **A15 Exhaustive enum handling:** Switch over project enums exhaustively; compiler C4062 and `-Wswitch` remain blocking, and a `default` must not hide a new case.
+
+### Rejected blanket practices (B01-B06)
+
+- **B01 Single-exit functions:** Rejected. Early returns express guards and failure paths more clearly than nested state.
+- **B02 Ban on dynamic memory:** Rejected. Dynamic allocation is required for variable-size media buffers, workers and Qt/FFmpeg/Win32 integration; ownership and bounds are the controls.
+- **B03 Blanket ban on raw pointers, casts or native interop:** Rejected. Win32, COM, D3D11, NVENC and FFmpeg require native types and boundaries; document and validate them instead.
+- **B04 Forced `break` instead of `return`:** Rejected. Structured returns are idiomatic and clearer than flag-and-break rewrites.
+- **B05 Ban on exceptions:** Rejected. Exceptions are part of the C++ runtime and standard library contract; use them consistently at C++ boundaries and translate at native boundaries.
+- **B06 Naming every literal:** Rejected. See C01: name domain values, not obvious zeros, ones, counters and identities.
+
+### Project decisions (C01-C09)
+
+- **C01 Constants:** Use meaningful named domain constants. Obvious `0`/`1`, loop counters, mathematical identities and small local sentinels remain literals.
+- **C02 `reinterpret_cast` boundaries:** Restrict `reinterpret_cast` to verified, documented native interop or other necessary low-level boundaries. Validate size, alignment, type, lifetime and endianness as applicable. Prefer `std::bit_cast`, `std::memcpy` or typed views when appropriate. Never introduce unnecessary copies or allocations in hot paths.
+- **C03 Semantic types and `auto`:** Use explicit semantic types where ownership, precision or units matter, including `std::chrono` units at boundaries. Allow `auto` for obvious return types, iterators, factories and redundant type spellings.
+- **C04 `const` by default:** Make immutable locals and read-only API contracts `const` by default. Allow mutated counters/iterators, move-sensitive values and necessary generic code.
+- **C05 Scoped enums:** Use scoped `enum class` for first-party types; preserve native ABI types where the platform or file format defines them.
+- **C06 Aggregates and encapsulation:** Use public aggregate structs for simple values and DTOs; encapsulate state with invariants or behavior when it has rules. Do not add artificial getters/setters.
+- **C07 Designated initializers:** Prefer C++20 designated initializers for aggregates with three or more meaningful fields and for easily confused parameters even with two. Permit obvious small value types and positional initialization where idiomatic; legacy positional code does not need mechanical churn.
+- **C08 Cognitive complexity:** Prefer low cognitive/cyclomatic complexity over arbitrary line limits. Keep the existing cognitive complexity threshold 25 as a report/review gate and prevent unjustified new outliers; do not split functions or state machines solely to satisfy metrics.
+- **C09 Domain boundaries:** Use strong domain types, chrono units and explicit ownership/contracts at module boundaries and future plugin APIs. Avoid gratuitous wrappers in proven internal hot paths; validate binary ABI and conversions where relevant.
+
+### Enforcement boundaries
+
+Compiler warnings remain strict: `cmake/exosnap_warnings.cmake` owns `/W4 /WX /sdl /utf-8 /w44062` and C4062 exhaustive-switch enforcement. `.clang-tidy` carries advisory checks and lists only globally qualified blocking checks in `WarningsAsErrors`; never use a blanket `WarningsAsErrors: *`. Local hooks run the quick changed-source preflight without configuring or building, IDE/local diagnostics stay advisory for unqualified checks, and PR CI runs the complete header-aware blocking pass plus the full test matrix. The single blocking rule metadata lives in `tools/exo-dev/src/lint/canaries.rs`. A rule is promoted only after a clean scoped baseline, a positive violation canary, stable tool identity and explicit ownership filtering; see [static analysis](static-analysis.md) for the candidate evaluation and current boundaries.
 
 ## Where things live
 

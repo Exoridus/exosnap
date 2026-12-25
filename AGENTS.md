@@ -10,6 +10,8 @@ Read task-relevant source and tests. Consult the [product specification](docs/pr
 
 Keep capture, encoding, muxing, diagnostics, and UI responsibilities separate. UI submits editable source rows; C++ resolves tracks and container/codec policy. Prefer explicit lifecycle state machines and structured models. Every reported metric needs a real source, cadence, meaning, and consumer; unavailable data is not fabricated zero. Measure before optimizing.
 
+C++ work follows the approved [C++ conventions and coding standards](docs/dev/cpp-conventions.md): A01-A15 are defaults, C01-C09 settle constants, casts, types, `const`, enums, aggregates, cognitive complexity and boundary contracts, and B01-B06 are rejected project-wide. [Static analysis](docs/dev/static-analysis.md) owns which rules are automated, qualified and advisory; never add a blanket `WarningsAsErrors: *` or weaken `/W4 /WX` and C4062.
+
 ## Documentation and source
 
 - `main` documents the current system; PRs/Git preserve development history. Durable docs explain current decisions and non-obvious safety/ownership contracts, not private work logs. Accepted unimplemented designs must say so. Keep audits, plans, agent notes, and evidence untracked, never referenced in committed files. Do not create decision/plan archives or duplicate canonical documents.
