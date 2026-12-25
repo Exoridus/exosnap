@@ -7,7 +7,7 @@
 | Pass | Status | Entry point |
 |---|---|---|
 | IDE/local clang-tidy diagnostics | Advisory except globally qualified blocking checks | `.clang-tidy` |
-| clang-tidy quick preflight | Blocking on direct changed sources; explicit SKIP for uncovered/header-only scope | hooks and `cargo exo-dev lint clang-tidy --quick` |
+| clang-tidy quick preflight | Blocking on direct changed sources; hooks report SKIP for uncovered/header-only scope, explicit CLI fails when its database or direct sources are uncovered | hooks and `cargo exo-dev lint clang-tidy --quick` |
 | Selected clang-tidy checks | Blocking complete header-aware pass | `cargo exo-dev lint clang-tidy` and CI's `ci-build-debug` profile |
 | cppcheck warning/performance/portability | Blocking | `cargo exo-dev lint quality --only cppcheck` and CI's `ci-lint` profile |
 | Broad clang-tidy advisory set | Advisory | `advisory-checks.yml` |

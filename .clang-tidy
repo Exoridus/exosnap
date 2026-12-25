@@ -29,9 +29,10 @@
 #   cppcoreguidelines-non-private-member-variables-in-classes / -avoid-non-const-global-variables /
 #   cppcoreguidelines-macro-usage                 design taste; case-by-case, not a hard rule
 #
-# Advisory checks (enabled below, excluded from WarningsAsErrors):
-#   misc-include-cleaner         blocking in core libraries through exo-dev; advisory elsewhere
-# Promote only after triaging repository-owned findings and proving a positive canary.
+# Path-scoped blocking check:
+#   misc-include-cleaner         blocking in core libraries through exo-dev; global WarningsAsErrors leaves it advisory here
+# All other checks not listed in WarningsAsErrors remain advisory. Promote only
+# after triaging repository-owned findings and proving a positive canary.
 #
 # tools/exo-dev/src/lint/canaries.rs owns the blocking check metadata.
 # A check may fail a build only after a full pass reports zero findings in
