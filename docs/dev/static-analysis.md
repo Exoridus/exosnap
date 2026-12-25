@@ -1,17 +1,21 @@
 # Static analysis
 
-`.clang-tidy`, `cmake/exosnap_warnings.cmake` and Rust `exo-dev` own the enabled rules. This guide explains how to run and extend them. Historical scan counts are not current baselines.
+`.clang-tidy`, `cmake/exosnap_warnings.cmake` and Rust `exo-dev` own the enabled rules. This guide explains how to run and extend them. [C++ conventions and coding standards](cpp-conventions.md) own the A01-A15 practices and C01-C09 decisions; this guide owns which of them are automated. Historical scan counts are not current baselines.
 
 ## Blocking and advisory paths
 
 | Pass | Status | Entry point |
 |---|---|---|
-| Selected clang-tidy checks | Blocking | `cargo exo-dev lint clang-tidy` and CI's `ci-build-debug` profile |
+| IDE/local clang-tidy diagnostics | Advisory except globally qualified blocking checks | `.clang-tidy` |
+| clang-tidy quick preflight | Blocking on direct changed sources; explicit SKIP for uncovered/header-only scope | hooks and `cargo exo-dev lint clang-tidy --quick` |
+| Selected clang-tidy checks | Blocking complete header-aware pass | `cargo exo-dev lint clang-tidy` and CI's `ci-build-debug` profile |
 | cppcheck warning/performance/portability | Blocking | `cargo exo-dev lint quality --only cppcheck` and CI's `ci-lint` profile |
 | Broad clang-tidy advisory set | Advisory | `advisory-checks.yml` |
 | cppcheck unused-function analysis | Advisory | `advisory-checks.yml` |
 
 clang-tidy compilation integration requires Ninja; the Visual Studio generator does not run `CMAKE_CXX_CLANG_TIDY`. Use the lint preset or the explicit compile-database runner rather than interpreting a Visual Studio build as a tidy pass.
+
+`.clang-tidy` keeps unqualified diagnostic groups as warnings for IDE and local use. Its `WarningsAsErrors` list contains only the globally qualified blocking checks from `BLOCKING_CHECKS` and never a blanket `*`; a repository test enforces that list. `misc-include-cleaner` stays advisory in the global file because its blocking scope is path-dependent and enforced by the Rust runner. Local hooks run the uncached direct-source quick preflight without configuring or building; PR CI runs the complete header-aware blocking pass so header consumers and include changes are covered. The release compiler warnings `/W4 /WX /sdl /utf-8 /w44062` and C4062 exhaustive-enum checking remain strict and are not relaxed for analysis.
 
 The blocking set includes use-after-move, dangling handles, misleading indentation and the selected analyzer call/uninitialized/allocation checks. Read `.clang-tidy` and `tools/exo-dev/src/lint/canaries.rs` for exact patterns. Qt meta-object use and registered OS callbacks require special care when triaging apparent unused symbols; broad automated removal is unsafe.
 
@@ -33,6 +37,10 @@ First run it over all relevant project translation units and triage every reposi
 Second add a deliberate violation under `tools/exo-dev/tests/fixtures/lint-canaries` and prove `cargo exo-dev lint canaries` rejects it. Zero findings can mean either clean code or a check that never executed. A canary proves the instrument runs; the tree scan proves the repository satisfies it. Neither replaces the other.
 
 Record run-specific counts, commands and analysis with review evidence. Promote only the rule and durable rationale into configuration or this guide. Count distinct `(file, line, column, check)` sites rather than raw diagnostic lines, and compare runs only when their input sets and tool versions match.
+
+### Candidate check evaluation
+
+Installed clang-tidy 22.1.0 was measured against repository-owned translation units from the engine, Qt app and tests (`libs/engine/src/video_thread.cpp`, `app/quick/ExoSnap/Quick/QuickApplication.cpp`, `libs/engine/tests/test_pipeline_diagnostics.cpp`) using the repository `.clang-tidy` frontend/header filter and explicit candidate checks. The measurement used `--warnings-as-errors=-* --extra-arg=/clang:-Wno-error`; production builds retain `/WX`. Distinct sites in that sample were: `readability-braces-around-statements` 1363 (288/1037/38), `misc-const-correctness` 88 (57/14/17), `modernize-use-designated-initializers` 433 (240/148/45), `cppcoreguidelines-init-variables` 2 (2/0/0), `bugprone-unchecked-optional-access` 9 (0/3/6), and `modernize-use-enum-class` 0. None has the clean repository-wide baseline required for blocking promotion. `readability-braces-around-statements`, `bugprone-unchecked-optional-access`, `cppcoreguidelines-init-variables` and `modernize-use-enum-class` remain in the broad advisory selection only; `misc-const-correctness` stays a review criterion for C04 rather than a default check; `modernize-use-designated-initializers` stays disabled because C07 applies to new and edited aggregates without forcing legacy positional initializers; `modernize-use-enum-class` remains advisory for C05 and preserves native ABI types. Promoting any candidate still requires a clean full repository-scope baseline, a positive violation canary and stable tool identity.
 
 Include-cleaner checks direct standard and project dependencies. Its Windows SDK provider exception preserves public umbrella headers instead of recommending internal SDK headers for Win32 declarations. Positive fixtures retain missing standard and project providers under the same configuration. The check analyzes the main translation unit, so its clean result does not by itself prove every header is self-contained.
 

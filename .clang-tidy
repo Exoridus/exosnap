@@ -16,7 +16,7 @@
 #   readability-math-missing-parentheses          pedantic; harms readable arithmetic
 #   readability-function-cognitive-complexity     advisory ranking only; native/state-machine complexity needs review
 #   readability-identifier-length                 single-char variables are idiomatic in loops and math
-#   modernize-use-designated-initializers         C++20 stylistic; not idiomatic across this codebase
+#   modernize-use-designated-initializers         C07 preference is human-reviewed for new/edited aggregates; existing positional initializers are a large legacy baseline
 #   modernize-use-trailing-return-type            LLVM style uses leading return types
 #   bugprone-easily-swappable-parameters          targeted public Engine API report; noisy in native SDK plumbing
 #   cppcoreguidelines-pro-bounds-* (pointer-arithmetic / array-to-pointer-decay / constant-array-index)
@@ -101,12 +101,15 @@ ExtraArgs:
   - '-fcxx-exceptions'
   - '-D_XM_NO_INTRINSICS_'
 
-# Advisory checks are excluded from WarningsAsErrors so they surface as warnings
-# (informational) without failing the build. Promote them individually after a
-# human triage pass that filters Qt meta-object / moc false-positives.
+# Advisory checks stay warnings in IDE and local diagnostics. List only the
+# qualified blocking checks here; never use a blanket `WarningsAsErrors: *`.
+# misc-include-cleaner is blocking only in core libraries through exo-dev's
+# path-scoped rule metadata, so this global file leaves it advisory.
 WarningsAsErrors: >
-  *,
-  -misc-include-cleaner,
+  misc-unused-using-decls,
+  misc-unused-parameters,
+  misc-unused-alias-decls,
+  readability-redundant-declaration,
   bugprone-use-after-move,
   bugprone-dangling-handle,
   readability-misleading-indentation,
