@@ -219,18 +219,35 @@ TEST(PipelineSnapshotJson, VfrEncoderHeartbeatsStaySeparateFromCfrDuplicates) {
     EXPECT_EQ(At(json, {"capture", "problemDrops"}).toDouble(), 0);
 }
 
-TEST(PipelineSnapshotJson, WindowCaptureReportsPresentCadenceAsUnsupportedNotMerelyMissing) {
+TEST(PipelineSnapshotJson, WgcCaptureReportsPresentCadenceAsUnsupportedNotMerelyMissing) {
+    for (const auto source_type :
+         {exosnap::engine::CaptureSourceType::Window, exosnap::engine::CaptureSourceType::Region}) {
+        exosnap::engine::RecordingDiagnosticsSnapshot s = HealthyRecording();
+        s.capture.source_type = source_type;
+        s.capture.present_cadence_availability = exosnap::engine::MetricAvailability::Unavailable;
+        s.capture.source_present_interval_ms = 8.33;
+        s.capture.source_present_jitter_ms = 1.2;
+        s.capture.source_coalesce_ratio = 1.4;
+
+        const QJsonObject json = PipelineSnapshotToJson(s);
+        // WGC exposes no present timestamp at all, so this never becomes available by
+        // waiting. "unsupported" and "unavailable" send a reader to two different
+        // places and the payload has to tell them apart.
+        EXPECT_EQ(At(json, {"sourcePresentation", "cadenceAvailability"}).toString(), QStringLiteral("unsupported"));
+        EXPECT_TRUE(At(json, {"sourcePresentation", "presentIntervalMs"}).isNull());
+        EXPECT_TRUE(At(json, {"sourcePresentation", "presentJitterMs"}).isNull());
+        EXPECT_TRUE(At(json, {"sourcePresentation", "coalesceRatio"}).isNull());
+    }
+}
+
+TEST(PipelineSnapshotJson, DisplayCaptureReportsPresentCadenceAsAvailableWhenMeasured) {
     exosnap::engine::RecordingDiagnosticsSnapshot s = HealthyRecording();
-    s.capture.source_type = exosnap::engine::CaptureSourceType::Window;
-    s.capture.present_cadence_availability = exosnap::engine::MetricAvailability::Unavailable;
+    s.capture.source_type = exosnap::engine::CaptureSourceType::Display;
 
     const QJsonObject json = PipelineSnapshotToJson(s);
-    // WGC exposes no present timestamp at all, so this never becomes available by
-    // waiting. "unsupported" and "unavailable" send a reader to two different
-    // places and the payload has to tell them apart.
-    EXPECT_EQ(At(json, {"sourcePresentation", "cadenceAvailability"}).toString(), QStringLiteral("unsupported"));
-    EXPECT_TRUE(At(json, {"sourcePresentation", "presentIntervalMs"}).isNull());
-    EXPECT_TRUE(At(json, {"sourcePresentation", "presentJitterMs"}).isNull());
+    EXPECT_EQ(At(json, {"sourcePresentation", "cadenceAvailability"}).toString(), QStringLiteral("available"));
+    EXPECT_DOUBLE_EQ(At(json, {"sourcePresentation", "presentIntervalMs"}).toDouble(), 8.33);
+    EXPECT_DOUBLE_EQ(At(json, {"sourcePresentation", "presentJitterMs"}).toDouble(), 1.2);
 }
 
 TEST(PipelineSnapshotJson, DisplayCaptureBeforeWarmUpReportsCadenceAsUnavailable) {
@@ -239,6 +256,22 @@ TEST(PipelineSnapshotJson, DisplayCaptureBeforeWarmUpReportsCadenceAsUnavailable
 
     const QJsonObject json = PipelineSnapshotToJson(s);
     EXPECT_EQ(At(json, {"sourcePresentation", "cadenceAvailability"}).toString(), QStringLiteral("unavailable"));
+}
+
+TEST(PipelineSnapshotJson, WgcMonitorRemainsDisplayWithUnavailableNullCadence) {
+    exosnap::engine::RecordingDiagnosticsSnapshot s = HealthyRecording();
+    s.capture.source_type = exosnap::engine::CaptureSourceType::Display;
+    s.capture.present_cadence_availability = exosnap::engine::MetricAvailability::Unavailable;
+    s.capture.source_present_interval_ms = 8.33;
+    s.capture.source_present_jitter_ms = 1.2;
+    s.capture.source_coalesce_ratio = 1.4;
+
+    const QJsonObject json = PipelineSnapshotToJson(s);
+    EXPECT_EQ(At(json, {"capture", "sourceType"}).toString(), QStringLiteral("display"));
+    EXPECT_EQ(At(json, {"sourcePresentation", "cadenceAvailability"}).toString(), QStringLiteral("unavailable"));
+    EXPECT_TRUE(At(json, {"sourcePresentation", "presentIntervalMs"}).isNull());
+    EXPECT_TRUE(At(json, {"sourcePresentation", "presentJitterMs"}).isNull());
+    EXPECT_TRUE(At(json, {"sourcePresentation", "coalesceRatio"}).isNull());
 }
 
 TEST(PipelineSnapshotJson, PresentModeIsNullUntilPresentMonObservedOne) {

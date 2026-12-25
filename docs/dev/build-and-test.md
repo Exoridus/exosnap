@@ -99,12 +99,12 @@ Both hooks run `clang-tidy-quick` for direct changed C/C++ sources when an exist
 
 The complete native gates run on the pull request, scoped to what it changes:
 
-| Check | Local trigger | Now runs in | Why |
+| Check | Local hook coverage | CI job | Why |
 |---|---|---|---|
-| CMake configure, `all_qmllint`, build | pre-commit, pre-push | `ci-build-debug`, `ci-build-release` | A Debug/Release compile is push-shaped cost, not commit-shaped; the PR gate already blocks on it before merge. |
-| ctest suite | pre-commit, pre-push | `ci-build-debug`, `ci-build-release` | Same: needs the build it stood on, which is now a PR-CI concern. |
-| Curated blocking clang-tidy set (rules and path scopes: [static analysis](static-analysis.md), `BLOCKING_RULES` in `tools/exo-dev/src/lint/canaries.rs`) | pre-commit (changed-since-base), pre-push (whole-tree) | `ci-build-debug`, scoped to what the pull request changes against its base | Each rule has a measured clean scope and a positive violation canary. A new violation fails within that scope. Re-scanning unrelated files on every local push added cost without new coverage. |
-| cppcheck (`--enable=warning,performance,portability --error-exitcode=1`, whole `libs/`+`app/`) | pre-commit, pre-push | `ci-lint` | Needs no compile database (`cargo exo-dev lint quality --only cppcheck`), so it belongs on the build-free lint leg, not duplicated against every local build. |
+| CMake configure, `all_qmllint`, build | not run; hooks stay build-free | `ci-build-debug`, `ci-build-release` | A Debug/Release compile is push-shaped cost, not commit-shaped; the PR gate already blocks on it before merge. |
+| ctest suite | not run; hooks stay build-free | `ci-build-debug`, `ci-build-release` | Needs the build it stood on, which is a PR-CI concern. |
+| Curated blocking clang-tidy set (rules and path scopes: [static analysis](static-analysis.md), `BLOCKING_RULES` in `tools/exo-dev/src/lint/canaries.rs`) | direct-source `clang-tidy-quick` preflight only; header-only or uncovered scope reports SKIP | `ci-build-debug`, complete header-aware pass scoped to what the pull request changes against its base | Each rule has a measured clean scope and a positive violation canary. The quick preflight gives immediate feedback without a build; the required header-aware gate remains in PR CI. |
+| cppcheck (`--enable=warning,performance,portability --error-exitcode=1`, whole `libs/`+`app/`) | not run; hooks stay build-free | `ci-lint` | Needs no compile database (`cargo exo-dev lint quality --only cppcheck`), so it belongs on the build-free lint leg, not duplicated against every local build. |
 
 `StepId::Rust` runs `fmt`, `clippy` and Cargo tests over the `tools/` workspace locally. Pre-commit scopes this step to staged Rust-tool changes. Pre-push selects the complete Rust step when branch or working changes affect Rust tooling, shared Rust configuration, hooks or workflows. Known documentation and C++/QML-only changes can omit Rust verification. Unclassified paths, unresolved bases and failed scope queries run Rust conservatively. All other pre-push guardrails remain complete. Automation-policy checks always run, including when a new script is outside `tools/`.
 
