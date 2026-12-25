@@ -388,6 +388,7 @@ add_library(exosnap_engine STATIC
     src/yuv_to_bgra.h
     src/yuv_to_bgra.cpp
     src/preview_publish_gate.h
+    src/source_capture_drain.h
     include/exosnap/engine/preview_shared_texture.h
     src/preview_shared_texture.cpp
     src/audio_thread.cpp
@@ -1350,6 +1351,19 @@ exosnap_add_gtest(
 )
 target_include_directories(test_capture_drain_budget PRIVATE src)
 target_compile_definitions(test_capture_drain_budget PRIVATE NOMINMAX)
+
+# Deterministic WGC/DXGI frame-drain regression for source-presentation cadence.
+# Drives the production drain loops through fake capture backends on an equivalent
+# monitor target, proving WGC delivers frames without present-cadence samples and
+# DXGI OD provides the timestamped positive control.
+exosnap_add_gtest(
+    NAME test_video_capture_cadence
+    TEST_PREFIX engine.
+    SOURCES tests/test_video_capture_cadence.cpp
+    LIBRARIES exosnap_engine d3d11.lib dxgi.lib
+)
+target_include_directories(test_video_capture_cadence PRIVATE src)
+target_compile_definitions(test_video_capture_cadence PRIVATE NOMINMAX)
 
 # HDR tone-map render pass on the GPU: WARP-backed proof that the shader renders
 # the curve correctly into both the 8-bit (BGRA8) and 10-bit (R10G10B10A2)

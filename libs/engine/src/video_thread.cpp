@@ -48,6 +48,7 @@
 
 #include "preview_publish_gate.h"
 #include "session_internal.h"
+#include "source_capture_drain.h"
 #include "split_sentinel_policy.h"
 #include "vfr_encode_policy.h"
 #include "video_epoch_log.h"
@@ -1804,7 +1805,7 @@ void VideoThread::RunAttachment(const std::shared_ptr<NativeState>& native, cons
     //           explicit ErrorPhase::VideoCapture failure has been recorded
     //           (previously this starved the encoder silently and surfaced as
     //           an opaque "codec private data" mux error at stop).
-    enum class OdFrameCheck { Ok, Skip, Fatal };
+    using OdFrameCheck = CaptureFrameCheck;
     bool odForeignFrameLogged = false;
     // On an HDR-active display, OD hands out BGRA8 SDR compatibility ("seed")
     // frames interleaved with the real scRGB FP16 desktop frames — reliably so
@@ -3528,9 +3529,7 @@ void VideoThread::RunAttachment(const std::shared_ptr<NativeState>& native, cons
 
     // CFR timing constants (computed once; valid for both paths)
     const uint64_t frame_interval_100ns =
-        (m_state.config.frame_rate_den > 0 && m_state.config.frame_rate_num > 0)
-            ? (10000000ULL * m_state.config.frame_rate_den / m_state.config.frame_rate_num)
-            : 166667ULL; // 60 fps fallback
+        CfrFrameInterval100ns(m_state.config.frame_rate_num, m_state.config.frame_rate_den);
     const uint64_t frame_interval_ns = frame_interval_100ns * 100ULL;
     // Maximum catch-up frames emitted per outer-loop iteration (1 second).
     // Prevents burst GPU workload after process suspension.
@@ -4152,7 +4151,7 @@ void VideoThread::RunAttachment(const std::shared_ptr<NativeState>& native, cons
         winrt::com_ptr<ID3D11Texture2D> heldWgcTex;
 
         // Present-cadence tap state (DXGI OD only): previous frame's LastPresentTime (QPC).
-        uint64_t cfrLastPresentQpc = 0;
+        SourcePresentCadenceTap cfrPresentCadence;
 
         // --- Phase-correct CFR pacing (DXGI-OD + Smooth mode only) ---
         // Ring of captured frames (negotiated capture format) keyed by their source present-QPC. Each CFR
@@ -4259,134 +4258,95 @@ void VideoThread::RunAttachment(const std::shared_ptr<NativeState>& native, cons
                 // DXGI OD: drain all available frames. Newest-at-tick copies into
                 // odCapturedTex; phase-correct copies into the present-QPC ring.
                 const auto acq_t0 = std::chrono::steady_clock::now();
-                uint32_t odDrained = 0;
-                while (true) {
-                    // Between acquisitions, never inside one: nothing here can
-                    // cancel a driver call that is already blocked in
-                    // TryAcquireFrame. This bounds how many more the loop starts.
-                    const DrainContinuation odCont =
-                        NextDrainContinuation(m_state.stop_requested.load(), odDrained, drainBudget.frames,
-                                              std::chrono::duration_cast<std::chrono::microseconds>(
-                                                  std::chrono::steady_clock::now() - acq_t0),
-                                              drainBudget.time);
-                    if (odCont != DrainContinuation::Continue) {
-                        reportDrainBudget("dxgi_od", odCont, odDrained);
-                        break;
-                    }
-                    ID3D11Texture2D* rawTex = nullptr;
-                    DXGI_OUTDUPL_FRAME_INFO info{};
-                    HRESULT odHr = S_OK;
-                    if (!odSrc.TryAcquireFrame(0, &rawTex, &info, &odHr)) {
-                        // Previously only DXGI_ERROR_ACCESS_LOST set sourceLost; every
-                        // other HRESULT (notably DXGI_ERROR_DEVICE_REMOVED) fell through
-                        // this bare break with no source-loss, so the worker looped
-                        // through a dead source until the fixed join budget detached it.
-                        HandleOdAcquireFailure(odHr);
-                        break;
-                    }
-                    ++odDrained;
-                    // Format guard: skip foreign-format frames; fatal on size
-                    // change (explicit failure, not a silent CopyResource no-op).
-                    {
-                        const OdFrameCheck check = checkOdFrame(rawTex);
-                        if (check != OdFrameCheck::Ok) {
-                            rawTex->Release();
-                            odSrc.ReleaseFrame();
-                            if (check == OdFrameCheck::Fatal)
-                                break; // RecordFailure has set stop_requested
-                            continue;  // Skip: try the next frame
+                DrainDxgiOdFrames<ID3D11Texture2D*>(
+                    m_state.stop_requested, drainBudget, m_state.diagnostics, qpcFreq, m_state.config.capture_cursor,
+                    cfrPresentCadence, [&] { return !m_state.pause_requested.load(); },
+                    [&](DxgiAcquiredFrame<ID3D11Texture2D*>& frame) -> bool {
+                        HRESULT odHr = S_OK;
+                        if (!odSrc.TryAcquireFrame(0, &frame.raw, &frame.info, &odHr)) {
+                            // Previously only DXGI_ERROR_ACCESS_LOST set sourceLost; every
+                            // other HRESULT (notably DXGI_ERROR_DEVICE_REMOVED) fell through
+                            // this bare break with no source-loss, so the worker looped
+                            // through a dead source until the fixed join budget detached it.
+                            HandleOdAcquireFailure(odHr);
+                            return false;
                         }
-                    }
-                    // Only count capture/coalesce while actively recording — frames the
-                    // backend produces during pause are intentionally discarded, not drops.
-                    const bool diag_recording = !m_state.pause_requested.load();
-                    const OdAcquireKind acquireKind =
-                        ClassifyOdAcquire(info.LastPresentTime.QuadPart != 0, info.LastMouseUpdateTime.QuadPart != 0,
-                                          m_state.config.capture_cursor);
-                    if (acquireKind == OdAcquireKind::Ignorable) {
-                        rawTex->Release();
+                        return true;
+                    },
+                    [&](ID3D11Texture2D* rawTex) { return checkOdFrame(rawTex); },
+                    [&](DxgiAcquiredFrame<ID3D11Texture2D*>& frame) {
+                        frame.raw->Release();
                         odSrc.ReleaseFrame();
-                        if (diag_recording)
-                            m_state.diagnostics.OnCursorOnlyCaptureEventIgnored();
-                        continue;
-                    }
-                    if (acquireKind == OdAcquireKind::DesktopPresent) {
-                        if (usePhaseCorrect) {
-                            // Round-robin write into the ring keyed by source present-QPC.
-                            CaptureRingEntry& entry = captureRing[ringHead];
-                            // Evicting a fresh, never-emitted frame is a genuine drop: it
-                            // is booked as one, not as the benign coalescing bucket every
-                            // drop surface excludes.
-                            if (entry.presentQpc != 0 && entry.presentQpc > lastEmittedPresentQpc) {
-                                ++droppedFrames;
-                                if (diag_recording)
-                                    m_state.diagnostics.OnFrameDroppedRingEviction();
+                    },
+                    [&](DxgiAcquiredFrame<ID3D11Texture2D*>& frame, OdAcquireKind acquireKind, bool diagRecording) {
+                        ID3D11Texture2D* const rawTex = frame.raw;
+                        const auto& info = frame.info;
+                        if (acquireKind == OdAcquireKind::DesktopPresent) {
+                            if (usePhaseCorrect) {
+                                // Round-robin write into the ring keyed by source present-QPC.
+                                CaptureRingEntry& entry = captureRing[ringHead];
+                                // Evicting a fresh, never-emitted frame is a genuine drop: it
+                                // is booked as one, not as the benign coalescing bucket every
+                                // drop surface excludes.
+                                if (entry.presentQpc != 0 && entry.presentQpc > lastEmittedPresentQpc) {
+                                    ++droppedFrames;
+                                    if (diagRecording)
+                                        m_state.diagnostics.OnFrameDroppedRingEviction();
+                                }
+                                d3dContext->CopyResource(entry.tex.get(), rawTex);
+                                entry.presentQpc = static_cast<uint64_t>(info.LastPresentTime.QuadPart);
+                                ringHead = (ringHead + 1) % captureRing.size();
+                                phaseRingHasFrame = true;
+                            } else {
+                                d3dContext->CopyResource(odCapturedTex.get(), rawTex);
                             }
-                            d3dContext->CopyResource(entry.tex.get(), rawTex);
-                            entry.presentQpc = static_cast<uint64_t>(info.LastPresentTime.QuadPart);
-                            ringHead = (ringHead + 1) % captureRing.size();
-                            phaseRingHasFrame = true;
+                            ++visualGenerations.screen;
+                            if (diagRecording)
+                                m_state.diagnostics.OnScreenGenerationChanged();
                         } else {
-                            d3dContext->CopyResource(odCapturedTex.get(), rawTex);
+                            // CursorOnly: no desktop texture copy, no ring entry — the held
+                            // frame (screen unchanged) gets recomposited with the new cursor
+                            // by ShouldRecompositeHeldScreen instead (Task 6).
+                            if (diagRecording)
+                                m_state.diagnostics.OnPhaseRingCursorOnlyEventIgnored();
                         }
-                        ++visualGenerations.screen;
-                        if (diag_recording)
-                            m_state.diagnostics.OnScreenGenerationChanged();
-                    } else {
-                        // CursorOnly: no desktop texture copy, no ring entry — the held
-                        // frame (screen unchanged) gets recomposited with the new cursor
-                        // by ShouldRecompositeHeldScreen instead (Task 6).
-                        if (diag_recording)
-                            m_state.diagnostics.OnPhaseRingCursorOnlyEventIgnored();
-                    }
-                    if (runtime && info.LastPresentTime.QuadPart != 0)
-                        native->TryExport(
-                            *runtime, rawTex,
-                            {QpcTicksTo100ns(static_cast<uint64_t>(info.LastPresentTime.QuadPart), qpcFreq)});
-                    rawTex->Release();
-                    if (info.PointerShapeBufferSize > 0 && m_state.config.capture_cursor) {
-                        if (odSrc.GetFramePointerShape(&odCursorShapeInfo, odCursorBitmap)) {
-                            odCursorShapeValid = true;
-                            ++visualGenerations.cursor; // shape/bitmap changed
+                        if (runtime && info.LastPresentTime.QuadPart != 0)
+                            native->TryExport(
+                                *runtime, rawTex,
+                                {QpcTicksTo100ns(static_cast<uint64_t>(info.LastPresentTime.QuadPart), qpcFreq)});
+                        rawTex->Release();
+                        if (info.PointerShapeBufferSize > 0 && m_state.config.capture_cursor) {
+                            if (odSrc.GetFramePointerShape(&odCursorShapeInfo, odCursorBitmap)) {
+                                odCursorShapeValid = true;
+                                ++visualGenerations.cursor; // shape/bitmap changed
+                            }
                         }
-                    }
-                    if (info.LastMouseUpdateTime.QuadPart != 0) {
-                        odPointerReportedByDxgi = true;
-                        const bool visibilityChanged = odCursorVisible != (info.PointerPosition.Visible != FALSE);
-                        const bool positionChanged = odCursorPosX != info.PointerPosition.Position.x ||
-                                                     odCursorPosY != info.PointerPosition.Position.y;
-                        odCursorVisible = info.PointerPosition.Visible != FALSE;
-                        odCursorPosX = info.PointerPosition.Position.x;
-                        odCursorPosY = info.PointerPosition.Position.y;
-                        if (visibilityChanged || positionChanged)
-                            ++visualGenerations.cursor;
-                    }
-                    odSrc.ReleaseFrame();
-                    if (diag_recording && acquireKind == OdAcquireKind::DesktopPresent)
-                        m_state.diagnostics.OnFrameCaptured();
-                    // Present-cadence tap (VRR/CFR judder correlation). DXGI OD exposes the
-                    // source's last present timestamp (QPC) plus the coalesced-update count.
-                    // O(1): derive the inter-present delta and hand raw numbers to the
-                    // aggregator. Skip null/non-advancing presents — never fabricate a value.
-                    if (diag_recording && info.LastPresentTime.QuadPart != 0 && qpcFreq != 0) {
-                        const auto presentQpc = static_cast<uint64_t>(info.LastPresentTime.QuadPart);
-                        if (cfrLastPresentQpc != 0 && presentQpc > cfrLastPresentQpc) {
-                            const double intervalMs = static_cast<double>(presentQpc - cfrLastPresentQpc) * 1000.0 /
-                                                      static_cast<double>(qpcFreq);
-                            m_state.diagnostics.OnSourcePresentInterval(std::chrono::steady_clock::now(), intervalMs,
-                                                                        info.AccumulatedFrames);
+                        if (info.LastMouseUpdateTime.QuadPart != 0) {
+                            odPointerReportedByDxgi = true;
+                            const bool visibilityChanged = odCursorVisible != (info.PointerPosition.Visible != FALSE);
+                            const bool positionChanged = odCursorPosX != info.PointerPosition.Position.x ||
+                                                         odCursorPosY != info.PointerPosition.Position.y;
+                            odCursorVisible = info.PointerPosition.Visible != FALSE;
+                            odCursorPosX = info.PointerPosition.Position.x;
+                            odCursorPosY = info.PointerPosition.Position.y;
+                            if (visibilityChanged || positionChanged)
+                                ++visualGenerations.cursor;
                         }
-                        cfrLastPresentQpc = presentQpc;
-                    }
-                    if (!usePhaseCorrect && acquireKind == OdAcquireKind::DesktopPresent) {
-                        if (odCapturedTexValid) {
-                            ++droppedFrames;
-                            if (diag_recording)
-                                m_state.diagnostics.OnFrameDroppedCoalesced();
+                        odSrc.ReleaseFrame();
+                    },
+                    [&](const DxgiAcquiredFrame<ID3D11Texture2D*>&, bool diagRecording) {
+                        if (!usePhaseCorrect) {
+                            if (odCapturedTexValid) {
+                                ++droppedFrames;
+                                if (diagRecording)
+                                    m_state.diagnostics.OnFrameDroppedCoalesced();
+                            }
+                            odCapturedTexValid = true;
                         }
-                        odCapturedTexValid = true;
-                    }
-                }
+                    },
+                    [&](const char* where, DrainContinuation continuation, uint32_t frames) {
+                        reportDrainBudget(where, continuation, frames);
+                    });
                 if (!m_state.pause_requested.load()) {
                     const auto acq_t1 = std::chrono::steady_clock::now();
                     m_state.diagnostics.OnAcquireLatency(
@@ -4403,70 +4363,61 @@ void VideoThread::RunAttachment(const std::shared_ptr<NativeState>& native, cons
                     // producer drains the same way, WgcSourceProducer::PollFrame).
                     // Every frame walked past still counts as captured and, if
                     // it displaced an unencoded one, as a coalesce drop.
-                    winrt::Windows::Graphics::Capture::Direct3D11CaptureFrame frame{nullptr};
-                    uint32_t wgcDrained = 0;
-                    for (;;) {
-                        // Same bound as the OD drain, for the same reason: a pool
-                        // that is never empty would keep this walk going past the
-                        // encode step, the pacing tick and the stop check.
-                        const DrainContinuation wgcCont =
-                            NextDrainContinuation(m_state.stop_requested.load(), wgcDrained, drainBudget.frames,
-                                                  std::chrono::duration_cast<std::chrono::microseconds>(
-                                                      std::chrono::steady_clock::now() - acq_t0),
-                                                  drainBudget.time);
-                        if (wgcCont != DrainContinuation::Continue) {
-                            reportDrainBudget("wgc", wgcCont, wgcDrained);
-                            break;
-                        }
-                        auto next = framePool.TryGetNextFrame();
-                        if (next == nullptr)
-                            break;
-                        ++wgcDrained;
-                        const bool diag_recording = !m_state.pause_requested.load();
-                        if (diag_recording)
-                            m_state.diagnostics.OnFrameCaptured();
-                        if (frame != nullptr || pendingWgcTex != nullptr) {
-                            ++droppedFrames;
-                            if (diag_recording)
-                                m_state.diagnostics.OnFrameDroppedCoalesced();
-                        }
-                        frame = next;
-                    }
-                    if (frame != nullptr) {
-                        const WgcFrameGeometry geometry = classifyWgcFrame(frame);
-                        if (geometry == WgcFrameGeometry::SourceResized) {
-                            sourceLost = true;
-                        } else if (geometry == WgcFrameGeometry::Encode) {
-                            auto surface = frame.Surface();
-                            auto access =
-                                surface.as<::Windows::Graphics::DirectX::Direct3D11::IDirect3DDxgiInterfaceAccess>();
-                            winrt::com_ptr<ID3D11Texture2D> tex;
-                            if (SUCCEEDED(access->GetInterface(IID_PPV_ARGS(tex.put())))) {
-                                // Copy out of the pool while the frame object is
-                                // still alive — the pool recycles this surface as
-                                // soon as the frame is released (see wgcCapturedTex).
-                                if (runtime)
-                                    native->TryExport(*runtime, tex.get(),
-                                                      {static_cast<uint64_t>(frame.SystemRelativeTime().count())});
-                                ID3D11Texture2D* const copied = copyWgcFrame(tex.get(), heldWgcTex.get());
-                                if (copied == nullptr) {
-                                    // copyWgcFrame already recorded the failure.
-                                    sourceLost = true;
-                                } else {
-                                    pendingWgcTex.copy_from(copied);
-                                    // Every accepted screen sample advances the
-                                    // generation, exactly as the OD path does. The
-                                    // encoder-slot reuse test below compares frame
-                                    // keys, so a generation that stands still lets
-                                    // two different frames compare equal and an old
-                                    // slot be re-submitted instead of overwritten.
-                                    ++visualGenerations.screen;
-                                    if (!m_state.pause_requested.load())
-                                        m_state.diagnostics.OnScreenGenerationChanged();
+                    DrainWgcPool<winrt::Windows::Graphics::Capture::Direct3D11CaptureFrame>(
+                        m_state.stop_requested, drainBudget, m_state.diagnostics, pendingWgcTex != nullptr,
+                        [&] { return !m_state.pause_requested.load(); },
+                        [&]() -> std::optional<winrt::Windows::Graphics::Capture::Direct3D11CaptureFrame> {
+                            auto next = framePool.TryGetNextFrame();
+                            if (next == nullptr)
+                                return std::nullopt;
+                            return next;
+                        },
+                        [&](winrt::Windows::Graphics::Capture::Direct3D11CaptureFrame& frame) {
+                            bool accepted = false;
+                            const WgcFrameGeometry geometry = classifyWgcFrame(frame);
+                            if (geometry == WgcFrameGeometry::SourceResized) {
+                                sourceLost = true;
+                            } else if (geometry == WgcFrameGeometry::Encode) {
+                                auto surface = frame.Surface();
+                                auto access =
+                                    surface
+                                        .as<::Windows::Graphics::DirectX::Direct3D11::IDirect3DDxgiInterfaceAccess>();
+                                winrt::com_ptr<ID3D11Texture2D> tex;
+                                if (SUCCEEDED(access->GetInterface(IID_PPV_ARGS(tex.put())))) {
+                                    // Copy out of the pool while the frame object is
+                                    // still alive — the pool recycles this surface as
+                                    // soon as the frame is released (see wgcCapturedTex).
+                                    if (runtime)
+                                        native->TryExport(*runtime, tex.get(),
+                                                          {static_cast<uint64_t>(frame.SystemRelativeTime().count())});
+                                    ID3D11Texture2D* const copied = copyWgcFrame(tex.get(), heldWgcTex.get());
+                                    if (copied == nullptr) {
+                                        // copyWgcFrame already recorded the failure.
+                                        sourceLost = true;
+                                    } else {
+                                        pendingWgcTex.copy_from(copied);
+                                        // Every accepted screen sample advances the
+                                        // generation, exactly as the OD path does. The
+                                        // encoder-slot reuse test below compares frame
+                                        // keys, so a generation that stands still lets
+                                        // two different frames compare equal and an old
+                                        // slot be re-submitted instead of overwritten.
+                                        ++visualGenerations.screen;
+                                        if (!m_state.pause_requested.load())
+                                            m_state.diagnostics.OnScreenGenerationChanged();
+                                        accepted = true;
+                                    }
                                 }
                             }
-                        }
-                    }
+                            return accepted;
+                        },
+                        [](const winrt::Windows::Graphics::Capture::Direct3D11CaptureFrame& frame) {
+                            return frame.SystemRelativeTime().count();
+                        },
+                        [&] { ++droppedFrames; },
+                        [&](const char* where, DrainContinuation continuation, uint32_t frames) {
+                            reportDrainBudget(where, continuation, frames);
+                        });
                 } catch (const winrt::hresult_error& e) {
                     HandleWgcAcquireException(m_state, e.code().value, "CFR drain", sourceLost);
                 } catch (...) {
@@ -4966,7 +4917,7 @@ void VideoThread::RunAttachment(const std::shared_ptr<NativeState>& native, cons
         uint64_t vfr_pause_start_100ns = 0;
 
         // Present-cadence tap state (DXGI OD only): previous frame's LastPresentTime (QPC).
-        uint64_t vfrLastPresentQpc = 0;
+        SourcePresentCadenceTap vfrPresentCadence;
         uint64_t vfrLastSubmissionNs = 0;
         uint64_t vfrMuxProgressFloorNs = 0;
         winrt::com_ptr<ID3D11Texture2D> vfrCachedPicture;
@@ -5048,112 +4999,71 @@ void VideoThread::RunAttachment(const std::shared_ptr<NativeState>& native, cons
             if (drainStep == CaptureDrainStep::DrainOd) {
                 // DXGI OD: drain available frames, copy to odCapturedTex, keep newest
                 const auto acq_t0 = std::chrono::steady_clock::now();
-                uint32_t odDrained = 0;
-                while (true) {
-                    // Between acquisitions, never inside one: nothing here can
-                    // cancel a driver call that is already blocked in
-                    // TryAcquireFrame. This bounds how many more the loop starts.
-                    const DrainContinuation odCont =
-                        NextDrainContinuation(m_state.stop_requested.load(), odDrained, drainBudget.frames,
-                                              std::chrono::duration_cast<std::chrono::microseconds>(
-                                                  std::chrono::steady_clock::now() - acq_t0),
-                                              drainBudget.time);
-                    if (odCont != DrainContinuation::Continue) {
-                        reportDrainBudget("dxgi_od", odCont, odDrained);
-                        break;
-                    }
-                    ID3D11Texture2D* rawTex = nullptr;
-                    DXGI_OUTDUPL_FRAME_INFO info{};
-                    HRESULT odHr = S_OK;
-                    if (!odSrc.TryAcquireFrame(0, &rawTex, &info, &odHr)) {
-                        // See the phase-correct drain above: DEVICE_REMOVED (and any
-                        // unexpected HRESULT) ends the recording with the HRESULT recorded
-                        // instead of looping through a dead source.
-                        HandleOdAcquireFailure(odHr);
-                        break;
-                    }
-                    ++odDrained;
-                    // Format guard: skip foreign-format frames; fatal on size
-                    // change (explicit failure, not a silent CopyResource no-op).
-                    {
-                        const OdFrameCheck check = checkOdFrame(rawTex);
-                        if (check != OdFrameCheck::Ok) {
-                            rawTex->Release();
-                            odSrc.ReleaseFrame();
-                            if (check == OdFrameCheck::Fatal)
-                                break; // RecordFailure has set stop_requested
-                            continue;  // Skip: try the next frame
+                const DxgiOdDrainResult drained = DrainDxgiOdFrames<ID3D11Texture2D*>(
+                    m_state.stop_requested, drainBudget, m_state.diagnostics, qpcFreq, m_state.config.capture_cursor,
+                    vfrPresentCadence, [&] { return !m_state.pause_requested.load(); },
+                    [&](DxgiAcquiredFrame<ID3D11Texture2D*>& frame) -> bool {
+                        HRESULT odHr = S_OK;
+                        if (!odSrc.TryAcquireFrame(0, &frame.raw, &frame.info, &odHr)) {
+                            // See the phase-correct drain above: DEVICE_REMOVED (and any
+                            // unexpected HRESULT) ends the recording with the HRESULT recorded
+                            // instead of looping through a dead source.
+                            HandleOdAcquireFailure(odHr);
+                            return false;
                         }
-                    }
-                    const bool diag_recording = !m_state.pause_requested.load();
-                    const OdAcquireKind acquireKind =
-                        ClassifyOdAcquire(info.LastPresentTime.QuadPart != 0, info.LastMouseUpdateTime.QuadPart != 0,
-                                          m_state.config.capture_cursor);
-                    if (acquireKind == OdAcquireKind::Ignorable) {
-                        rawTex->Release();
+                        return true;
+                    },
+                    [&](ID3D11Texture2D* rawTex) { return checkOdFrame(rawTex); },
+                    [&](DxgiAcquiredFrame<ID3D11Texture2D*>& frame) {
+                        frame.raw->Release();
                         odSrc.ReleaseFrame();
-                        if (diag_recording)
-                            m_state.diagnostics.OnCursorOnlyCaptureEventIgnored();
-                        continue;
-                    }
-                    if (acquireKind == OdAcquireKind::DesktopPresent) {
-                        d3dContext->CopyResource(odCapturedTex.get(), rawTex);
-                        ++visualGenerations.screen;
-                        if (diag_recording)
-                            m_state.diagnostics.OnScreenGenerationChanged();
-                    }
-                    if (runtime && info.LastPresentTime.QuadPart != 0)
-                        native->TryExport(
-                            *runtime, rawTex,
-                            {QpcTicksTo100ns(static_cast<uint64_t>(info.LastPresentTime.QuadPart), qpcFreq)});
-                    rawTex->Release();
-                    if (info.PointerShapeBufferSize > 0 && m_state.config.capture_cursor) {
-                        if (odSrc.GetFramePointerShape(&odCursorShapeInfo, odCursorBitmap)) {
-                            odCursorShapeValid = true;
-                            ++visualGenerations.cursor;
+                    },
+                    [&](DxgiAcquiredFrame<ID3D11Texture2D*>& frame, OdAcquireKind acquireKind, bool diagRecording) {
+                        ID3D11Texture2D* const rawTex = frame.raw;
+                        const auto& info = frame.info;
+                        if (acquireKind == OdAcquireKind::DesktopPresent) {
+                            d3dContext->CopyResource(odCapturedTex.get(), rawTex);
+                            ++visualGenerations.screen;
+                            if (diagRecording)
+                                m_state.diagnostics.OnScreenGenerationChanged();
                         }
-                    }
-                    if (info.LastMouseUpdateTime.QuadPart != 0) {
-                        odPointerReportedByDxgi = true;
-                        const bool visibilityChanged = odCursorVisible != (info.PointerPosition.Visible != FALSE);
-                        const bool positionChanged = odCursorPosX != info.PointerPosition.Position.x ||
-                                                     odCursorPosY != info.PointerPosition.Position.y;
-                        odCursorVisible = info.PointerPosition.Visible != FALSE;
-                        odCursorPosX = info.PointerPosition.Position.x;
-                        odCursorPosY = info.PointerPosition.Position.y;
-                        if (visibilityChanged || positionChanged)
-                            ++visualGenerations.cursor;
-                    }
-                    // Convert DXGI LastPresentTime (QPC ticks) to 100ns units — only
-                    // meaningful for a real desktop present.
-                    if (acquireKind == OdAcquireKind::DesktopPresent) {
-                        const auto lpt = static_cast<uint64_t>(info.LastPresentTime.QuadPart);
-                        latestFrameTicks100ns = static_cast<int64_t>(QpcTicksTo100ns(lpt, qpcFreq));
-                        odCapturedFrameTicks100ns = latestFrameTicks100ns;
-                    }
-                    odSrc.ReleaseFrame();
-                    if (diag_recording && acquireKind == OdAcquireKind::DesktopPresent)
-                        m_state.diagnostics.OnFrameCaptured();
-                    // Present-cadence tap (VRR/CFR judder correlation), mirroring the CFR path.
-                    if (diag_recording && info.LastPresentTime.QuadPart != 0 && qpcFreq != 0) {
-                        const auto presentQpc = static_cast<uint64_t>(info.LastPresentTime.QuadPart);
-                        if (vfrLastPresentQpc != 0 && presentQpc > vfrLastPresentQpc) {
-                            const double intervalMs = static_cast<double>(presentQpc - vfrLastPresentQpc) * 1000.0 /
-                                                      static_cast<double>(qpcFreq);
-                            m_state.diagnostics.OnSourcePresentInterval(std::chrono::steady_clock::now(), intervalMs,
-                                                                        info.AccumulatedFrames);
+                        if (runtime && info.LastPresentTime.QuadPart != 0)
+                            native->TryExport(
+                                *runtime, rawTex,
+                                {QpcTicksTo100ns(static_cast<uint64_t>(info.LastPresentTime.QuadPart), qpcFreq)});
+                        rawTex->Release();
+                        if (info.PointerShapeBufferSize > 0 && m_state.config.capture_cursor) {
+                            if (odSrc.GetFramePointerShape(&odCursorShapeInfo, odCursorBitmap)) {
+                                odCursorShapeValid = true;
+                                ++visualGenerations.cursor;
+                            }
                         }
-                        vfrLastPresentQpc = presentQpc;
-                    }
-                    if (acquireKind == OdAcquireKind::DesktopPresent) {
+                        if (info.LastMouseUpdateTime.QuadPart != 0) {
+                            odPointerReportedByDxgi = true;
+                            const bool visibilityChanged = odCursorVisible != (info.PointerPosition.Visible != FALSE);
+                            const bool positionChanged = odCursorPosX != info.PointerPosition.Position.x ||
+                                                         odCursorPosY != info.PointerPosition.Position.y;
+                            odCursorVisible = info.PointerPosition.Visible != FALSE;
+                            odCursorPosX = info.PointerPosition.Position.x;
+                            odCursorPosY = info.PointerPosition.Position.y;
+                            if (visibilityChanged || positionChanged)
+                                ++visualGenerations.cursor;
+                        }
+                        odSrc.ReleaseFrame();
+                    },
+                    [&](const DxgiAcquiredFrame<ID3D11Texture2D*>&, bool diagRecording) {
                         if (odCapturedTexValid) {
                             ++droppedFrames;
-                            if (diag_recording)
+                            if (diagRecording)
                                 m_state.diagnostics.OnFrameDroppedCoalesced();
                         }
                         odCapturedTexValid = true;
-                    }
-                }
+                    },
+                    [&](const char* where, DrainContinuation continuation, uint32_t frames) {
+                        reportDrainBudget(where, continuation, frames);
+                    });
+                if (drained.has_desktop_timestamp)
+                    odCapturedFrameTicks100ns = drained.desktop_ticks_100ns;
                 if (odCapturedTexValid) {
                     latestTex = odCapturedTex; // Retained engine-owned capture.
                     latestFrameTicks100ns = odCapturedFrameTicks100ns;
@@ -5166,64 +5076,56 @@ void VideoThread::RunAttachment(const std::shared_ptr<NativeState>& native, cons
                     // CFR drain above (and WgcSourceProducer::PollFrame): only
                     // the newest is encoded, so only the newest is worth a
                     // full-surface GPU copy.
-                    winrt::Windows::Graphics::Capture::Direct3D11CaptureFrame frame{nullptr};
-                    uint32_t wgcDrained = 0;
-                    for (;;) {
-                        // Same bound as the OD drain, for the same reason: a pool
-                        // that is never empty would keep this walk going past the
-                        // encode step, the pacing tick and the stop check.
-                        const DrainContinuation wgcCont =
-                            NextDrainContinuation(m_state.stop_requested.load(), wgcDrained, drainBudget.frames,
-                                                  std::chrono::duration_cast<std::chrono::microseconds>(
-                                                      std::chrono::steady_clock::now() - acq_t0),
-                                                  drainBudget.time);
-                        if (wgcCont != DrainContinuation::Continue) {
-                            reportDrainBudget("wgc", wgcCont, wgcDrained);
-                            break;
-                        }
-                        auto next = framePool.TryGetNextFrame();
-                        if (next == nullptr)
-                            break;
-                        ++wgcDrained;
-                        const bool diag_recording = !m_state.pause_requested.load();
-                        if (diag_recording)
-                            m_state.diagnostics.OnFrameCaptured();
-                        if (frame != nullptr || latestTex != nullptr) {
-                            ++droppedFrames;
-                            if (diag_recording)
-                                m_state.diagnostics.OnFrameDroppedCoalesced();
-                        }
-                        frame = next;
-                    }
-                    if (frame != nullptr) {
-                        // The surface is recycled by the pool, so the kept frame
-                        // must be a copy (see wgcCapturedTex).
-                        const WgcFrameGeometry geometry = classifyWgcFrame(frame);
-                        if (geometry == WgcFrameGeometry::SourceResized) {
-                            sourceLost = true;
-                        } else if (geometry == WgcFrameGeometry::Encode) {
-                            auto surface = frame.Surface();
-                            auto access =
-                                surface.as<::Windows::Graphics::DirectX::Direct3D11::IDirect3DDxgiInterfaceAccess>();
-                            winrt::com_ptr<ID3D11Texture2D> tex;
-                            if (SUCCEEDED(access->GetInterface(IID_PPV_ARGS(tex.put())))) {
-                                if (runtime)
-                                    native->TryExport(*runtime, tex.get(),
-                                                      {static_cast<uint64_t>(frame.SystemRelativeTime().count())});
-                                ID3D11Texture2D* const copied = copyWgcFrame(tex.get(), nullptr);
-                                if (copied == nullptr) {
-                                    // copyWgcFrame already recorded the failure.
+                    const WgcPoolDrainResult drained =
+                        DrainWgcPool<winrt::Windows::Graphics::Capture::Direct3D11CaptureFrame>(
+                            m_state.stop_requested, drainBudget, m_state.diagnostics,
+                            /*has_unconsumed_frame=*/false, [&] { return !m_state.pause_requested.load(); },
+                            [&]() -> std::optional<winrt::Windows::Graphics::Capture::Direct3D11CaptureFrame> {
+                                auto next = framePool.TryGetNextFrame();
+                                if (next == nullptr)
+                                    return std::nullopt;
+                                return next;
+                            },
+                            [&](winrt::Windows::Graphics::Capture::Direct3D11CaptureFrame& frame) {
+                                // The surface is recycled by the pool, so the kept frame
+                                // must be a copy (see wgcCapturedTex).
+                                const WgcFrameGeometry geometry = classifyWgcFrame(frame);
+                                if (geometry == WgcFrameGeometry::SourceResized) {
                                     sourceLost = true;
-                                } else {
-                                    latestTex.copy_from(copied);
-                                    ++visualGenerations.screen;
-                                    if (!m_state.pause_requested.load())
-                                        m_state.diagnostics.OnScreenGenerationChanged();
-                                    latestFrameTicks100ns = frame.SystemRelativeTime().count();
+                                } else if (geometry == WgcFrameGeometry::Encode) {
+                                    auto surface = frame.Surface();
+                                    auto access = surface.as<
+                                        ::Windows::Graphics::DirectX::Direct3D11::IDirect3DDxgiInterfaceAccess>();
+                                    winrt::com_ptr<ID3D11Texture2D> tex;
+                                    if (SUCCEEDED(access->GetInterface(IID_PPV_ARGS(tex.put())))) {
+                                        if (runtime)
+                                            native->TryExport(
+                                                *runtime, tex.get(),
+                                                {static_cast<uint64_t>(frame.SystemRelativeTime().count())});
+                                        ID3D11Texture2D* const copied = copyWgcFrame(tex.get(), nullptr);
+                                        if (copied == nullptr) {
+                                            // copyWgcFrame already recorded the failure.
+                                            sourceLost = true;
+                                        } else {
+                                            latestTex.copy_from(copied);
+                                            ++visualGenerations.screen;
+                                            if (!m_state.pause_requested.load())
+                                                m_state.diagnostics.OnScreenGenerationChanged();
+                                            return true;
+                                        }
+                                    }
                                 }
-                            }
-                        }
-                    }
+                                return false;
+                            },
+                            [](const winrt::Windows::Graphics::Capture::Direct3D11CaptureFrame& frame) {
+                                return frame.SystemRelativeTime().count();
+                            },
+                            [&] { ++droppedFrames; },
+                            [&](const char* where, DrainContinuation continuation, uint32_t frames) {
+                                reportDrainBudget(where, continuation, frames);
+                            });
+                    if (drained.accepted)
+                        latestFrameTicks100ns = drained.source_ticks_100ns;
                 } catch (const winrt::hresult_error& e) {
                     HandleWgcAcquireException(m_state, e.code().value, "VFR drain", sourceLost);
                 } catch (...) {

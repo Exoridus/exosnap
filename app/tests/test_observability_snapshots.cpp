@@ -258,6 +258,22 @@ TEST(PipelineSnapshotJson, DisplayCaptureBeforeWarmUpReportsCadenceAsUnavailable
     EXPECT_EQ(At(json, {"sourcePresentation", "cadenceAvailability"}).toString(), QStringLiteral("unavailable"));
 }
 
+TEST(PipelineSnapshotJson, WgcMonitorRemainsDisplayWithUnavailableNullCadence) {
+    exosnap::engine::RecordingDiagnosticsSnapshot s = HealthyRecording();
+    s.capture.source_type = exosnap::engine::CaptureSourceType::Display;
+    s.capture.present_cadence_availability = exosnap::engine::MetricAvailability::Unavailable;
+    s.capture.source_present_interval_ms = 8.33;
+    s.capture.source_present_jitter_ms = 1.2;
+    s.capture.source_coalesce_ratio = 1.4;
+
+    const QJsonObject json = PipelineSnapshotToJson(s);
+    EXPECT_EQ(At(json, {"capture", "sourceType"}).toString(), QStringLiteral("display"));
+    EXPECT_EQ(At(json, {"sourcePresentation", "cadenceAvailability"}).toString(), QStringLiteral("unavailable"));
+    EXPECT_TRUE(At(json, {"sourcePresentation", "presentIntervalMs"}).isNull());
+    EXPECT_TRUE(At(json, {"sourcePresentation", "presentJitterMs"}).isNull());
+    EXPECT_TRUE(At(json, {"sourcePresentation", "coalesceRatio"}).isNull());
+}
+
 TEST(PipelineSnapshotJson, PresentModeIsNullUntilPresentMonObservedOne) {
     const QJsonObject json = PipelineSnapshotToJson(HealthyRecording());
     // Never a fabricated "composed": an unobserved present mode is an absence.
