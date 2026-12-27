@@ -157,7 +157,10 @@ directory alongside the ExoSnap binary.
   controller widget's resources, also used by the HTML artwork viewer.
 - **Modifications:** transparent line artwork, separate moving controls, pressure
   surfaces, alternate layouts and vendor-neutral generic controls.
-- **Generic controller body:** redrawn from `Others/Amazon Luna/Luna_Diagram_Simple.png`
+- **Generic Dual-Stick:** original SVG artwork, mesh and rig, Copyright (c)
+  2026 ExoSnap contributors (MIT). The license is retained in the bundled
+  controller source notice.
+- **Steam Controller 2026 fallback body:** redrawn from `Others/Amazon Luna/Luna_Diagram_Simple.png`
   in Nicolae (Xelu) Berbece's Free Controller & Key Prompts, updated by Paul Paun
   (2021), https://thoseawesomeguys.com/prompts/ (CC0-1.0). The controls remain
   adapted from the MIT-licensed AL2009man pack.
@@ -172,8 +175,7 @@ directory alongside the ExoSnap binary.
   The Inter Project Authors, https://github.com/rsms/inter (OFL-1.1).
   No Inter font file is bundled. Rendered artwork is covered by the OFL's
   document exception: https://openfontlicense.org/ofl-faq/
-- **Steam Controller 2026 fallback:** exact copies of the Generic controller's
-  CC0 Xelu/Luna geometry and MIT AL2009man controls credited above, recorded as
+- **Steam Controller 2026 fallback:** CC0 Xelu/Luna geometry and MIT AL2009man controls credited above, recorded as
   MIT AND CC0-1.0. The editable source and all element exports use this generic
   geometry. No Steam Controller 2026 model-derived geometry is bundled in this
   layout. The drawing does not claim the physical controller's silhouette or
@@ -181,16 +183,15 @@ directory alongside the ExoSnap binary.
   bundled controller source notice.
 - **Additional provenance:** source URLs and modification details for these
   artwork sources are retained in `licenses/gamepad-al2009man-notice.txt`.
-- **Controller 3D models:** `model.glb` in the `lab/` directory of eleven controller
+- **Controller 3D models:** `model.glb` in the `lab/` directory of ten controller
   packs (DualSense, DualShock 4, Xbox One, Xbox 360, Switch Pro, Joy-Con Grip,
-  left and right Joy-Con, GameCube, WaveBird, and the generated Generic Pro).
+  left and right Joy-Con, GameCube and WaveBird).
   The meshes are Larf's 3D Controller Overlay,
   https://github.com/larfingshnew/3d-controller-overlay (MIT, Copyright (c) 2024
   Larf). Their pivots and part manifests come from 3dco+,
   https://github.com/Khyretos/3dco-plus, revision
   `73b3a602a0b2afeb2fc7a2e9db940f9d2004ef9c` (MIT, Copyright (c) 2024 Larf and
-  2024-2026 Khyretos). The Generic Pro model is generated from the Xbox One mesh
-  and the CC0-1.0 Xelu/Luna body credited above. The Controller Lab reports every
+  2024-2026 Khyretos). The Controller Lab reports every
   visible source OBJ as byte-identical to the Larf repository. That includes the
   Xbox One meshes, whose 3dco+ `info.json` names an unrelated Sketchfab URL. That
   URL is not a license source for these files. The packs are exported unmodified

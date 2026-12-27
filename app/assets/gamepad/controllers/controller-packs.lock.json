@@ -3,8 +3,11 @@
   "repository": "https://github.com/Exoridus/exosnap-controller-lab",
   "commit": "3deb9535dbcdb37a34d463e537d902a783cc6ef6",
   "artifact": "controller-packs-3deb9535dbcdb37a34d463e537d902a783cc6ef6",
+  "nativeManifestSha256": {
+    "generic": "b0299da0ac1f7dc6c51ffe8c272d8cea34f1d8a70cadec578b6adf4570f985a2"
+  },
   "native2d": {
-    "steam_controller_2026": "The Lab outline has unresolved provenance. The native layout is the Generic geometry fallback.",
+    "steam_controller_2026": "The Lab outline has unresolved provenance. The native layout retains the Xelu/Luna fallback.",
     "xbox_elite": "The Lab artwork lacks the native btn-pair layer.",
     "xbox_series": "The Lab artwork lacks the native btn-pair layer."
   },

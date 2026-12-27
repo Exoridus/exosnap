@@ -5,10 +5,10 @@
   "status": "artwork-preview",
   "source": "source.svg",
   "viewBox": [
-    60.000000000000014,
-    20.999999999999996,
-    1340.0000000000005,
-    972.9924010240625
+    60,
+    21,
+    1340,
+    972.9924
   ],
   "coordinateSystem": {
     "xPositive": "right",
@@ -20,8 +20,8 @@
   },
   "orientation": "front",
   "license": {
-    "spdx": "MIT AND CC0-1.0",
-    "copyright": "Copyright (c) 2024 Al. Lopez; Luna diagram by Nicolae (Xelu) Berbece, updated by Paul Paun (2021)",
+    "spdx": "MIT",
+    "copyright": "Copyright (c) 2026 ExoSnap contributors",
     "notice": "../SOURCE-NOTICE.txt"
   },
   "layers": [
@@ -29,19 +29,28 @@
       "id": "body",
       "file": "elements/body.svg",
       "role": "body",
-      "binding": null,
       "bounds": {
-        "x": 60.000000000000014,
-        "y": 20.999999999999996,
-        "width": 1340.0000000000005,
-        "height": 972.9924010240625
-      }
+        "x": 60,
+        "y": 21,
+        "width": 1340,
+        "height": 972.9924
+      },
+      "binding": null
     },
     {
       "id": "trigger-r2",
-      "control": "right_trigger",
       "file": "elements/trigger-r2.svg",
       "role": "trigger",
+      "bounds": {
+        "x": 1024.104,
+        "y": 57.919,
+        "width": 187.393,
+        "height": 99.474
+      },
+      "motion": {
+        "fillDirection": "bottom-to-top"
+      },
+      "pressElement": "trigger-r2-pressure",
       "binding": {
         "type": "axis",
         "field": "right_trigger",
@@ -50,22 +59,22 @@
           1
         ]
       },
+      "control": "right_trigger"
+    },
+    {
+      "id": "trigger-l2",
+      "file": "elements/trigger-l2.svg",
+      "role": "trigger",
       "bounds": {
-        "x": 996.2999877929688,
-        "y": 21.999999999999996,
-        "width": 154.29998779296875,
-        "height": 73.4000015258789
+        "x": 248.503,
+        "y": 57.919,
+        "width": 187.393,
+        "height": 99.474
       },
       "motion": {
         "fillDirection": "bottom-to-top"
       },
-      "pressElement": "trigger-r2-pressure"
-    },
-    {
-      "id": "trigger-l2",
-      "control": "left_trigger",
-      "file": "elements/trigger-l2.svg",
-      "role": "trigger",
+      "pressElement": "trigger-l2-pressure",
       "binding": {
         "type": "axis",
         "field": "left_trigger",
@@ -74,22 +83,19 @@
           1
         ]
       },
-      "bounds": {
-        "x": 309.3999938964844,
-        "y": 21.999999999999996,
-        "width": 154.30001831054688,
-        "height": 73.4000015258789
-      },
-      "motion": {
-        "fillDirection": "bottom-to-top"
-      },
-      "pressElement": "trigger-l2-pressure"
+      "control": "left_trigger"
     },
     {
       "id": "dpad",
-      "controls": {"up": "dpad_up", "down": "dpad_down", "left": "dpad_left", "right": "dpad_right"},
       "file": "elements/dpad.svg",
       "role": "directional-pad",
+      "bounds": {
+        "x": 193.91,
+        "y": 326.106,
+        "width": 213.838,
+        "height": 207.518
+      },
+      "pressElement": "dpad-outline",
       "binding": {
         "type": "directional-pad",
         "up": 64,
@@ -97,150 +103,172 @@
         "left": 256,
         "right": 512
       },
-      "bounds": {
-        "x": 429.61859130859375,
-        "y": 499.72833251953125,
-        "width": 227.674072265625,
-        "height": 193.83453369140625
-      },
-      "pressElement": "path19817"
+      "controls": {
+        "up": "dpad_up",
+        "down": "dpad_down",
+        "left": "dpad_left",
+        "right": "dpad_right"
+      }
     },
     {
       "id": "btn-y",
-      "control": "north",
       "file": "elements/btn-y.svg",
       "role": "button",
+      "bounds": {
+        "x": 1112.969,
+        "y": 299.528,
+        "width": 92.476,
+        "height": 89.847
+      },
+      "pressElement": "btn-y-face",
       "binding": {
         "type": "button",
         "mask": 32
       },
-      "bounds": {
-        "x": 1034.830078125,
-        "y": 264.4764709472656,
-        "width": 86.9998779296875,
-        "height": 80.46481323242188
-      }
+      "control": "north"
     },
     {
       "id": "btn-x",
-      "control": "west",
       "file": "elements/btn-x.svg",
       "role": "button",
+      "bounds": {
+        "x": 1023.091,
+        "y": 387.881,
+        "width": 92.476,
+        "height": 89.847
+      },
+      "pressElement": "btn-x-face",
       "binding": {
         "type": "button",
         "mask": 16
       },
-      "bounds": {
-        "x": 941.4384155273438,
-        "y": 350.58587646484375,
-        "width": 86.99969482421875,
-        "height": 82.40505981445312
-      }
+      "control": "west"
     },
     {
       "id": "btn-b",
-      "control": "east",
       "file": "elements/btn-b.svg",
       "role": "button",
+      "bounds": {
+        "x": 1202.944,
+        "y": 387.227,
+        "width": 92.476,
+        "height": 89.847
+      },
+      "pressElement": "btn-b-face",
       "binding": {
         "type": "button",
         "mask": 8
       },
-      "bounds": {
-        "x": 1123.189697265625,
-        "y": 343.9876403808594,
-        "width": 88.0006103515625,
-        "height": 81.46044921875
-      }
+      "control": "east"
     },
     {
       "id": "btn-a",
-      "control": "south",
       "file": "elements/btn-a.svg",
       "role": "button",
+      "bounds": {
+        "x": 1112.968,
+        "y": 474.011,
+        "width": 92.476,
+        "height": 89.847
+      },
+      "pressElement": "btn-a-face",
       "binding": {
         "type": "button",
         "mask": 4
       },
-      "bounds": {
-        "x": 1029.739990234375,
-        "y": 432.6273193359375,
-        "width": 88,
-        "height": 78.69720458984375
-      }
+      "control": "south"
     },
     {
       "id": "btn-home",
-      "control": "guide",
       "file": "elements/btn-home.svg",
       "role": "button",
+      "bounds": {
+        "x": 679.158,
+        "y": 316.054,
+        "width": 101.562,
+        "height": 98.662
+      },
+      "pressElement": "btn-home-face",
       "binding": {
         "type": "auxiliary",
         "field": "home",
         "availability": "device-dependent"
       },
-      "bounds": {
-        "x": 689.0001220703125,
-        "y": 279.0513000488281,
-        "width": 81.999755859375,
-        "height": 77.89739990234375
-      }
+      "control": "guide"
     },
     {
       "id": "btn-share",
-      "control": "misc1",
       "file": "elements/btn-share.svg",
       "role": "button",
+      "bounds": {
+        "x": 687.409,
+        "y": 486.073,
+        "width": 85.06,
+        "height": 51.14
+      },
+      "pressElement": "btn-share-face",
       "binding": {
         "type": "auxiliary",
         "field": "share",
         "availability": "device-dependent"
       },
-      "bounds": {
-        "x": 698.0001220703125,
-        "y": 421.9211730957031,
-        "width": 63.99981689453125,
-        "height": 60.15765380859375
-      }
+      "control": "misc1"
     },
     {
       "id": "btn-view",
-      "control": "back",
       "file": "elements/btn-view.svg",
       "role": "button",
+      "bounds": {
+        "x": 533.937,
+        "y": 311.6,
+        "width": 85.06,
+        "height": 51.471
+      },
+      "pressElement": "btn-view-face",
       "binding": {
         "type": "button",
         "mask": 2
       },
-      "bounds": {
-        "x": 605.0001220703125,
-        "y": 364.921142578125,
-        "width": 63.99981689453125,
-        "height": 60.157684326171875
-      }
+      "control": "back"
     },
     {
       "id": "btn-menu",
-      "control": "start",
       "file": "elements/btn-menu.svg",
       "role": "button",
+      "bounds": {
+        "x": 840.882,
+        "y": 311.6,
+        "width": 85.06,
+        "height": 51.471
+      },
+      "pressElement": "btn-menu-face",
       "binding": {
         "type": "button",
         "mask": 1
       },
-      "bounds": {
-        "x": 791.0001220703125,
-        "y": 364.9211730957031,
-        "width": 63.999755859375,
-        "height": 60.15765380859375
-      }
+      "control": "start"
     },
     {
       "id": "stick-r-cap",
-      "control": "right_stick",
-      "clickControl": "right_stick_click",
       "file": "elements/stick-r-cap.svg",
       "role": "stick",
+      "bounds": {
+        "x": 871.567,
+        "y": 534.907,
+        "width": 165.6,
+        "height": 160.63
+      },
+      "motion": {
+        "center": [
+          954.368,
+          615.222
+        ],
+        "travelRadius": 42.529,
+        "deadzone": 0.08,
+        "yPositive": "up"
+      },
+      "pressElement": "stick-r-cap-pressure",
+      "knockout": "stick-r-cap-outline",
       "binding": {
         "type": "stick",
         "axes": [
@@ -249,30 +277,30 @@
         ],
         "clickMask": 8192
       },
-      "bounds": {
-        "x": 837.7520141601562,
-        "y": 538.9931640625,
-        "width": 148.0001220703125,
-        "height": 140.050048828125
-      },
-      "motion": {
-        "center": [
-          911.720782940499,
-          608.976665744025
-        ],
-        "travelRadius": 25.20073448777751,
-        "deadzone": 0.08,
-        "yPositive": "up"
-      },
-      "pressElement": "stick-r-cap-pressure",
-      "knockout": "stick-r-cap-outline"
+      "control": "right_stick",
+      "clickControl": "right_stick_click"
     },
     {
       "id": "stick-l-cap",
-      "control": "left_stick",
-      "clickControl": "left_stick_click",
       "file": "elements/stick-l-cap.svg",
       "role": "stick",
+      "bounds": {
+        "x": 422.711,
+        "y": 534.907,
+        "width": 165.6,
+        "height": 160.63
+      },
+      "motion": {
+        "center": [
+          505.511,
+          615.222
+        ],
+        "travelRadius": 42.529,
+        "deadzone": 0.08,
+        "yPositive": "up"
+      },
+      "pressElement": "stick-l-cap-pressure",
+      "knockout": "stick-l-cap-outline",
       "binding": {
         "type": "stick",
         "axes": [
@@ -281,72 +309,44 @@
         ],
         "clickMask": 4096
       },
-      "bounds": {
-        "x": 297.11761474609375,
-        "y": 312.4664001464844,
-        "width": 147.99984741210938,
-        "height": 147.10052490234375
-      },
-      "motion": {
-        "center": [
-          371.11752929780533,
-          386.0166690914133
-        ],
-        "travelRadius": 26.22877792965306,
-        "deadzone": 0.08,
-        "yPositive": "up"
-      },
-      "pressElement": "stick-l-cap-pressure",
-      "knockout": "stick-l-cap-outline"
+      "control": "left_stick",
+      "clickControl": "left_stick_click"
     },
     {
       "id": "btn-l1",
-      "control": "left_shoulder",
       "file": "elements/btn-l1.svg",
       "role": "button",
+      "bounds": {
+        "x": 186.382,
+        "y": 117.275,
+        "width": 297.877,
+        "height": 119.928
+      },
+      "pressElement": "btn-l1-pressure",
       "binding": {
         "type": "button",
         "mask": 1024
       },
-      "bounds": {
-        "x": 237,
-        "y": 80,
-        "width": 233,
-        "height": 131.24142456054688
-      },
-      "clip": {
-        "x": 0,
-        "y": 0,
-        "width": 767.3637084960938,
-        "height": 954.0140991210938
-      },
-      "pressElement": "btn-l1-pressure"
+      "control": "left_shoulder"
     },
     {
       "id": "btn-r1",
-      "control": "right_shoulder",
       "file": "elements/btn-r1.svg",
       "role": "button",
+      "bounds": {
+        "x": 975.74,
+        "y": 117.275,
+        "width": 297.877,
+        "height": 119.928
+      },
+      "pressElement": "btn-r1-pressure",
       "binding": {
         "type": "button",
         "mask": 2048
       },
-      "bounds": {
-        "x": 990,
-        "y": 80,
-        "width": 233,
-        "height": 131.24142456054688
-      },
-      "clip": {
-        "x": 767.3637084960938,
-        "y": 0,
-        "width": 767.3637084960938,
-        "height": 954.0140991210938
-      },
-      "pressElement": "btn-r1-pressure"
+      "control": "right_shoulder"
     }
   ],
-  "derivedFrom": "xbox_series",
   "controlLabels": {
     "south": "Unten",
     "east": "Rechts",
@@ -356,5 +356,11 @@
     "view": "Select",
     "menu": "Start",
     "extra": "Zusatz"
+  },
+  "projection": {
+    "source": "lab/model.glb",
+    "type": "orthographic",
+    "pitchDegrees": -14.3,
+    "unitsPerMillimetre": 8.251
   }
 }

@@ -207,7 +207,7 @@ TEST(GamepadSprites, MappedResourcesExposeEveryPersistableLayout) {
     }
 }
 
-TEST(GamepadSprites, Steam2026PersistedLayoutUsesGenericResourcesWithoutQualifyingExtraInputs) {
+TEST(GamepadSprites, Steam2026RetainsItsOwnFallbackWithoutQualifyingExtraInputs) {
     using namespace exosnap::gamepad;
     ASSERT_EQ(exosnap::kGamepadOverlayArtworkIds[15], "steam_controller_2026");
     const QString root = QStringLiteral(":/gamepad/controllers/");
@@ -215,7 +215,9 @@ TEST(GamepadSprites, Steam2026PersistedLayoutUsesGenericResourcesWithoutQualifyi
     QFile fallback(root + "steam_controller_2026/source.svg");
     ASSERT_TRUE(generic.open(QIODevice::ReadOnly));
     ASSERT_TRUE(fallback.open(QIODevice::ReadOnly));
-    EXPECT_TRUE(fallback.readAll() == generic.readAll());
+    const auto artwork = fallback.readAll();
+    ASSERT_FALSE(artwork.isEmpty());
+    EXPECT_NE(artwork, generic.readAll());
     GamepadOverlay overlay;
     EXPECT_EQ(overlay.layouts()[16].toMap().value("label").toString(),
               QStringLiteral("Steam Controller (2026, generic artwork)"));

@@ -129,8 +129,8 @@
         "stick-l-cap"
       ],
       "nodes": [
-        "part__left_stick",
         "part__left_ring",
+        "part__left_stick",
         "part__left_cap"
       ]
     },
@@ -141,8 +141,8 @@
         "stick-r-cap"
       ],
       "nodes": [
-        "part__right_stick",
         "part__right_ring",
+        "part__right_stick",
         "part__right_cap"
       ]
     },
@@ -208,10 +208,10 @@
     }
   ],
   "provenance": {
-    "labCommit": "3deb9535dbcdb37a34d463e537d902a783cc6ef6",
-    "sourceModel": "XboxOneClean",
-    "artworkLicense": "MIT AND CC0-1.0",
-    "artworkCopyright": "Copyright (c) 2024 Al. Lopez; Luna diagram by Nicolae (Xelu) Berbece, updated by Paul Paun (2021)",
+    "manifestSha256": "b0299da0ac1f7dc6c51ffe8c272d8cea34f1d8a70cadec578b6adf4570f985a2",
+    "sourceModel": "GenericOriginal",
+    "artworkLicense": "MIT",
+    "artworkCopyright": "Copyright (c) 2026 ExoSnap contributors",
     "modelLicense": "MIT"
   },
   "reference2D": {
@@ -231,17 +231,17 @@
   "reference3D": {
     "min": [
       -2.025,
-      -1.3741,
-      -0.852
+      -1.3688,
+      -0.6426
     ],
     "max": [
       2.025,
-      1.3741,
-      0.852
+      1.4097,
+      0.6426
     ],
     "anchor": [
       0.0,
-      0.0,
+      0.0204,
       0.0
     ],
     "extent": 4.05
