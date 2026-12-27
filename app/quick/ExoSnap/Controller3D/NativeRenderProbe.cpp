@@ -231,6 +231,8 @@ int main(int argc, char** argv) {
     arguments.addHelpOption();
     arguments.addOption({QStringLiteral("warp"), QStringLiteral("Use WARP for correctness, not hardware timing.")});
     arguments.addOption({QStringLiteral("output"), QStringLiteral("Evidence directory."), QStringLiteral("directory")});
+    arguments.addOption({QStringLiteral("controller-pack"), QStringLiteral("Embedded model for the render target."),
+                         QStringLiteral("layout"), QStringLiteral("dualsense")});
     arguments.process(app);
     try {
         const QString output = arguments.value(QStringLiteral("output"));
@@ -276,7 +278,8 @@ int main(int argc, char** argv) {
                     consumer_description.AdapterLuid.LowPart == adapter_description.AdapterLuid.LowPart,
                 QStringLiteral("The transport requires distinct devices on the same actual adapter."));
         QString error;
-        const QString pack = QStringLiteral(":/gamepad/controllers/dualsense");
+        const QString pack =
+            QStringLiteral(":/gamepad/controllers/") + arguments.value(QStringLiteral("controller-pack"));
         QStringList warnings;
         const auto model = SharedControllerModel(pack, warnings, error);
         Require(model != nullptr, error);
@@ -372,6 +375,27 @@ int main(int argc, char** argv) {
             Save(neutral, directory, name + QStringLiteral("-neutral"));
             Save(shared_neutral, directory, name + QStringLiteral("-shared-neutral"));
             const QJsonObject alpha = CheckAlpha(neutral);
+            if (model->id == QStringLiteral("steam_deck_full")) {
+                for (const auto paddle :
+                     {Control::LeftPaddle1, Control::LeftPaddle2, Control::RightPaddle1, Control::RightPaddle2}) {
+                    auto pressed = Reading(false, 200);
+                    pressed.state.controls[static_cast<size_t>(paddle)] = {ControlStatus::Active, 1, 0};
+                    state.ApplyReading(pressed, 200);
+                    Require(target.Render(error), error);
+                    const auto frame = Capture(device.get(), context.get(), target.Texture());
+                    Require((frame != neutral) == ghost, QStringLiteral("Unexpected rear control visibility."));
+                    if (ghost) {
+                        int translucent = 0;
+                        for (int y = 0; y < frame.height(); ++y)
+                            for (int x = 0; x < frame.width(); ++x) {
+                                const auto pixel = frame.pixel(x, y);
+                                if (pixel != neutral.pixel(x, y) && qAlpha(pixel) > 0 && qAlpha(pixel) < 255)
+                                    ++translucent;
+                            }
+                        Require(translucent > 0, QStringLiteral("Hidden rear highlight is not translucent."));
+                    }
+                }
+            }
             state.ApplyReading(Reading(true, 201), 201);
             Require(target.Render(error), error);
             const QImage active = Capture(device.get(), context.get(), target.Texture());
@@ -405,7 +429,9 @@ int main(int argc, char** argv) {
             auto* rig = target.Scene()->findChild<QObject*>(QStringLiteral("controllerRig"));
             Require(rig != nullptr, QStringLiteral("Controller rig was not found."));
             std::unique_ptr<QObject> marker(
-                probe.createWithInitialProperties({{QStringLiteral("parent"), QVariant::fromValue(rig)}}));
+                probe.createWithInitialProperties({{QStringLiteral("parent"), QVariant::fromValue(rig)},
+                                                   {QStringLiteral("controller"), QVariant::fromValue(&state)},
+                                                   {QStringLiteral("ghost"), ghost}}));
             Require(marker != nullptr, probe.errorString());
             Require(target.Render(error), error);
             const QImage occluded = Capture(device.get(), context.get(), target.Texture());
@@ -415,8 +441,7 @@ int main(int argc, char** argv) {
                                                          consumer_context.get(), target.Texture());
             Require(shared_depth == occluded, QStringLiteral("Cross-device depth pixels differ."));
             Save(shared_depth, directory, name + QStringLiteral("-shared-depth"));
-            Require(marker->setProperty("position", QVariant::fromValue(QVector3D(0, 0, 1))),
-                    QStringLiteral("Depth marker position is unavailable."));
+            Require(marker->setProperty("exposed", true), QStringLiteral("Depth marker cannot be exposed."));
             Require(target.Render(error), error);
             const QImage visible_marker = Capture(device.get(), context.get(), target.Texture());
             Require(visible_marker != active, QStringLiteral("The depth marker positive control was not visible."));
@@ -464,6 +489,8 @@ int main(int argc, char** argv) {
                                          {QStringLiteral("measured_frames"), 120}});
         }
         QJsonObject report{
+            {QStringLiteral("render_target_pack"), model->id},
+            {QStringLiteral("provider_check_pack"), QStringLiteral("dualsense")},
             {QStringLiteral("driver"), warp ? QStringLiteral("warp") : QStringLiteral("hardware")},
             {QStringLiteral("adapter"), adapter_identity},
             {QStringLiteral("feature_level"), static_cast<int>(feature_level)},

@@ -1,6 +1,8 @@
 #include "ControllerMechanics.h"
 #include "ControllerModel.h"
 #include "ControllerState.h"
+#include "models/GamepadOverlaySettings.h"
+
 #include <QGuiApplication>
 #include <QJsonArray>
 #include <QJsonDocument>
@@ -12,6 +14,8 @@
 #include <gtest/gtest.h>
 #include <limits>
 #include <memory>
+#include <string>
+#include <utility>
 
 using namespace exosnap::quick;
 using namespace exosnap::gamepad;
@@ -86,7 +90,7 @@ Triangle MakeTriangle() {
 std::shared_ptr<const ControllerModel> LoadPack(const QString& id) {
     QStringList warnings;
     QString error;
-    auto model = LoadControllerModel(kPacks + id, warnings, error);
+    auto model = LoadControllerModel(QStringLiteral(":/gamepad/controllers/") + id, warnings, error);
     EXPECT_TRUE(model) << id.toStdString() << ": " << error.toStdString();
     EXPECT_TRUE(warnings.isEmpty()) << id.toStdString() << ": " << warnings.join(QStringLiteral("; ")).toStdString();
     return model;
@@ -234,10 +238,10 @@ TEST(Controller3D, GlbReaderRejectsCorruptOrUnsupportedModels) {
 }
 
 TEST(Controller3D, EveryControllerLabPackBindsItsRigToCanonicalControls) {
-    for (const auto* id : {"dualsense", "dualshock4", "gamecube", "generic", "joycon_grip", "joycon_left",
-                           "joycon_right", "switch_pro", "wavebird", "xbox_360", "xbox_one"}) {
-        SCOPED_TRACE(id);
-        const auto model = LoadPack(QString::fromLatin1(id));
+    App();
+    for (const auto id : exosnap::kGamepadOverlayArtworkIds) {
+        SCOPED_TRACE(std::string(id));
+        const auto model = LoadPack(QString::fromUtf8(id.data(), static_cast<qsizetype>(id.size())));
         ASSERT_TRUE(model);
         size_t motions = 0;
         for (const auto& node : model->nodes)
@@ -251,6 +255,187 @@ TEST(Controller3D, EveryControllerLabPackBindsItsRigToCanonicalControls) {
         EXPECT_TRUE(model->supported[static_cast<size_t>(Control::LeftStick)] ||
                     model->supported[static_cast<size_t>(Control::RightStick)]);
     }
+}
+
+TEST(Controller3D, SharedGeometryPreservesPerLayoutMechanics) {
+    App();
+    const auto load = [](const QString& id) {
+        QStringList warnings;
+        QString error;
+        return SharedControllerModel(QStringLiteral(":/gamepad/controllers/") + id, warnings, error);
+    };
+    const auto generic = load(QStringLiteral("generic"));
+    const auto fallback = load(QStringLiteral("steam_controller_2026"));
+    ASSERT_TRUE(generic && fallback);
+    ASSERT_EQ(generic->meshes.size(), fallback->meshes.size());
+    EXPECT_TRUE(generic->supported[static_cast<size_t>(Control::Misc1)]);
+    EXPECT_FALSE(fallback->supported[static_cast<size_t>(Control::Misc1)]);
+    for (size_t i = 0; i < generic->meshes.size(); ++i) {
+        EXPECT_EQ(static_cast<const void*>(generic->meshes[i].vertices.constData()),
+                  static_cast<const void*>(fallback->meshes[i].vertices.constData()));
+    }
+    const auto upright = load(QStringLiteral("joycon_left"));
+    const auto horizontal = load(QStringLiteral("joycon_left_horizontal"));
+    ASSERT_TRUE(upright && horizontal);
+    EXPECT_EQ(static_cast<const void*>(upright->meshes.front().vertices.constData()),
+              static_cast<const void*>(horizontal->meshes.front().vertices.constData()));
+    EXPECT_NE(upright->supported[static_cast<size_t>(Control::South)],
+              horizontal->supported[static_cast<size_t>(Control::South)]);
+}
+
+TEST(Controller3D, JoyConPlayerLightsFollowOnlyConnectedPlayerAssignments) {
+    App();
+    for (const auto id : exosnap::kGamepadOverlayArtworkIds) {
+        if (!id.starts_with("joycon_"))
+            continue;
+        auto model = LoadPack(QString::fromLatin1(id.data()));
+        ASSERT_TRUE(model);
+        ControllerState state(model, {});
+        GamepadReading reading;
+        constexpr std::array masks{1, 3, 7, 15, 9, 5, 13, 6, 0, 0};
+        for (int i = 0; i < static_cast<int>(masks.size()); ++i) {
+            reading.device.player_index = i == 8 ? -1 : i;
+            reading.connected = i != 9;
+            state.ApplyReading(reading, ++reading.capture_100ns);
+            int lights = 0;
+            for (const auto& node : model->nodes) {
+                if (!node.player_light)
+                    continue;
+                const auto rows = RowsFor(state, node.name);
+                ASSERT_EQ(rows.size(), 1u);
+                EXPECT_FALSE(rows.front().movable);
+                EXPECT_EQ(rows.front().active, (masks[i] & node.player_light) != 0);
+                lights |= node.player_light;
+            }
+            EXPECT_EQ(lights, 15);
+        }
+    }
+}
+
+TEST(Controller3D, EveryPackRespondsToIndividualMotionsAndReturnsToRest) {
+    App();
+    for (const auto id : exosnap::kGamepadOverlayArtworkIds) {
+        SCOPED_TRACE(std::string(id));
+        const auto model = LoadPack(QString::fromUtf8(id.data(), static_cast<qsizetype>(id.size())));
+        ASSERT_TRUE(model);
+        ControllerState state(model, {});
+        GamepadReading reading;
+        reading.state.controls_normalized = true;
+        for (const auto& node : model->nodes) {
+            if (!node.motion)
+                continue;
+            SCOPED_TRACE(node.name.toStdString());
+            const auto rest = RowsFor(state, node.name);
+            ASSERT_FALSE(rest.empty());
+            auto& control = reading.state.controls[static_cast<size_t>(node.motion->control)];
+            control = Active(1);
+            state.ApplyReading(reading, ++reading.capture_100ns);
+            const auto moved = RowsFor(state, node.name);
+            ASSERT_EQ(moved.size(), rest.size());
+            for (size_t i = 0; i < moved.size(); ++i) {
+                EXPECT_TRUE(moved[i].movable);
+                EXPECT_TRUE(moved[i].position != rest[i].position || moved[i].rotation != rest[i].rotation);
+                if (node.motion->kind != RigMotionKind::Stick)
+                    EXPECT_TRUE(moved[i].active);
+            }
+            for (const auto& row : state.Parts().Rows())
+                if (row.active)
+                    EXPECT_TRUE(row.movable);
+            control = {ControlStatus::Released, 0, 0};
+            state.ApplyReading(reading, ++reading.capture_100ns);
+            const auto reset = RowsFor(state, node.name);
+            for (size_t i = 0; i < reset.size(); ++i) {
+                EXPECT_FALSE(reset[i].active);
+                EXPECT_EQ(reset[i].position, rest[i].position);
+                EXPECT_EQ(reset[i].rotation, rest[i].rotation);
+            }
+        }
+        if (id == "steam_controller_2026") {
+            for (const auto key : {Control::Misc1, Control::LeftPaddle1, Control::LeftPaddle2, Control::RightPaddle1,
+                                   Control::RightPaddle2, Control::Touchpad}) {
+                EXPECT_FALSE(state.Supported(key));
+                reading.state.controls[static_cast<size_t>(key)] = Active(1);
+            }
+            const auto generation = state.poseGeneration();
+            state.ApplyReading(reading, ++reading.capture_100ns);
+            EXPECT_EQ(state.poseGeneration(), generation);
+        }
+        if (id == "generic")
+            EXPECT_TRUE(state.Supported(Control::Misc1));
+    }
+}
+
+TEST(Controller3D, DeckUsesSampledPressHoldReleaseAndIndependentAnalogMotion) {
+    App();
+    const auto model = LoadPack(QStringLiteral("steam_deck_full"));
+    ASSERT_TRUE(model);
+    ControllerState state(model, {});
+    EXPECT_FALSE(state.Supported(Control::Touchpad));
+    EXPECT_TRUE(state.Supported(Control::Misc1));
+    GamepadReading reading;
+    reading.state.controls_normalized = true;
+    const auto sample = [&](Control control, float value) {
+        reading.state.controls[static_cast<size_t>(control)] =
+            value > 0 ? Active(value) : ControlValue{ControlStatus::Released, 0, 0};
+        state.ApplyReading(reading, ++reading.capture_100ns);
+    };
+    const auto row = [&](const char* name) {
+        const auto rows = RowsFor(state, QString::fromLatin1(name));
+        EXPECT_FALSE(rows.empty()) << name;
+        return rows.at(0);
+    };
+    const auto rest = row("part__a_button");
+    const auto cap = row("part__left_cap");
+    const auto trigger = row("part__right_trigger");
+    sample(Control::South, 1);
+    const auto held = row("part__a_button");
+    EXPECT_TRUE(held.active);
+    EXPECT_LT(held.position.z(), rest.position.z());
+    sample(Control::East, 1);
+    EXPECT_TRUE(row("part__b_button").active);
+    sample(Control::East, 0);
+    EXPECT_FALSE(row("part__b_button").active);
+    EXPECT_EQ(row("part__a_button").position, held.position);
+    const std::pair<Control, const char*> paddles[] = {{Control::LeftPaddle1, "part__button_l4"},
+                                                       {Control::LeftPaddle2, "part__button_l5"},
+                                                       {Control::RightPaddle1, "part__button_r4"},
+                                                       {Control::RightPaddle2, "part__button_r5"}};
+    for (const auto& [control, name] : paddles) {
+        const auto neutral = row(name);
+        EXPECT_FALSE(neutral.housing);
+        EXPECT_TRUE(neutral.movable);
+        sample(control, 1);
+        const auto pressed = row(name);
+        EXPECT_GT(pressed.position.z(), neutral.position.z());
+        const auto legend = row((std::string(name) + "_legend").c_str());
+        EXPECT_TRUE(legend.marking);
+        EXPECT_TRUE(legend.movable);
+        EXPECT_TRUE(legend.active);
+        EXPECT_EQ(legend.position, pressed.position);
+        for (const auto& [other, part] : paddles)
+            EXPECT_EQ(row(part).active, other == control) << part;
+        sample(control, 1);
+        EXPECT_EQ(row(name).position, pressed.position);
+        sample(control, 0);
+        EXPECT_EQ(row(name).position, neutral.position);
+        EXPECT_FALSE(row(name).active);
+        EXPECT_EQ(row("part__a_button").position, held.position);
+    }
+    sample(Control::RightTrigger, .5F);
+    const auto half = row("part__right_trigger");
+    sample(Control::RightTrigger, 1);
+    const auto full = row("part__right_trigger");
+    EXPECT_FALSE(qFuzzyCompare(full.rotation, trigger.rotation));
+    EXPECT_TRUE(qFuzzyCompare(half.rotation, QQuaternion::slerp(trigger.rotation, full.rotation, .5F)));
+    sample(Control::LeftStick, .75F);
+    const auto tilted = row("part__left_cap");
+    EXPECT_GT(tilted.position.x(), cap.position.x());
+    sample(Control::LeftStickClick, 1);
+    EXPECT_LT(row("part__left_cap").position.z(), tilted.position.z());
+    sample(Control::South, 0);
+    EXPECT_EQ(row("part__a_button").position, rest.position);
+    EXPECT_EQ(row("part__right_trigger").rotation, full.rotation);
+    EXPECT_NEAR(state.fitWidth(), 4.05F, 1e-5F);
 }
 
 TEST(Controller3D, DualSenseRigAnimatesOnlyItsOwnControlsAndClearsOnDisconnect) {

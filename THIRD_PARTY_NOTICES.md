@@ -183,20 +183,13 @@ directory alongside the ExoSnap binary.
   bundled controller source notice.
 - **Additional provenance:** source URLs and modification details for these
   artwork sources are retained in `licenses/gamepad-al2009man-notice.txt`.
-- **Controller 3D models:** `model.glb` in the `lab/` directory of ten controller
-  packs (DualSense, DualShock 4, Xbox One, Xbox 360, Switch Pro, Joy-Con Grip,
-  left and right Joy-Con, GameCube and WaveBird).
-  The meshes are Larf's 3D Controller Overlay,
+- **Steam Deck full and compact 3D models:** ExoSnap's original MIT assemblies use the MIT full layout (Copyright (c) 2024 Al. Lopez, see `licenses/gamepad-al2009man-notice.txt`) and [Valve's published dimensions](https://www.steamdeck.com/en/tech). No Valve CAD or PadForge mesh is included.
+- **Controller 3D models from Larf:** DualSense, DualShock 4, Xbox One, Xbox 360, Switch Pro, Joy-Con Grip, left and right Joy-Con and GameCube use licensed geometry from Larf's 3D Controller Overlay. The Joy-Con pair and horizontal orientations reuse the individual controllers. DualSense Edge, Xbox Elite and Series adapt the DualSense and Xbox One assemblies with independently authored parts. ExoSnap contributors provide additional button markings, the Xbox 360 Guide cap and fixed bezel, rail details, player indicators and material adjustments.
   https://github.com/larfingshnew/3d-controller-overlay (MIT, Copyright (c) 2024
   Larf). Their pivots and part manifests come from 3dco+,
   https://github.com/Khyretos/3dco-plus, revision
   `73b3a602a0b2afeb2fc7a2e9db940f9d2004ef9c` (MIT, Copyright (c) 2024 Larf and
-  2024-2026 Khyretos). The Controller Lab reports every
-  visible source OBJ as byte-identical to the Larf repository. That includes the
-  Xbox One meshes, whose 3dco+ `info.json` names an unrelated Sketchfab URL. That
-  URL is not a license source for these files. The packs are exported unmodified
-  by https://github.com/Exoridus/exosnap-controller-lab at the commit pinned in
-  `controller-packs.lock.json`, with SHA-256 hashes per file. The license texts
+  2024-2026 Khyretos). The Xbox One donor meshes come from Larf. The unrelated Sketchfab URL in the upstream part manifest is not a license source. The adapted packs exported by https://github.com/Exoridus/exosnap-controller-lab are pinned by manifest SHA-256 in `controller-packs.lock.json`, with per-file hashes in each manifest. The license texts
   are `LICENSE-models-larf.txt` and `LICENSE-models-3dco-plus.txt` in the
   controller artwork directory. They are installed as
   `controller-models-larf.txt` and `controller-models-3dco-plus.txt`. The models

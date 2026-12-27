@@ -21,6 +21,7 @@ struct GamepadSpritePart {
     gamepad::Control control = gamepad::Control::Count;
     gamepad::Control click_control = gamepad::Control::Count;
     bool canonical = false;
+    uint8_t player_light = 0;
     SpriteAtlasRect knockout;
     SpriteContentRect knockout_bounds;
 };
@@ -34,7 +35,7 @@ struct GamepadSpriteSet {
 Outcome<std::monostate> PrepareGamepadLayer(const GamepadSpriteSet&, SpriteLayerSnapshot&);
 // Output must have been prepared outside the frame loop. Returns whether its quads changed.
 bool FillGamepadLayer(const GamepadSpriteSet&, const gamepad::GamepadState&, SpriteContentRect, float opacity,
-                      SpriteLayerSnapshot&) noexcept;
+                      SpriteLayerSnapshot&, uint8_t player_lights = 0) noexcept;
 [[nodiscard]] gamepad::GamepadState GamepadDisplayState(gamepad::GamepadState) noexcept;
 
 } // namespace exosnap::engine

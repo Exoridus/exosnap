@@ -48,6 +48,8 @@ engine::Outcome<GamepadOverlaySettings> ProjectGamepadSettings(const toml::table
         return engine::EngineError{.context = "Unknown gamepad view"};
     if (SanitizeGamepadOverlaySettings(settings).device != settings.device)
         return engine::EngineError{.context = "Invalid gamepad device identity"};
+    if (layout == "steam_controller")
+        layout = "generic";
     if (layout != "auto") {
         const auto found = std::find(kGamepadOverlayArtworkIds.begin(), kGamepadOverlayArtworkIds.end(), layout);
         if (found == kGamepadOverlayArtworkIds.end())

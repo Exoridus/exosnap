@@ -13,9 +13,15 @@
           "sourceClickControl": null
         }
       ],
-      "nodes": [],
+      "nodes": [
+        {
+          "id": "part__a_button",
+          "file": "a_button.obj",
+          "role": "button"
+        }
+      ],
       "has2D": true,
-      "has3D": false
+      "has3D": true
     },
     {
       "control": "east",
@@ -28,9 +34,15 @@
           "sourceClickControl": null
         }
       ],
-      "nodes": [],
+      "nodes": [
+        {
+          "id": "part__x_button",
+          "file": "x_button.obj",
+          "role": "button"
+        }
+      ],
       "has2D": true,
-      "has3D": false
+      "has3D": true
     },
     {
       "control": "west",
@@ -43,9 +55,15 @@
           "sourceClickControl": null
         }
       ],
-      "nodes": [],
+      "nodes": [
+        {
+          "id": "part__b_button",
+          "file": "b_button.obj",
+          "role": "button"
+        }
+      ],
       "has2D": true,
-      "has3D": false
+      "has3D": true
     },
     {
       "control": "north",
@@ -58,9 +76,15 @@
           "sourceClickControl": null
         }
       ],
-      "nodes": [],
+      "nodes": [
+        {
+          "id": "part__y_button",
+          "file": "y_button.obj",
+          "role": "button"
+        }
+      ],
       "has2D": true,
-      "has3D": false
+      "has3D": true
     },
     {
       "control": "left_shoulder",
@@ -73,9 +97,15 @@
           "sourceClickControl": null
         }
       ],
-      "nodes": [],
+      "nodes": [
+        {
+          "id": "part__paddle4",
+          "file": "paddle4.obj",
+          "role": "paddle"
+        }
+      ],
       "has2D": true,
-      "has3D": false
+      "has3D": true
     },
     {
       "control": "right_shoulder",
@@ -88,9 +118,15 @@
           "sourceClickControl": null
         }
       ],
-      "nodes": [],
+      "nodes": [
+        {
+          "id": "part__paddle2",
+          "file": "paddle2.obj",
+          "role": "paddle"
+        }
+      ],
       "has2D": true,
-      "has3D": false
+      "has3D": true
     },
     {
       "control": "left_stick",
@@ -103,9 +139,25 @@
           "sourceClickControl": null
         }
       ],
-      "nodes": [],
+      "nodes": [
+        {
+          "id": "part__right_stick",
+          "file": "right_stick.obj",
+          "role": "stick-stem"
+        },
+        {
+          "id": "part__right_ring",
+          "file": "right_ring.obj",
+          "role": "stick-pivot"
+        },
+        {
+          "id": "part__right_cap",
+          "file": "right_cap.obj",
+          "role": "stick-cap"
+        }
+      ],
       "has2D": true,
-      "has3D": false
+      "has3D": true
     },
     {
       "control": "left_stick_click",
@@ -118,9 +170,15 @@
           "sourceClickControl": null
         }
       ],
-      "nodes": [],
+      "nodes": [
+        {
+          "id": "part__right_cap",
+          "file": "right_cap.obj",
+          "role": "stick-cap"
+        }
+      ],
       "has2D": true,
-      "has3D": false
+      "has3D": true
     },
     {
       "control": "start",
@@ -133,9 +191,15 @@
           "sourceClickControl": null
         }
       ],
-      "nodes": [],
+      "nodes": [
+        {
+          "id": "part__start_button",
+          "file": "start_button.obj",
+          "role": "button"
+        }
+      ],
       "has2D": true,
-      "has3D": false
+      "has3D": true
     },
     {
       "control": "home",
@@ -148,9 +212,15 @@
           "sourceClickControl": null
         }
       ],
-      "nodes": [],
+      "nodes": [
+        {
+          "id": "part__guide_button",
+          "file": "guide_button.obj",
+          "role": "button"
+        }
+      ],
       "has2D": true,
-      "has3D": false
+      "has3D": true
     }
   ]
 }

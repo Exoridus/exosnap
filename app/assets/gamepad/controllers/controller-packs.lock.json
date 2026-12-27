@@ -4,7 +4,24 @@
   "commit": "3deb9535dbcdb37a34d463e537d902a783cc6ef6",
   "artifact": "controller-packs-3deb9535dbcdb37a34d463e537d902a783cc6ef6",
   "nativeManifestSha256": {
-    "generic": "b0299da0ac1f7dc6c51ffe8c272d8cea34f1d8a70cadec578b6adf4570f985a2"
+    "generic": "b0299da0ac1f7dc6c51ffe8c272d8cea34f1d8a70cadec578b6adf4570f985a2",
+    "dualsense": "2c76aa2cd2b8bcaf327ddb8b9bc231b2f62730d1b719510834b11fbfc7c834ab",
+    "dualsense_edge": "cbdae4d7fbce0fb3314845bed773c550e7082536e126ebc2432237ede924bbbe",
+    "dualshock4": "4c55b3616cad766363fa747dd26becace371175fbeddf86c027709df6927e8c2",
+    "gamecube": "c655a8c047ecee0d126f00e998681cc607bbd9750dccd7c575de2fae954c13b1",
+    "joycon_grip": "f86b2eb7056674437f9c077b855b3591ec5fd4ad713ca31477d422f6c38e8857",
+    "joycon_left": "d0b54887057a39ffbb788864c5c0da09c838f4c9fb08c9e446c40ab7357d45f1",
+    "joycon_left_horizontal": "1e9c87be564513ea7427c3afbb4c02eef1559b6d852713eb95506309cda5cc44",
+    "joycon_pair": "0536f1ee80648ba08da113cfc668d487e948abb0988ba813a38350059d8fbe6a",
+    "joycon_right": "19c63790918e7a79c73ee630d7ca7542d87f0a8fff4aee2b94a2bd4ae7571e62",
+    "joycon_right_horizontal": "db5b854f3bb3e06233ad2a1421a5ba3b758845cc1d70b659b2908741ab5f0f2e",
+    "steam_deck_compact": "ff5b3fbcec0117775a93579ea3b0b884ffb91a5f891535bc2915a10ef20469cc",
+    "steam_deck_full": "101347afee58f6c6681dae7bc7f7a1de71ca10d921250b949e5decf1955dca7d",
+    "switch_pro": "d39ec1526067da19a464e1f701562876f6b876d7a0657e9ed245b6fee4f45e08",
+    "xbox_360": "a09d345ba70497dd0edd01fefb3ecab8b4667a31ef4a8b148554430d448d7717",
+    "xbox_elite": "6f83221174fd691e5e4bd5c110d89c6cd24916f2493985c6cdb4dabcbd77c09d",
+    "xbox_one": "3ef5f1e43070c46c708049969ffaa36a15a0104124249fd6e7855df361b5f42f",
+    "xbox_series": "5b5498d210c6956ed5e5a89550490a4121e57484522ec2ec8b14cd98905dc4bc"
   },
   "native2d": {
     "steam_controller_2026": "The Lab outline has unresolved provenance. The native layout retains the Xelu/Luna fallback.",
@@ -13,7 +30,6 @@
   },
   "excluded": {},
   "labelFaceButtons": [
-    "gamecube",
-    "wavebird"
+    "gamecube"
   ]
 }

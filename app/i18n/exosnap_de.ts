@@ -13165,11 +13165,6 @@ Kleiner Text auf dem Bildschirm verliert früher an Qualität als Videoinhalte. 
     </message>
     <message>
         <location line="+1"/>
-        <source>Steam Controller (2015)</source>
-        <translation>Steam Controller (2015)</translation>
-    </message>
-    <message>
-        <location line="+1"/>
         <source>Steam Deck (full)</source>
         <translation>Steam Deck (vollständig)</translation>
     </message>

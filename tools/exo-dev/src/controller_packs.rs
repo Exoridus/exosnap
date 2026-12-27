@@ -968,7 +968,7 @@ mod tests {
         assert_eq!(sdl_control("joycon_right", "sl"), Ok(Some("right_paddle2")));
         assert!(sdl_control("joycon_grip", "sl").is_err());
         assert!(sdl_control("dualshock4", "share").is_err());
-        assert_eq!(sdl_control("steam_controller", "left_pad"), Ok(None));
+        assert_eq!(sdl_control("steam_deck_compact", "left_pad"), Ok(None));
         assert!(sdl_control("dualsense", "mystery").is_err());
     }
 
@@ -1092,7 +1092,7 @@ mod tests {
 
     #[test]
     fn label_face_buttons_resolve_positionally_with_and_without_artwork() {
-        let lab = r#"{"schemaVersion":1,"layoutId":"wavebird","controls":[
+        let lab = r#"{"schemaVersion":1,"layoutId":"test_pad","controls":[
             {"control":"east","svg":[{"id":"btn-b"}],"nodes":[{"id":"part__b_button"}]},
             {"control":"west","svg":[{"id":"btn-x"}],"nodes":[{"id":"part__x_button"}]}
         ]}"#;
@@ -1101,13 +1101,13 @@ mod tests {
             {"id": "btn-x", "control": "east"}
         ]});
         for mapping in [Some(&artwork), None] {
-            let resolved = resolve_bindings("wavebird", &controls(lab), mapping, true).unwrap();
+            let resolved = resolve_bindings("test_pad", &controls(lab), mapping, true).unwrap();
             assert_eq!(resolved["controls"][0]["control"], "west");
             assert_eq!(resolved["controls"][0]["nodes"][0], "part__b_button");
             assert_eq!(resolved["controls"][1]["control"], "east");
         }
         let error =
-            resolve_bindings("wavebird", &controls(lab), Some(&artwork), false).unwrap_err();
+            resolve_bindings("test_pad", &controls(lab), Some(&artwork), false).unwrap_err();
         assert!(error.to_string().contains("SDL3 defines east"), "{error}");
     }
 

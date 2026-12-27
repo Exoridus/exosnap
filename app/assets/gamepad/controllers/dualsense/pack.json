@@ -29,7 +29,7 @@
         "btn-square"
       ],
       "nodes": [
-        "part__x_button"
+        "part__y_button"
       ]
     },
     {
@@ -39,7 +39,7 @@
         "btn-triangle"
       ],
       "nodes": [
-        "part__y_button"
+        "part__x_button"
       ]
     },
     {
@@ -208,7 +208,7 @@
     }
   ],
   "provenance": {
-    "labCommit": "3deb9535dbcdb37a34d463e537d902a783cc6ef6",
+    "manifestSha256": "2c76aa2cd2b8bcaf327ddb8b9bc231b2f62730d1b719510834b11fbfc7c834ab",
     "sourceModel": "DualSenseCompact",
     "artworkLicense": "MIT",
     "artworkCopyright": "Copyright (c) 2024 Al. Lopez",

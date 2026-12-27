@@ -42,10 +42,10 @@
       "role": "button",
       "binding": null,
       "bounds": {
-        "x": 129.7137298583984,
-        "y": 239.87915039062497,
-        "width": 35.30149841308594,
-        "height": 30.164825439453097
+        "x": 131,
+        "y": 160,
+        "width": 67,
+        "height": 48
       },
       "pressElement": "btn-l4-pressure",
       "inputStatus": "unqualified",
@@ -59,10 +59,10 @@
       "role": "button",
       "binding": null,
       "bounds": {
-        "x": 379.6913757324218,
-        "y": 239.87915039062497,
-        "width": 35.301513671875,
-        "height": 30.164825439453097
+        "x": 346.707,
+        "y": 160,
+        "width": 67,
+        "height": 48
       },
       "pressElement": "btn-r4-pressure",
       "inputStatus": "unqualified",
@@ -219,10 +219,10 @@
         "availability": "device-dependent"
       },
       "bounds": {
-        "x": 255.84748840332028,
-        "y": 203.15254211425778,
-        "width": 35.75059509277341,
-        "height": 18.964141845703125
+        "x": 260.35,
+        "y": 202.635,
+        "width": 24,
+        "height": 20
       },
       "pressElement": "home-logo",
       "pressMode": "tint"

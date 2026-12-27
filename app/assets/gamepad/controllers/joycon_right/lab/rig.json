@@ -6,16 +6,16 @@
   "rootNode": "controller__joycon_right",
   "sourceUnits": "native OBJ normalized to 4.05 maximum extent",
   "geometry": {
-    "sourceTriangles": 3377,
-    "glbTriangles": 3377,
-    "sourceVertexReferences": 10131,
-    "uniqueVertices": 2093,
-    "indexSavings": 8038,
-    "originalParts": 15,
-    "glbNodeCount": 47,
-    "glbGeometryMeshes": 14,
-    "glbBytes": 101792,
-    "geometryBytes": 85158
+    "sourceTriangles": 3507,
+    "glbTriangles": 3507,
+    "sourceVertexReferences": 10521,
+    "uniqueVertices": 2285,
+    "indexSavings": 8236,
+    "originalParts": 24,
+    "glbNodeCount": 69,
+    "glbGeometryMeshes": 23,
+    "glbBytes": 116160,
+    "geometryBytes": 90546
   },
   "parts": [
     {
@@ -277,7 +277,7 @@
         "control": "home",
         "translation": [
           0,
-          -0.008,
+          -0.006,
           0
         ]
       },
@@ -366,7 +366,7 @@
       "file": "paddle2.obj",
       "node": "part__paddle2",
       "role": "paddle",
-      "control": "sl",
+      "control": "sr",
       "parent": null,
       "pivot": [
         -0.32,
@@ -382,20 +382,20 @@
       "sourceIndex": 13,
       "motion": {
         "kind": "press",
-        "control": "sl",
+        "control": "sr",
         "translation": [
+          0.013,
           0,
-          -0.008,
           0
         ]
       },
-      "physicalSource": "JoyconRight"
+      "physicalSource": "ExoSnap"
     },
     {
       "file": "paddle4.obj",
       "node": "part__paddle4",
       "role": "paddle",
-      "control": "sr",
+      "control": "sl",
       "parent": null,
       "pivot": [
         -0.32,
@@ -411,14 +411,202 @@
       "sourceIndex": 14,
       "motion": {
         "kind": "press",
-        "control": "sr",
+        "control": "sl",
         "translation": [
+          0.013,
           0,
-          -0.008,
           0
         ]
       },
-      "physicalSource": "JoyconRight"
+      "physicalSource": "ExoSnap"
+    },
+    {
+      "file": "lamp_r1.obj",
+      "node": "part__lamp_r1",
+      "role": "decoration",
+      "control": null,
+      "parent": null,
+      "pivot": [
+        0,
+        0,
+        0
+      ],
+      "rotation": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "sourceIndex": 15,
+      "motion": null,
+      "playerLight": 1,
+      "physicalSource": "ExoSnap"
+    },
+    {
+      "file": "lamp_r2.obj",
+      "node": "part__lamp_r2",
+      "role": "decoration",
+      "control": null,
+      "parent": null,
+      "pivot": [
+        0,
+        0,
+        0
+      ],
+      "rotation": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "sourceIndex": 16,
+      "motion": null,
+      "playerLight": 2,
+      "physicalSource": "ExoSnap"
+    },
+    {
+      "file": "lamp_r3.obj",
+      "node": "part__lamp_r3",
+      "role": "decoration",
+      "control": null,
+      "parent": null,
+      "pivot": [
+        0,
+        0,
+        0
+      ],
+      "rotation": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "sourceIndex": 17,
+      "motion": null,
+      "playerLight": 3,
+      "physicalSource": "ExoSnap"
+    },
+    {
+      "file": "lamp_r4.obj",
+      "node": "part__lamp_r4",
+      "role": "decoration",
+      "control": null,
+      "parent": null,
+      "pivot": [
+        0,
+        0,
+        0
+      ],
+      "rotation": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "sourceIndex": 18,
+      "motion": null,
+      "playerLight": 4,
+      "physicalSource": "ExoSnap"
+    },
+    {
+      "file": "a_legend.obj",
+      "node": "part__a_legend",
+      "role": "decoration",
+      "control": null,
+      "parent": "a_button.obj",
+      "pivot": [
+        0,
+        0,
+        0
+      ],
+      "rotation": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "motion": null,
+      "physicalSource": "ExoSnap"
+    },
+    {
+      "file": "b_legend.obj",
+      "node": "part__b_legend",
+      "role": "decoration",
+      "control": null,
+      "parent": "b_button.obj",
+      "pivot": [
+        0,
+        0,
+        0
+      ],
+      "rotation": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "motion": null,
+      "physicalSource": "ExoSnap"
+    },
+    {
+      "file": "x_legend.obj",
+      "node": "part__x_legend",
+      "role": "decoration",
+      "control": null,
+      "parent": "x_button.obj",
+      "pivot": [
+        0,
+        0,
+        0
+      ],
+      "rotation": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "motion": null,
+      "physicalSource": "ExoSnap"
+    },
+    {
+      "file": "y_legend.obj",
+      "node": "part__y_legend",
+      "role": "decoration",
+      "control": null,
+      "parent": "y_button.obj",
+      "pivot": [
+        0,
+        0,
+        0
+      ],
+      "rotation": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "motion": null,
+      "physicalSource": "ExoSnap"
+    },
+    {
+      "file": "guide_legend.obj",
+      "node": "part__guide_legend",
+      "role": "decoration",
+      "control": null,
+      "parent": "guide_button.obj",
+      "pivot": [
+        0,
+        0,
+        0
+      ],
+      "rotation": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "motion": null,
+      "physicalSource": "ExoSnap"
     }
   ],
   "controls": [
@@ -644,20 +832,15 @@
     },
     {
       "control": "sl",
-      "svg": [],
-      "nodes": [
+      "svg": [
         {
-          "id": "part__paddle2",
-          "file": "paddle2.obj",
-          "role": "paddle"
+          "id": "btn-sl",
+          "file": "elements/btn-sl.svg",
+          "role": "button",
+          "sourceControl": null,
+          "sourceClickControl": null
         }
       ],
-      "has2D": false,
-      "has3D": true
-    },
-    {
-      "control": "sr",
-      "svg": [],
       "nodes": [
         {
           "id": "part__paddle4",
@@ -665,14 +848,35 @@
           "role": "paddle"
         }
       ],
-      "has2D": false,
+      "has2D": true,
+      "has3D": true
+    },
+    {
+      "control": "sr",
+      "svg": [
+        {
+          "id": "btn-sr",
+          "file": "elements/btn-sr.svg",
+          "role": "button",
+          "sourceControl": null,
+          "sourceClickControl": null
+        }
+      ],
+      "nodes": [
+        {
+          "id": "part__paddle2",
+          "file": "paddle2.obj",
+          "role": "paddle"
+        }
+      ],
+      "has2D": true,
       "has3D": true
     }
   ],
   "motionPolicy": "Source pivots and original mechanics; analog control amounts 0..1; sticks X/Y -1..1",
   "materials": {
-    "sourceColors": true,
-    "markings": "external source SVG mask / Qt CustomMaterial",
+    "sourceColors": false,
+    "markings": "geometry parented to movable controls",
     "ghost": "runtime material shader, not baked into GLB"
   },
   "nativeQtValidated": false

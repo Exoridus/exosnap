@@ -6,16 +6,16 @@
   "rootNode": "controller__xbox_360",
   "sourceUnits": "native OBJ normalized to 4.05 maximum extent",
   "geometry": {
-    "sourceTriangles": 7749,
-    "glbTriangles": 7749,
-    "sourceVertexReferences": 23247,
-    "uniqueVertices": 5093,
-    "indexSavings": 18154,
-    "originalParts": 24,
-    "glbNodeCount": 74,
-    "glbGeometryMeshes": 21,
-    "glbBytes": 221444,
-    "geometryBytes": 194734
+    "sourceTriangles": 8618,
+    "glbTriangles": 8618,
+    "sourceVertexReferences": 25854,
+    "uniqueVertices": 5770,
+    "indexSavings": 20084,
+    "originalParts": 30,
+    "glbNodeCount": 87,
+    "glbGeometryMeshes": 27,
+    "glbBytes": 249056,
+    "geometryBytes": 215948
   },
   "parts": [
     {
@@ -391,7 +391,7 @@
       "pivot": [
         0,
         0,
-        0
+        -0.3125
       ],
       "rotation": [
         0,
@@ -405,11 +405,11 @@
         "control": "home",
         "translation": [
           0,
-          -0.008,
+          -0.012,
           0
         ]
       },
-      "physicalSource": "Xbox360"
+      "physicalSource": "ExoSnap"
     },
     {
       "file": "start_button.obj",
@@ -655,6 +655,127 @@
         ]
       },
       "physicalSource": "Xbox360"
+    },
+    {
+      "file": "guide_bezel.obj",
+      "node": "part__guide_bezel",
+      "role": "decoration",
+      "control": null,
+      "parent": null,
+      "pivot": [
+        0,
+        0,
+        -0.3125
+      ],
+      "rotation": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "sourceIndex": 24,
+      "motion": null,
+      "physicalSource": "ExoSnap"
+    },
+    {
+      "file": "a_legend.obj",
+      "node": "part__a_legend",
+      "role": "decoration",
+      "control": null,
+      "parent": "a_button.obj",
+      "pivot": [
+        0,
+        0,
+        0
+      ],
+      "rotation": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "motion": null,
+      "physicalSource": "ExoSnap"
+    },
+    {
+      "file": "b_legend.obj",
+      "node": "part__b_legend",
+      "role": "decoration",
+      "control": null,
+      "parent": "b_button.obj",
+      "pivot": [
+        0,
+        0,
+        0
+      ],
+      "rotation": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "motion": null,
+      "physicalSource": "ExoSnap"
+    },
+    {
+      "file": "x_legend.obj",
+      "node": "part__x_legend",
+      "role": "decoration",
+      "control": null,
+      "parent": "x_button.obj",
+      "pivot": [
+        0,
+        0,
+        0
+      ],
+      "rotation": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "motion": null,
+      "physicalSource": "ExoSnap"
+    },
+    {
+      "file": "y_legend.obj",
+      "node": "part__y_legend",
+      "role": "decoration",
+      "control": null,
+      "parent": "y_button.obj",
+      "pivot": [
+        0,
+        0,
+        0
+      ],
+      "rotation": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "motion": null,
+      "physicalSource": "ExoSnap"
+    },
+    {
+      "file": "guide_legend.obj",
+      "node": "part__guide_legend",
+      "role": "decoration",
+      "control": null,
+      "parent": "guide_button.obj",
+      "pivot": [
+        0,
+        0,
+        0
+      ],
+      "rotation": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "motion": null,
+      "physicalSource": "ExoSnap"
     }
   ],
   "controls": [
@@ -1080,8 +1201,8 @@
   ],
   "motionPolicy": "Source pivots and original mechanics; analog control amounts 0..1; sticks X/Y -1..1",
   "materials": {
-    "sourceColors": true,
-    "markings": "external source SVG mask / Qt CustomMaterial",
+    "sourceColors": false,
+    "markings": "geometry parented to movable controls",
     "ghost": "runtime material shader, not baked into GLB"
   },
   "nativeQtValidated": false

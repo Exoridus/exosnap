@@ -58,7 +58,7 @@ TEST(VisualPresetMigration, DisabledNondefaultCameraAndGamepadIntentSurvives) {
     webcam.chroma_key.spill_reduction = 0.44f;
     GamepadOverlaySettings pad;
     pad.device = std::string(64, 'a');
-    pad.layout = 19;
+    pad.layout = 18;
     pad.opacity = 0.61f;
     auto migrated = MigrateLegacyVisualConfig(webcam, pad);
     ASSERT_TRUE(migrated.succeeded());

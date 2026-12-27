@@ -208,7 +208,7 @@
     }
   ],
   "provenance": {
-    "labCommit": "3deb9535dbcdb37a34d463e537d902a783cc6ef6",
+    "manifestSha256": "4c55b3616cad766363fa747dd26becace371175fbeddf86c027709df6927e8c2",
     "sourceModel": "DS4Compact",
     "artworkLicense": "MIT",
     "artworkCopyright": "Copyright (c) 2024 Al. Lopez",

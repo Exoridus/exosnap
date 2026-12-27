@@ -105,7 +105,6 @@ QVariantList GamepadOverlay::layouts() const {
                              tr("Joy-Con R"),
                              tr("Joy-Con L (horizontal)"),
                              tr("Joy-Con R (horizontal)"),
-                             tr("Steam Controller (2015)"),
                              tr("Steam Deck (full)"),
                              tr("Steam Deck (compact)"),
                              tr("Steam Controller (2026, generic artwork)"),
@@ -625,10 +624,10 @@ void GamepadOverlay::Rebuild() {
 
 int GamepadOverlay::DetectedLayout(const gamepad::DeviceIdentity& device) {
     if (device.vendor_id == 0x054C && device.product_id == 0x0DF2)
-        return 18;
+        return 17;
     if (device.vendor_id == 0x045E && (device.product_id == 0x02E3 || device.product_id == 0x0B00 ||
                                        device.product_id == 0x0B05 || device.product_id == 0x0B22))
-        return 19;
+        return 18;
     switch (device.layout) {
     case gamepad::LayoutKind::DualSense:
         return 0;
@@ -647,9 +646,9 @@ int GamepadOverlay::DetectedLayout(const gamepad::DeviceIdentity& device) {
     case gamepad::LayoutKind::JoyConRight:
         return 9;
     case gamepad::LayoutKind::Xbox360:
-        return 16;
+        return 15;
     case gamepad::LayoutKind::GameCube:
-        return 17;
+        return 16;
     default:
         return 2;
     }
@@ -832,7 +831,8 @@ std::shared_ptr<const engine::SpriteLayerSnapshot> GamepadOverlay::BuildSnapshot
                              : std::nullopt;
     auto state = reading && reading->connected ? reading->state : gamepad::GamepadState{};
     state = DisplayState(std::move(state));
-    if (cached_ && cached_revision_ == revision_ && state == cached_state_)
+    const uint8_t lights = reading ? reading->PlayerLightMask() : 0;
+    if (cached_ && cached_revision_ == revision_ && state == cached_state_ && lights == cached_player_lights_)
         return cached_;
     const float scale =
         std::min(settings_.width * content_width_ / 480.0F, settings_.height * content_height_ / 320.0F);
@@ -840,7 +840,9 @@ std::shared_ptr<const engine::SpriteLayerSnapshot> GamepadOverlay::BuildSnapshot
     const float height = 320 * scale / content_height_;
     const engine::SpriteContentRect placement{settings_.x + (settings_.width - width) / 2,
                                               settings_.y + (settings_.height - height) / 2, width, height};
-    cached_ = GamepadLayer(*sprites_, state, placement, settings_.opacity * (settings_.output_visible ? 1.0F : 0.35F));
+    cached_ = GamepadLayer(*sprites_, state, placement, settings_.opacity * (settings_.output_visible ? 1.0F : 0.35F),
+                           lights);
+    cached_player_lights_ = lights;
     cached_state_ = state;
     cached_revision_ = revision_;
     return cached_;

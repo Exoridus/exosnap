@@ -949,7 +949,7 @@ toml::table LegacyVisualKnownFields(const WebcamSettings& wc, const GamepadOverl
     tbl.emplace("gamepad", toml::table{{"enabled", pad.enabled},
                                        {"output_visible", pad.output_visible},
                                        {"device", pad.device},
-                                       {"layout", pad.layout},
+                                       {"layout", pad.layout >= 12 ? pad.layout + 1 : pad.layout},
                                        {"glass", pad.glass},
                                        {"glow", pad.glow},
                                        {"opacity", static_cast<double>(pad.opacity)},
@@ -1556,7 +1556,11 @@ RecordingPresetConfig ConfigFromToml(const toml::table& tbl,
     pad.device = TomlStr(tbl["gamepad"]["device"]);
     // Preserve an invalid sentinel so sanitization chooses the generic fallback.
     pad.layout = static_cast<int>(std::clamp<int64_t>(TomlInt(tbl["gamepad"]["layout"], -1), -1,
-                                                      static_cast<int64_t>(kGamepadOverlayArtworkIds.size())));
+                                                      static_cast<int64_t>(kGamepadOverlayArtworkIds.size()) + 1));
+    if (pad.layout == 12)
+        pad.layout = 2;
+    else if (pad.layout > 12)
+        --pad.layout;
     pad.glass = TomlBool(tbl["gamepad"]["glass"], false);
     pad.glow = TomlBool(tbl["gamepad"]["glow"], false);
     pad.opacity = static_cast<float>(TomlFloat(tbl["gamepad"]["opacity"], 1));

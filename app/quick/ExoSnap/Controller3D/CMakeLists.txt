@@ -8,7 +8,7 @@ qt_add_qml_module(exosnap_controller3d_scene
     OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/ExoSnap/Controller3D"
     DEPENDENCIES QtQuick QtQuick3D
     QML_FILES ControllerScene.qml
-    RESOURCES ghost_shell.frag
+    RESOURCES ghost_shell.vert ghost_shell.frag
     SOURCES ControllerMechanics.cpp ControllerMechanics.h ControllerGeometry.cpp ControllerGeometry.h
         ControllerModel.cpp ControllerModel.h
         ControllerState.cpp ControllerState.h NativeRenderTarget.cpp NativeRenderTarget.h
@@ -24,12 +24,18 @@ target_compile_definitions(exosnap_controller3d_scene PUBLIC NOMINMAX)
 
 # Every Controller Lab model ships with the scene; NativeControllerPack decides
 # which of them a connected device may use.
-set(EXOSNAP_CONTROLLER_3D_PACKS dualsense dualshock4 gamecube generic joycon_grip joycon_left joycon_right
-    switch_pro wavebird xbox_360 xbox_one)
+set(EXOSNAP_CONTROLLER_3D_PACKS dualsense dualsense_edge dualshock4 gamecube generic
+    joycon_grip joycon_left joycon_left_horizontal joycon_pair joycon_right
+    joycon_right_horizontal steam_controller_2026 steam_deck_compact steam_deck_full
+    switch_pro xbox_360 xbox_elite xbox_one xbox_series)
 set(EXOSNAP_CONTROLLER_3D_ASSETS)
 foreach(controller IN LISTS EXOSNAP_CONTROLLER_3D_PACKS)
+    if(controller STREQUAL "steam_controller_2026")
+        continue()
+    endif()
     set(pack "${PROJECT_SOURCE_DIR}/app/assets/gamepad/controllers/${controller}")
-    list(APPEND EXOSNAP_CONTROLLER_3D_ASSETS "${pack}/pack.json" "${pack}/lab/rig.json" "${pack}/lab/model.glb")
+    list(APPEND EXOSNAP_CONTROLLER_3D_ASSETS "${pack}/pack.json" "${pack}/lab/rig.json")
+    list(APPEND EXOSNAP_CONTROLLER_3D_ASSETS "${pack}/lab/model.glb")
 endforeach()
 # The developer pilot and probe share each pack's 2D press colors with the scene.
 set(EXOSNAP_CONTROLLER_3D_ARTWORK)
@@ -170,8 +176,11 @@ if(WIN32 AND EXOSNAP_WINDEPLOYQT)
 endif()
 add_test(NAME controller3d.native.render COMMAND exosnap_controller3d_native
     --warp --output "${CMAKE_CURRENT_BINARY_DIR}/native-evidence")
-set_tests_properties(controller3d.native.render PROPERTIES
+add_test(NAME controller3d.native.deck COMMAND exosnap_controller3d_native
+    --warp --controller-pack steam_deck_full --output "${CMAKE_CURRENT_BINARY_DIR}/native-deck-evidence")
+set_tests_properties(controller3d.native.render controller3d.native.deck PROPERTIES
     ENVIRONMENT "QT_QPA_PLATFORM=windows;QT_QUICK_BACKEND=rhi;QSG_RHI_BACKEND=d3d11;QSG_RENDER_LOOP=basic;QT_FORCE_STDERR_LOGGING=1"
     TIMEOUT 90
     EXOSNAP_BUILD_TARGET exosnap_controller3d_native)
 exosnap_set_test_phase(controller3d.native.render gpu)
+exosnap_set_test_phase(controller3d.native.deck gpu)

@@ -1,0 +1,1995 @@
+{
+  "schemaVersion": 1,
+  "id": "steam_deck_compact",
+  "modelId": "SteamDeck",
+  "sourceModelId": "SteamDeck",
+  "rootNode": "controller__steam_deck_compact",
+  "sourceUnits": "native OBJ normalized to 4.05 maximum extent",
+  "geometry": {
+    "sourceTriangles": 11619,
+    "glbTriangles": 11619,
+    "sourceVertexReferences": 34857,
+    "uniqueVertices": 8716,
+    "indexSavings": 26141,
+    "originalParts": 59,
+    "glbNodeCount": 178,
+    "glbGeometryMeshes": 48,
+    "glbBytes": 294744,
+    "geometryBytes": 239988
+  },
+  "parts": [
+    {
+      "file": "top_shell.obj",
+      "node": "part__top_shell",
+      "role": "housing",
+      "control": null,
+      "parent": null,
+      "pivot": [
+        0,
+        0,
+        0
+      ],
+      "rotation": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "sourceIndex": 0,
+      "motion": null,
+      "physicalSource": "ExoSnap"
+    },
+    {
+      "file": "bottom_shell.obj",
+      "node": "part__bottom_shell",
+      "role": "housing",
+      "control": null,
+      "parent": null,
+      "pivot": [
+        0,
+        0,
+        0
+      ],
+      "rotation": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "sourceIndex": 1,
+      "motion": null,
+      "physicalSource": "ExoSnap"
+    },
+    {
+      "file": "shell_seam.obj",
+      "node": "part__shell_seam",
+      "role": "housing",
+      "control": null,
+      "parent": null,
+      "pivot": [
+        0,
+        0,
+        0
+      ],
+      "rotation": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "sourceIndex": 2,
+      "motion": null,
+      "physicalSource": "ExoSnap"
+    },
+    {
+      "file": "grips.obj",
+      "node": "part__grips",
+      "role": "housing",
+      "control": null,
+      "parent": null,
+      "pivot": [
+        0,
+        0,
+        0
+      ],
+      "rotation": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "sourceIndex": 3,
+      "motion": null,
+      "physicalSource": "SteamDeck"
+    },
+    {
+      "file": "speaker_grilles.obj",
+      "node": "part__speaker_grilles",
+      "role": "housing",
+      "control": null,
+      "parent": null,
+      "pivot": [
+        0,
+        0,
+        0
+      ],
+      "rotation": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "sourceIndex": 6,
+      "motion": null,
+      "physicalSource": "SteamDeck"
+    },
+    {
+      "file": "recesses.obj",
+      "node": "part__recesses",
+      "role": "housing",
+      "control": null,
+      "parent": null,
+      "pivot": [
+        0,
+        0,
+        0
+      ],
+      "rotation": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "sourceIndex": 13,
+      "motion": null,
+      "physicalSource": "SteamDeck"
+    },
+    {
+      "file": "a_button.obj",
+      "node": "part__a_button",
+      "role": "button",
+      "control": "b1",
+      "parent": null,
+      "pivot": [
+        0.46599999999999997,
+        0,
+        -0.251
+      ],
+      "rotation": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "sourceIndex": 14,
+      "motion": {
+        "kind": "press",
+        "control": "south",
+        "translation": [
+          0,
+          -0.013,
+          0
+        ]
+      },
+      "physicalSource": "SteamDeck"
+    },
+    {
+      "file": "a_legend.obj",
+      "node": "part__a_legend",
+      "role": "decoration",
+      "control": null,
+      "parent": "a_button.obj",
+      "pivot": [
+        0,
+        0,
+        0
+      ],
+      "rotation": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "sourceIndex": 15,
+      "motion": null,
+      "physicalSource": "SteamDeck"
+    },
+    {
+      "file": "b_button.obj",
+      "node": "part__b_button",
+      "role": "button",
+      "control": "b2",
+      "parent": null,
+      "pivot": [
+        0.5529999999999999,
+        0,
+        -0.34
+      ],
+      "rotation": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "sourceIndex": 16,
+      "motion": {
+        "kind": "press",
+        "control": "east",
+        "translation": [
+          0,
+          -0.013,
+          0
+        ]
+      },
+      "physicalSource": "SteamDeck"
+    },
+    {
+      "file": "b_legend.obj",
+      "node": "part__b_legend",
+      "role": "decoration",
+      "control": null,
+      "parent": "b_button.obj",
+      "pivot": [
+        0,
+        0,
+        0
+      ],
+      "rotation": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "sourceIndex": 17,
+      "motion": null,
+      "physicalSource": "SteamDeck"
+    },
+    {
+      "file": "x_button.obj",
+      "node": "part__x_button",
+      "role": "button",
+      "control": "b3",
+      "parent": null,
+      "pivot": [
+        0.379,
+        0,
+        -0.34
+      ],
+      "rotation": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "sourceIndex": 18,
+      "motion": {
+        "kind": "press",
+        "control": "west",
+        "translation": [
+          0,
+          -0.013,
+          0
+        ]
+      },
+      "physicalSource": "SteamDeck"
+    },
+    {
+      "file": "x_legend.obj",
+      "node": "part__x_legend",
+      "role": "decoration",
+      "control": null,
+      "parent": "x_button.obj",
+      "pivot": [
+        0,
+        0,
+        0
+      ],
+      "rotation": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "sourceIndex": 19,
+      "motion": null,
+      "physicalSource": "SteamDeck"
+    },
+    {
+      "file": "y_button.obj",
+      "node": "part__y_button",
+      "role": "button",
+      "control": "b4",
+      "parent": null,
+      "pivot": [
+        0.46599999999999997,
+        0,
+        -0.429
+      ],
+      "rotation": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "sourceIndex": 20,
+      "motion": {
+        "kind": "press",
+        "control": "north",
+        "translation": [
+          0,
+          -0.013,
+          0
+        ]
+      },
+      "physicalSource": "SteamDeck"
+    },
+    {
+      "file": "y_legend.obj",
+      "node": "part__y_legend",
+      "role": "decoration",
+      "control": null,
+      "parent": "y_button.obj",
+      "pivot": [
+        0,
+        0,
+        0
+      ],
+      "rotation": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "sourceIndex": 21,
+      "motion": null,
+      "physicalSource": "SteamDeck"
+    },
+    {
+      "file": "dpad_hub.obj",
+      "node": "part__dpad_hub",
+      "role": "decoration",
+      "control": null,
+      "parent": null,
+      "pivot": [
+        -0.46599999999999997,
+        0,
+        -0.34
+      ],
+      "rotation": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "sourceIndex": 22,
+      "motion": null,
+      "physicalSource": "SteamDeck"
+    },
+    {
+      "file": "dpad_up.obj",
+      "node": "part__dpad_up",
+      "role": "button",
+      "control": "up",
+      "parent": null,
+      "pivot": [
+        -0.46599999999999997,
+        0,
+        -0.4113
+      ],
+      "rotation": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "sourceIndex": 23,
+      "motion": {
+        "kind": "press",
+        "control": "dpad_up",
+        "translation": [
+          0,
+          -0.012,
+          0
+        ]
+      },
+      "physicalSource": "SteamDeck"
+    },
+    {
+      "file": "up_notch.obj",
+      "node": "part__up_notch",
+      "role": "decoration",
+      "control": null,
+      "parent": "dpad_up.obj",
+      "pivot": [
+        0,
+        0,
+        0
+      ],
+      "rotation": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "sourceIndex": 24,
+      "motion": null,
+      "physicalSource": "SteamDeck"
+    },
+    {
+      "file": "dpad_down.obj",
+      "node": "part__dpad_down",
+      "role": "button",
+      "control": "down",
+      "parent": null,
+      "pivot": [
+        -0.46599999999999997,
+        0,
+        -0.2687
+      ],
+      "rotation": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "sourceIndex": 25,
+      "motion": {
+        "kind": "press",
+        "control": "dpad_down",
+        "translation": [
+          0,
+          -0.012,
+          0
+        ]
+      },
+      "physicalSource": "SteamDeck"
+    },
+    {
+      "file": "down_notch.obj",
+      "node": "part__down_notch",
+      "role": "decoration",
+      "control": null,
+      "parent": "dpad_down.obj",
+      "pivot": [
+        0,
+        0,
+        0
+      ],
+      "rotation": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "sourceIndex": 26,
+      "motion": null,
+      "physicalSource": "SteamDeck"
+    },
+    {
+      "file": "dpad_right.obj",
+      "node": "part__dpad_right",
+      "role": "button",
+      "control": "right",
+      "parent": null,
+      "pivot": [
+        -0.39470000000000005,
+        0,
+        -0.34
+      ],
+      "rotation": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "sourceIndex": 27,
+      "motion": {
+        "kind": "press",
+        "control": "dpad_right",
+        "translation": [
+          0,
+          -0.012,
+          0
+        ]
+      },
+      "physicalSource": "SteamDeck"
+    },
+    {
+      "file": "right_notch.obj",
+      "node": "part__right_notch",
+      "role": "decoration",
+      "control": null,
+      "parent": "dpad_right.obj",
+      "pivot": [
+        0,
+        0,
+        0
+      ],
+      "rotation": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "sourceIndex": 28,
+      "motion": null,
+      "physicalSource": "SteamDeck"
+    },
+    {
+      "file": "dpad_left.obj",
+      "node": "part__dpad_left",
+      "role": "button",
+      "control": "left",
+      "parent": null,
+      "pivot": [
+        -0.5373000000000001,
+        0,
+        -0.34
+      ],
+      "rotation": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "sourceIndex": 29,
+      "motion": {
+        "kind": "press",
+        "control": "dpad_left",
+        "translation": [
+          0,
+          -0.012,
+          0
+        ]
+      },
+      "physicalSource": "SteamDeck"
+    },
+    {
+      "file": "left_notch.obj",
+      "node": "part__left_notch",
+      "role": "decoration",
+      "control": null,
+      "parent": "dpad_left.obj",
+      "pivot": [
+        0,
+        0,
+        0
+      ],
+      "rotation": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "sourceIndex": 30,
+      "motion": null,
+      "physicalSource": "SteamDeck"
+    },
+    {
+      "file": "touchpad_left.obj",
+      "node": "part__touchpad_left",
+      "role": "touch-surface",
+      "control": "leftpad",
+      "parent": null,
+      "pivot": [
+        -0.21900000000000008,
+        0,
+        0.013
+      ],
+      "rotation": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "sourceIndex": 31,
+      "motion": null,
+      "physicalSource": "SteamDeck"
+    },
+    {
+      "file": "left_well.obj",
+      "node": "part__left_well",
+      "role": "housing",
+      "control": null,
+      "parent": null,
+      "pivot": [
+        -0.18399999999999994,
+        0,
+        -0.293
+      ],
+      "rotation": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "sourceIndex": 32,
+      "motion": null,
+      "physicalSource": "SteamDeck"
+    },
+    {
+      "file": "left_socket.obj",
+      "node": "part__left_socket",
+      "role": "housing",
+      "control": null,
+      "parent": null,
+      "pivot": [
+        -0.18399999999999994,
+        0,
+        -0.293
+      ],
+      "rotation": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "sourceIndex": 33,
+      "motion": null,
+      "physicalSource": "SteamDeck"
+    },
+    {
+      "file": "left_stick.obj",
+      "node": "part__left_stick",
+      "role": "stick-stem",
+      "control": "ls",
+      "parent": null,
+      "pivot": [
+        -0.18399999999999994,
+        -0.045,
+        -0.293
+      ],
+      "rotation": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "sourceIndex": 34,
+      "motion": {
+        "kind": "stick",
+        "axis": "left_stick",
+        "maxTiltDegrees": 16,
+        "clickTravel": 0.006,
+        "frontSign": 1
+      },
+      "physicalSource": "SteamDeck"
+    },
+    {
+      "file": "left_cap.obj",
+      "node": "part__left_cap",
+      "role": "stick-cap",
+      "control": "ls",
+      "parent": "left_stick.obj",
+      "pivot": [
+        0,
+        0.14,
+        0
+      ],
+      "rotation": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "sourceIndex": 35,
+      "motion": null,
+      "physicalSource": "SteamDeck"
+    },
+    {
+      "file": "left_dish.obj",
+      "node": "part__left_dish",
+      "role": "decoration",
+      "control": null,
+      "parent": "left_cap.obj",
+      "pivot": [
+        0,
+        0,
+        0
+      ],
+      "rotation": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "sourceIndex": 36,
+      "motion": null,
+      "physicalSource": "SteamDeck"
+    },
+    {
+      "file": "guide_button.obj",
+      "node": "part__guide_button",
+      "role": "button",
+      "control": "home",
+      "parent": null,
+      "pivot": [
+        -0.14100000000000001,
+        0,
+        0.268
+      ],
+      "rotation": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "sourceIndex": 37,
+      "motion": {
+        "kind": "press",
+        "control": "home",
+        "translation": [
+          0,
+          -0.006,
+          0
+        ]
+      },
+      "physicalSource": "SteamDeck"
+    },
+    {
+      "file": "back_button.obj",
+      "node": "part__back_button",
+      "role": "button",
+      "control": "select",
+      "parent": null,
+      "pivot": [
+        -0.30600000000000005,
+        0,
+        -0.46
+      ],
+      "rotation": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "sourceIndex": 39,
+      "motion": {
+        "kind": "press",
+        "control": "back",
+        "translation": [
+          0,
+          -0.006,
+          0
+        ]
+      },
+      "physicalSource": "SteamDeck"
+    },
+    {
+      "file": "left_menu_legend.obj",
+      "node": "part__left_menu_legend",
+      "role": "decoration",
+      "control": null,
+      "parent": "back_button.obj",
+      "pivot": [
+        0,
+        0,
+        0
+      ],
+      "rotation": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "sourceIndex": 40,
+      "motion": null,
+      "physicalSource": "SteamDeck"
+    },
+    {
+      "file": "left_bumper.obj",
+      "node": "part__left_bumper",
+      "role": "button",
+      "control": "l1",
+      "parent": null,
+      "pivot": [
+        -0.355,
+        -0.057,
+        -0.518
+      ],
+      "rotation": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "sourceIndex": 41,
+      "motion": {
+        "kind": "press",
+        "control": "left_shoulder",
+        "translation": [
+          0,
+          0,
+          0.012
+        ]
+      },
+      "physicalSource": "SteamDeck"
+    },
+    {
+      "file": "left_trigger.obj",
+      "node": "part__left_trigger",
+      "role": "trigger",
+      "control": "l2",
+      "parent": null,
+      "pivot": [
+        -0.385,
+        -0.12,
+        -0.445
+      ],
+      "rotation": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "sourceIndex": 42,
+      "motion": {
+        "kind": "trigger",
+        "control": "left_trigger",
+        "angleXDegrees": -13,
+        "translation": [
+          0,
+          0,
+          0
+        ]
+      },
+      "physicalSource": "SteamDeck"
+    },
+    {
+      "file": "button_l4.obj",
+      "node": "part__button_l4",
+      "role": "paddle",
+      "control": "l4",
+      "parent": null,
+      "pivot": [
+        -0.28500000000000014,
+        -0.223082,
+        0.026
+      ],
+      "rotation": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "sourceIndex": 43,
+      "motion": {
+        "kind": "press",
+        "control": "l4",
+        "translation": [
+          0,
+          0.008,
+          0
+        ]
+      },
+      "physicalSource": "SteamDeck"
+    },
+    {
+      "file": "button_l5.obj",
+      "node": "part__button_l5",
+      "role": "paddle",
+      "control": "l5",
+      "parent": null,
+      "pivot": [
+        -0.28500000000000014,
+        -0.223082,
+        0.255
+      ],
+      "rotation": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "sourceIndex": 44,
+      "motion": {
+        "kind": "press",
+        "control": "l5",
+        "translation": [
+          0,
+          0.008,
+          0
+        ]
+      },
+      "physicalSource": "SteamDeck"
+    },
+    {
+      "file": "touchpad_right.obj",
+      "node": "part__touchpad_right",
+      "role": "touch-surface",
+      "control": "rightpad",
+      "parent": null,
+      "pivot": [
+        0.21900000000000008,
+        0,
+        0.013
+      ],
+      "rotation": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "sourceIndex": 45,
+      "motion": null,
+      "physicalSource": "SteamDeck"
+    },
+    {
+      "file": "right_well.obj",
+      "node": "part__right_well",
+      "role": "housing",
+      "control": null,
+      "parent": null,
+      "pivot": [
+        0.18399999999999994,
+        0,
+        -0.293
+      ],
+      "rotation": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "sourceIndex": 46,
+      "motion": null,
+      "physicalSource": "SteamDeck"
+    },
+    {
+      "file": "right_socket.obj",
+      "node": "part__right_socket",
+      "role": "housing",
+      "control": null,
+      "parent": null,
+      "pivot": [
+        0.18399999999999994,
+        0,
+        -0.293
+      ],
+      "rotation": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "sourceIndex": 47,
+      "motion": null,
+      "physicalSource": "SteamDeck"
+    },
+    {
+      "file": "right_stick.obj",
+      "node": "part__right_stick",
+      "role": "stick-stem",
+      "control": "rs",
+      "parent": null,
+      "pivot": [
+        0.18399999999999994,
+        -0.045,
+        -0.293
+      ],
+      "rotation": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "sourceIndex": 48,
+      "motion": {
+        "kind": "stick",
+        "axis": "right_stick",
+        "maxTiltDegrees": 16,
+        "clickTravel": 0.006,
+        "frontSign": 1
+      },
+      "physicalSource": "SteamDeck"
+    },
+    {
+      "file": "right_cap.obj",
+      "node": "part__right_cap",
+      "role": "stick-cap",
+      "control": "rs",
+      "parent": "right_stick.obj",
+      "pivot": [
+        0,
+        0.14,
+        0
+      ],
+      "rotation": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "sourceIndex": 49,
+      "motion": null,
+      "physicalSource": "SteamDeck"
+    },
+    {
+      "file": "right_dish.obj",
+      "node": "part__right_dish",
+      "role": "decoration",
+      "control": null,
+      "parent": "right_cap.obj",
+      "pivot": [
+        0,
+        0,
+        0
+      ],
+      "rotation": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "sourceIndex": 50,
+      "motion": null,
+      "physicalSource": "SteamDeck"
+    },
+    {
+      "file": "button_misc.obj",
+      "node": "part__button_misc",
+      "role": "button",
+      "control": "quick-access",
+      "parent": null,
+      "pivot": [
+        0.14100000000000001,
+        0,
+        0.268
+      ],
+      "rotation": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "sourceIndex": 51,
+      "motion": {
+        "kind": "press",
+        "control": "quick_access",
+        "translation": [
+          0,
+          -0.006,
+          0
+        ]
+      },
+      "physicalSource": "SteamDeck"
+    },
+    {
+      "file": "right_system_legend.obj",
+      "node": "part__right_system_legend",
+      "role": "decoration",
+      "control": null,
+      "parent": "button_misc.obj",
+      "pivot": [
+        0,
+        0,
+        0
+      ],
+      "rotation": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "sourceIndex": 52,
+      "motion": null,
+      "physicalSource": "SteamDeck"
+    },
+    {
+      "file": "start_button.obj",
+      "node": "part__start_button",
+      "role": "button",
+      "control": "start",
+      "parent": null,
+      "pivot": [
+        0.30600000000000005,
+        0,
+        -0.46
+      ],
+      "rotation": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "sourceIndex": 53,
+      "motion": {
+        "kind": "press",
+        "control": "start",
+        "translation": [
+          0,
+          -0.006,
+          0
+        ]
+      },
+      "physicalSource": "SteamDeck"
+    },
+    {
+      "file": "right_menu_legend.obj",
+      "node": "part__right_menu_legend",
+      "role": "decoration",
+      "control": null,
+      "parent": "start_button.obj",
+      "pivot": [
+        0,
+        0,
+        0
+      ],
+      "rotation": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "sourceIndex": 54,
+      "motion": null,
+      "physicalSource": "SteamDeck"
+    },
+    {
+      "file": "right_bumper.obj",
+      "node": "part__right_bumper",
+      "role": "button",
+      "control": "r1",
+      "parent": null,
+      "pivot": [
+        0.355,
+        -0.057,
+        -0.518
+      ],
+      "rotation": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "sourceIndex": 55,
+      "motion": {
+        "kind": "press",
+        "control": "right_shoulder",
+        "translation": [
+          0,
+          0,
+          0.012
+        ]
+      },
+      "physicalSource": "SteamDeck"
+    },
+    {
+      "file": "right_trigger.obj",
+      "node": "part__right_trigger",
+      "role": "trigger",
+      "control": "r2",
+      "parent": null,
+      "pivot": [
+        0.385,
+        -0.12,
+        -0.445
+      ],
+      "rotation": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "sourceIndex": 56,
+      "motion": {
+        "kind": "trigger",
+        "control": "right_trigger",
+        "angleXDegrees": -13,
+        "translation": [
+          0,
+          0,
+          0
+        ]
+      },
+      "physicalSource": "SteamDeck"
+    },
+    {
+      "file": "button_r4.obj",
+      "node": "part__button_r4",
+      "role": "paddle",
+      "control": "r4",
+      "parent": null,
+      "pivot": [
+        0.28500000000000014,
+        -0.223082,
+        0.026
+      ],
+      "rotation": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "sourceIndex": 57,
+      "motion": {
+        "kind": "press",
+        "control": "r4",
+        "translation": [
+          0,
+          0.008,
+          0
+        ]
+      },
+      "physicalSource": "SteamDeck"
+    },
+    {
+      "file": "button_r5.obj",
+      "node": "part__button_r5",
+      "role": "paddle",
+      "control": "r5",
+      "parent": null,
+      "pivot": [
+        0.28500000000000014,
+        -0.223082,
+        0.255
+      ],
+      "rotation": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "sourceIndex": 58,
+      "motion": {
+        "kind": "press",
+        "control": "r5",
+        "translation": [
+          0,
+          0.008,
+          0
+        ]
+      },
+      "physicalSource": "SteamDeck"
+    },
+    {
+      "file": "seat_l4.obj",
+      "node": "part__seat_l4",
+      "role": "housing",
+      "control": null,
+      "parent": null,
+      "pivot": [
+        -0.28500000000000014,
+        -0.223082,
+        0.026
+      ],
+      "rotation": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "sourceIndex": 59,
+      "motion": null,
+      "physicalSource": "SteamDeck"
+    },
+    {
+      "file": "button_l4_legend.obj",
+      "node": "part__button_l4_legend",
+      "role": "decoration",
+      "control": null,
+      "parent": "button_l4.obj",
+      "pivot": [
+        0,
+        0,
+        0
+      ],
+      "rotation": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "sourceIndex": 60,
+      "motion": null,
+      "physicalSource": "SteamDeck"
+    },
+    {
+      "file": "seat_l5.obj",
+      "node": "part__seat_l5",
+      "role": "housing",
+      "control": null,
+      "parent": null,
+      "pivot": [
+        -0.28500000000000014,
+        -0.223082,
+        0.255
+      ],
+      "rotation": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "sourceIndex": 61,
+      "motion": null,
+      "physicalSource": "SteamDeck"
+    },
+    {
+      "file": "button_l5_legend.obj",
+      "node": "part__button_l5_legend",
+      "role": "decoration",
+      "control": null,
+      "parent": "button_l5.obj",
+      "pivot": [
+        0,
+        0,
+        0
+      ],
+      "rotation": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "sourceIndex": 62,
+      "motion": null,
+      "physicalSource": "SteamDeck"
+    },
+    {
+      "file": "seat_r4.obj",
+      "node": "part__seat_r4",
+      "role": "housing",
+      "control": null,
+      "parent": null,
+      "pivot": [
+        0.28500000000000014,
+        -0.223082,
+        0.026
+      ],
+      "rotation": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "sourceIndex": 63,
+      "motion": null,
+      "physicalSource": "SteamDeck"
+    },
+    {
+      "file": "button_r4_legend.obj",
+      "node": "part__button_r4_legend",
+      "role": "decoration",
+      "control": null,
+      "parent": "button_r4.obj",
+      "pivot": [
+        0,
+        0,
+        0
+      ],
+      "rotation": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "sourceIndex": 64,
+      "motion": null,
+      "physicalSource": "SteamDeck"
+    },
+    {
+      "file": "seat_r5.obj",
+      "node": "part__seat_r5",
+      "role": "housing",
+      "control": null,
+      "parent": null,
+      "pivot": [
+        0.28500000000000014,
+        -0.223082,
+        0.255
+      ],
+      "rotation": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "sourceIndex": 65,
+      "motion": null,
+      "physicalSource": "SteamDeck"
+    },
+    {
+      "file": "button_r5_legend.obj",
+      "node": "part__button_r5_legend",
+      "role": "decoration",
+      "control": null,
+      "parent": "button_r5.obj",
+      "pivot": [
+        0,
+        0,
+        0
+      ],
+      "rotation": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "sourceIndex": 66,
+      "motion": null,
+      "physicalSource": "SteamDeck"
+    },
+    {
+      "file": "guide_legend.obj",
+      "node": "part__guide_legend",
+      "role": "decoration",
+      "control": null,
+      "parent": "guide_button.obj",
+      "pivot": [
+        0,
+        0,
+        0
+      ],
+      "rotation": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "motion": null,
+      "physicalSource": "ExoSnap"
+    }
+  ],
+  "controls": [
+    {
+      "control": "south",
+      "svg": [
+        {
+          "id": "btn-a",
+          "file": "elements/btn-a.svg",
+          "role": "button",
+          "sourceControl": null,
+          "sourceClickControl": null
+        }
+      ],
+      "nodes": [
+        {
+          "id": "part__a_button",
+          "file": "a_button.obj",
+          "role": "button"
+        }
+      ],
+      "has2D": true,
+      "has3D": true
+    },
+    {
+      "control": "east",
+      "svg": [
+        {
+          "id": "btn-b",
+          "file": "elements/btn-b.svg",
+          "role": "button",
+          "sourceControl": null,
+          "sourceClickControl": null
+        }
+      ],
+      "nodes": [
+        {
+          "id": "part__b_button",
+          "file": "b_button.obj",
+          "role": "button"
+        }
+      ],
+      "has2D": true,
+      "has3D": true
+    },
+    {
+      "control": "west",
+      "svg": [
+        {
+          "id": "btn-x",
+          "file": "elements/btn-x.svg",
+          "role": "button",
+          "sourceControl": null,
+          "sourceClickControl": null
+        }
+      ],
+      "nodes": [
+        {
+          "id": "part__x_button",
+          "file": "x_button.obj",
+          "role": "button"
+        }
+      ],
+      "has2D": true,
+      "has3D": true
+    },
+    {
+      "control": "north",
+      "svg": [
+        {
+          "id": "btn-y",
+          "file": "elements/btn-y.svg",
+          "role": "button",
+          "sourceControl": null,
+          "sourceClickControl": null
+        }
+      ],
+      "nodes": [
+        {
+          "id": "part__y_button",
+          "file": "y_button.obj",
+          "role": "button"
+        }
+      ],
+      "has2D": true,
+      "has3D": true
+    },
+    {
+      "control": "dpad_up",
+      "svg": [
+        {
+          "id": "dpad",
+          "file": "elements/dpad.svg",
+          "role": "directional-pad",
+          "sourceControl": null,
+          "sourceClickControl": null
+        }
+      ],
+      "nodes": [
+        {
+          "id": "part__dpad_up",
+          "file": "dpad_up.obj",
+          "role": "button"
+        }
+      ],
+      "has2D": true,
+      "has3D": true
+    },
+    {
+      "control": "dpad_right",
+      "svg": [
+        {
+          "id": "dpad",
+          "file": "elements/dpad.svg",
+          "role": "directional-pad",
+          "sourceControl": null,
+          "sourceClickControl": null
+        }
+      ],
+      "nodes": [
+        {
+          "id": "part__dpad_right",
+          "file": "dpad_right.obj",
+          "role": "button"
+        }
+      ],
+      "has2D": true,
+      "has3D": true
+    },
+    {
+      "control": "dpad_down",
+      "svg": [
+        {
+          "id": "dpad",
+          "file": "elements/dpad.svg",
+          "role": "directional-pad",
+          "sourceControl": null,
+          "sourceClickControl": null
+        }
+      ],
+      "nodes": [
+        {
+          "id": "part__dpad_down",
+          "file": "dpad_down.obj",
+          "role": "button"
+        }
+      ],
+      "has2D": true,
+      "has3D": true
+    },
+    {
+      "control": "dpad_left",
+      "svg": [
+        {
+          "id": "dpad",
+          "file": "elements/dpad.svg",
+          "role": "directional-pad",
+          "sourceControl": null,
+          "sourceClickControl": null
+        }
+      ],
+      "nodes": [
+        {
+          "id": "part__dpad_left",
+          "file": "dpad_left.obj",
+          "role": "button"
+        }
+      ],
+      "has2D": true,
+      "has3D": true
+    },
+    {
+      "control": "left_shoulder",
+      "svg": [
+        {
+          "id": "btn-l1",
+          "file": "elements/btn-l1.svg",
+          "role": "button",
+          "sourceControl": null,
+          "sourceClickControl": null
+        }
+      ],
+      "nodes": [
+        {
+          "id": "part__left_bumper",
+          "file": "left_bumper.obj",
+          "role": "button"
+        }
+      ],
+      "has2D": true,
+      "has3D": true
+    },
+    {
+      "control": "right_shoulder",
+      "svg": [
+        {
+          "id": "btn-r1",
+          "file": "elements/btn-r1.svg",
+          "role": "button",
+          "sourceControl": null,
+          "sourceClickControl": null
+        }
+      ],
+      "nodes": [
+        {
+          "id": "part__right_bumper",
+          "file": "right_bumper.obj",
+          "role": "button"
+        }
+      ],
+      "has2D": true,
+      "has3D": true
+    },
+    {
+      "control": "left_trigger",
+      "svg": [
+        {
+          "id": "trigger-l2",
+          "file": "elements/trigger-l2.svg",
+          "role": "trigger",
+          "sourceControl": null,
+          "sourceClickControl": null
+        }
+      ],
+      "nodes": [
+        {
+          "id": "part__left_trigger",
+          "file": "left_trigger.obj",
+          "role": "trigger"
+        }
+      ],
+      "has2D": true,
+      "has3D": true
+    },
+    {
+      "control": "right_trigger",
+      "svg": [
+        {
+          "id": "trigger-r2",
+          "file": "elements/trigger-r2.svg",
+          "role": "trigger",
+          "sourceControl": null,
+          "sourceClickControl": null
+        }
+      ],
+      "nodes": [
+        {
+          "id": "part__right_trigger",
+          "file": "right_trigger.obj",
+          "role": "trigger"
+        }
+      ],
+      "has2D": true,
+      "has3D": true
+    },
+    {
+      "control": "left_stick",
+      "svg": [
+        {
+          "id": "stick-l-cap",
+          "file": "elements/stick-l-cap.svg",
+          "role": "stick",
+          "sourceControl": null,
+          "sourceClickControl": null
+        }
+      ],
+      "nodes": [
+        {
+          "id": "part__left_stick",
+          "file": "left_stick.obj",
+          "role": "stick-stem"
+        },
+        {
+          "id": "part__left_cap",
+          "file": "left_cap.obj",
+          "role": "stick-cap"
+        }
+      ],
+      "has2D": true,
+      "has3D": true
+    },
+    {
+      "control": "right_stick",
+      "svg": [
+        {
+          "id": "stick-r-cap",
+          "file": "elements/stick-r-cap.svg",
+          "role": "stick",
+          "sourceControl": null,
+          "sourceClickControl": null
+        }
+      ],
+      "nodes": [
+        {
+          "id": "part__right_stick",
+          "file": "right_stick.obj",
+          "role": "stick-stem"
+        },
+        {
+          "id": "part__right_cap",
+          "file": "right_cap.obj",
+          "role": "stick-cap"
+        }
+      ],
+      "has2D": true,
+      "has3D": true
+    },
+    {
+      "control": "left_stick_click",
+      "svg": [
+        {
+          "id": "stick-l-cap",
+          "file": "elements/stick-l-cap.svg",
+          "role": "stick",
+          "sourceControl": null,
+          "sourceClickControl": null
+        }
+      ],
+      "nodes": [
+        {
+          "id": "part__left_cap",
+          "file": "left_cap.obj",
+          "role": "stick-cap"
+        }
+      ],
+      "has2D": true,
+      "has3D": true
+    },
+    {
+      "control": "right_stick_click",
+      "svg": [
+        {
+          "id": "stick-r-cap",
+          "file": "elements/stick-r-cap.svg",
+          "role": "stick",
+          "sourceControl": null,
+          "sourceClickControl": null
+        }
+      ],
+      "nodes": [
+        {
+          "id": "part__right_cap",
+          "file": "right_cap.obj",
+          "role": "stick-cap"
+        }
+      ],
+      "has2D": true,
+      "has3D": true
+    },
+    {
+      "control": "back",
+      "svg": [
+        {
+          "id": "btn-view",
+          "file": "elements/btn-view.svg",
+          "role": "button",
+          "sourceControl": null,
+          "sourceClickControl": null
+        }
+      ],
+      "nodes": [
+        {
+          "id": "part__back_button",
+          "file": "back_button.obj",
+          "role": "button"
+        }
+      ],
+      "has2D": true,
+      "has3D": true
+    },
+    {
+      "control": "start",
+      "svg": [
+        {
+          "id": "btn-menu",
+          "file": "elements/btn-menu.svg",
+          "role": "button",
+          "sourceControl": null,
+          "sourceClickControl": null
+        }
+      ],
+      "nodes": [
+        {
+          "id": "part__start_button",
+          "file": "start_button.obj",
+          "role": "button"
+        }
+      ],
+      "has2D": true,
+      "has3D": true
+    },
+    {
+      "control": "home",
+      "svg": [
+        {
+          "id": "btn-home",
+          "file": "elements/btn-home.svg",
+          "role": "button",
+          "sourceControl": null,
+          "sourceClickControl": null
+        }
+      ],
+      "nodes": [
+        {
+          "id": "part__guide_button",
+          "file": "guide_button.obj",
+          "role": "button"
+        }
+      ],
+      "has2D": true,
+      "has3D": true
+    },
+    {
+      "control": "left_pad",
+      "svg": [
+        {
+          "id": "trackpad-l",
+          "file": "elements/trackpad-l.svg",
+          "role": "touch-surface",
+          "sourceControl": null,
+          "sourceClickControl": null
+        }
+      ],
+      "nodes": [
+        {
+          "id": "part__touchpad_left",
+          "file": "touchpad_left.obj",
+          "role": "touch-surface"
+        }
+      ],
+      "has2D": true,
+      "has3D": true
+    },
+    {
+      "control": "right_pad",
+      "svg": [
+        {
+          "id": "trackpad-r",
+          "file": "elements/trackpad-r.svg",
+          "role": "touch-surface",
+          "sourceControl": null,
+          "sourceClickControl": null
+        }
+      ],
+      "nodes": [
+        {
+          "id": "part__touchpad_right",
+          "file": "touchpad_right.obj",
+          "role": "touch-surface"
+        }
+      ],
+      "has2D": true,
+      "has3D": true
+    },
+    {
+      "control": "l4",
+      "svg": [
+        {
+          "id": "btn-l4",
+          "role": "button",
+          "sourceControl": null,
+          "sourceClickControl": null
+        }
+      ],
+      "nodes": [
+        {
+          "id": "part__button_l4",
+          "file": "button_l4.obj",
+          "role": "paddle"
+        }
+      ],
+      "has2D": true,
+      "has3D": true
+    },
+    {
+      "control": "l5",
+      "svg": [
+        {
+          "id": "btn-l5",
+          "role": "button",
+          "sourceControl": null,
+          "sourceClickControl": null
+        }
+      ],
+      "nodes": [
+        {
+          "id": "part__button_l5",
+          "file": "button_l5.obj",
+          "role": "paddle"
+        }
+      ],
+      "has2D": true,
+      "has3D": true
+    },
+    {
+      "control": "r4",
+      "svg": [
+        {
+          "id": "btn-r4",
+          "role": "button",
+          "sourceControl": null,
+          "sourceClickControl": null
+        }
+      ],
+      "nodes": [
+        {
+          "id": "part__button_r4",
+          "file": "button_r4.obj",
+          "role": "paddle"
+        }
+      ],
+      "has2D": true,
+      "has3D": true
+    },
+    {
+      "control": "r5",
+      "svg": [
+        {
+          "id": "btn-r5",
+          "role": "button",
+          "sourceControl": null,
+          "sourceClickControl": null
+        }
+      ],
+      "nodes": [
+        {
+          "id": "part__button_r5",
+          "file": "button_r5.obj",
+          "role": "paddle"
+        }
+      ],
+      "has2D": true,
+      "has3D": true
+    },
+    {
+      "control": "quick_access",
+      "svg": [
+        {
+          "id": "btn-quick-access",
+          "file": "elements/btn-quick-access.svg",
+          "role": "button",
+          "sourceControl": null,
+          "sourceClickControl": null
+        }
+      ],
+      "nodes": [
+        {
+          "id": "part__button_misc",
+          "file": "button_misc.obj",
+          "role": "button"
+        }
+      ],
+      "has2D": true,
+      "has3D": true
+    }
+  ],
+  "motionPolicy": "Source pivots and original mechanics; analog control amounts 0..1; sticks X/Y -1..1",
+  "materials": {
+    "sourceColors": false,
+    "markings": "geometry parented to movable controls",
+    "ghost": "runtime material shader, not baked into GLB"
+  },
+  "nativeQtValidated": false
+}

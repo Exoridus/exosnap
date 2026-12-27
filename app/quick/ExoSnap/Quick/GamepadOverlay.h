@@ -147,6 +147,7 @@ class GamepadOverlay final : public QObject, public engine::SpriteSourceProvider
     std::shared_ptr<const engine::SpriteLayerSnapshot> cached_;
     std::shared_ptr<const engine::SpriteLayerSnapshot> last_notified_;
     gamepad::GamepadState cached_state_;
+    uint8_t cached_player_lights_ = 0;
     uint64_t revision_ = 0;
     uint64_t cached_revision_ = 0;
     int automatic_layout_ = 2;

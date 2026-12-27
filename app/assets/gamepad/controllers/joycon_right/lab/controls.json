@@ -224,20 +224,15 @@
     },
     {
       "control": "sl",
-      "svg": [],
-      "nodes": [
+      "svg": [
         {
-          "id": "part__paddle2",
-          "file": "paddle2.obj",
-          "role": "paddle"
+          "id": "btn-sl",
+          "file": "elements/btn-sl.svg",
+          "role": "button",
+          "sourceControl": null,
+          "sourceClickControl": null
         }
       ],
-      "has2D": false,
-      "has3D": true
-    },
-    {
-      "control": "sr",
-      "svg": [],
       "nodes": [
         {
           "id": "part__paddle4",
@@ -245,7 +240,28 @@
           "role": "paddle"
         }
       ],
-      "has2D": false,
+      "has2D": true,
+      "has3D": true
+    },
+    {
+      "control": "sr",
+      "svg": [
+        {
+          "id": "btn-sr",
+          "file": "elements/btn-sr.svg",
+          "role": "button",
+          "sourceControl": null,
+          "sourceClickControl": null
+        }
+      ],
+      "nodes": [
+        {
+          "id": "part__paddle2",
+          "file": "paddle2.obj",
+          "role": "paddle"
+        }
+      ],
+      "has2D": true,
       "has3D": true
     }
   ]
