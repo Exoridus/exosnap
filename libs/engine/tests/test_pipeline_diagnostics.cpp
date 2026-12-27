@@ -873,7 +873,7 @@ TEST(PipelineDiagnostics, Mp4SplitAndReorderAreUnavailable) {
     EXPECT_LT(s.split.seconds_until_auto_split, 0.0);
 }
 
-TEST(PipelineDiagnostics, WriteFailureMarksCriticalWithoutThrowing) {
+TEST(PipelineDiagnostics, MuxFailureMarksCriticalWithoutBlamingDisk) {
     PipelineDiagnosticsAggregator agg;
     agg.Reset(1, MakeConfig());
     auto stats = MakeStats();
@@ -883,7 +883,7 @@ TEST(PipelineDiagnostics, WriteFailureMarksCriticalWithoutThrowing) {
     EXPECT_NO_THROW(agg.OnMuxFailure());
     const auto s = agg.BuildSnapshot(At(200), stats, DiagnosticsLifecycle::Recording, 2.2);
     EXPECT_EQ(s.mux.failures, 1u);
-    EXPECT_EQ(s.disk.write_failures, 1u);
+    EXPECT_EQ(s.disk.write_failures, 0u);
     EXPECT_EQ(s.health, PipelineHealth::Critical);
 }
 

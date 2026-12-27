@@ -142,6 +142,7 @@ struct OutputIoTimings {
     double crt_flush_ms = 0;
     double durability_flush_ms = 0;
     uint64_t durability_failures = 0;
+    bool write_failed = false;
 };
 
 struct MatroskaStreamConfig {

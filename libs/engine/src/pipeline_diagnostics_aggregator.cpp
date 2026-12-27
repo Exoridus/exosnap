@@ -745,6 +745,11 @@ void PipelineDiagnosticsAggregator::OnMuxFailure() noexcept {
     ++mux_failures_;
 }
 
+void PipelineDiagnosticsAggregator::OnDiskWriteFailure() noexcept {
+    std::lock_guard lk(mutex_);
+    ++finalized_io_.write_failures;
+}
+
 void PipelineDiagnosticsAggregator::OnReorderWindow(uint32_t packets, uint32_t peak_packets, uint64_t bytes,
                                                     uint64_t peak_bytes) noexcept {
     std::lock_guard lk(mutex_);
@@ -1074,7 +1079,6 @@ RecordingDiagnosticsSnapshot PipelineDiagnosticsAggregator::BuildSnapshot(time_p
     disk.average_write_ms = wl.average;
     disk.peak_write_ms = wl.peak;
     disk.output_target = cfg_.output_target;
-    disk.write_failures = mux_failures_;
     disk.latency_availability = wl.count > 0 ? MetricAvailability::Available : MetricAvailability::Unavailable;
 
     s.preview_tap = preview_tap_;
