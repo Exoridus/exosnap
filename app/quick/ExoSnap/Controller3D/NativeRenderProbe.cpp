@@ -430,8 +430,7 @@ int main(int argc, char** argv) {
             Require(rig != nullptr, QStringLiteral("Controller rig was not found."));
             std::unique_ptr<QObject> marker(
                 probe.createWithInitialProperties({{QStringLiteral("parent"), QVariant::fromValue(rig)},
-                                                   {QStringLiteral("controller"), QVariant::fromValue(&state)},
-                                                   {QStringLiteral("ghost"), ghost}}));
+                                                   {QStringLiteral("controller"), QVariant::fromValue(&state)}}));
             Require(marker != nullptr, probe.errorString());
             Require(target.Render(error), error);
             const QImage occluded = Capture(device.get(), context.get(), target.Texture());

@@ -178,9 +178,12 @@ add_test(NAME controller3d.native.render COMMAND exosnap_controller3d_native
     --warp --output "${CMAKE_CURRENT_BINARY_DIR}/native-evidence")
 add_test(NAME controller3d.native.deck COMMAND exosnap_controller3d_native
     --warp --controller-pack steam_deck_full --output "${CMAKE_CURRENT_BINARY_DIR}/native-deck-evidence")
-set_tests_properties(controller3d.native.render controller3d.native.deck PROPERTIES
+add_test(NAME controller3d.native.pair COMMAND exosnap_controller3d_native
+    --warp --controller-pack joycon_pair --output "${CMAKE_CURRENT_BINARY_DIR}/native-pair-evidence")
+set_tests_properties(controller3d.native.render controller3d.native.deck controller3d.native.pair PROPERTIES
     ENVIRONMENT "QT_QPA_PLATFORM=windows;QT_QUICK_BACKEND=rhi;QSG_RHI_BACKEND=d3d11;QSG_RENDER_LOOP=basic;QT_FORCE_STDERR_LOGGING=1"
     TIMEOUT 90
     EXOSNAP_BUILD_TARGET exosnap_controller3d_native)
 exosnap_set_test_phase(controller3d.native.render gpu)
 exosnap_set_test_phase(controller3d.native.deck gpu)
+exosnap_set_test_phase(controller3d.native.pair gpu)

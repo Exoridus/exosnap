@@ -155,8 +155,7 @@ int main(int argc, char** argv) {
         depth_component.loadUrl(QUrl(QStringLiteral("qrc:/qt/qml/ExoSnap/Controller3DPilot/ControllerDepthProbe.qml")));
         depth_probe.reset(depth_component.createWithInitialProperties(
             {{QStringLiteral("parent"), QVariant::fromValue(window->findChild<QObject*>("controllerRig"))},
-             {QStringLiteral("controller"), QVariant::fromValue(&state)},
-             {QStringLiteral("ghost"), scenario.startsWith("ghost")}}));
+             {QStringLiteral("controller"), QVariant::fromValue(&state)}}));
         if (!depth_probe)
             return 2;
     }
