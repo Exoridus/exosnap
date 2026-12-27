@@ -128,6 +128,7 @@ DiagnosticChecklist RecommendationEngine::Generate() const {
             "settings/video/frame-rate", QCoreApplication::translate("Diagnostics", "Review frame rate").toStdString(),
             FixAction::Safety::Assisted, true,
             QCoreApplication::translate("Diagnostics", "Open the output frame-rate control.").toStdString()};
+        checklist.has_notice = true;
         checklist.results.push_back(std::move(impact));
     }
     checkRefreshRateMismatch(checklist);

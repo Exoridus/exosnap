@@ -262,11 +262,23 @@ void MuxThread::Run() {
     }
 
     bool write_error = false;
-    bool any_segment_opened = false;
     uint64_t finalized_output_bytes = 0;
     // Live-diagnostics baselines for per-segment write deltas (reset on each open).
     uint64_t diag_prev_bytes = 0;
     uint64_t diag_prev_flush = 0;
+    const auto release_writer = [&] {
+        if (seg.writer->io_timings().write_failed)
+            m_state.diagnostics.OnDiskWriteFailure();
+        seg.writer.reset();
+    };
+    const auto fail_writer = [&] {
+        // Finalize also returns false after a failed Push. Report the first failure before callbacks run.
+        if (!write_error) {
+            write_error = true;
+            m_state.diagnostics.OnMuxFailure();
+            m_state.RecordFailure(E_FAIL, ErrorPhase::Mux, "Matroska stream write failed");
+        }
+    };
     const auto open_segment = [&](uint32_t index, uint64_t epoch_session_pts_ns, bool epoch_set) -> bool {
         const SegmentPathResult path_result = DeriveSegmentPath(base_output_path, index);
         if (!path_result.success) {
@@ -362,12 +374,12 @@ void MuxThread::Run() {
         cfg.path_pre_reserved = index == 0 && m_state.config.output_path_pre_reserved;
         if (!seg.writer->Open(cfg)) {
             const std::string err = seg.writer->error();
-            seg.writer.reset();
+            m_state.diagnostics.OnMuxFailure();
+            release_writer();
             m_state.RecordFailure(HRESULT_FROM_WIN32(ERROR_OPEN_FAILED), ErrorPhase::Mux,
                                   "Matroska stream writer open failed (segment " + std::to_string(index) + "): " + err);
             return false;
         }
-        any_segment_opened = true;
         media_index->RegisterDescriptor(seg.writer->media_descriptor());
         m_state.diagnostics.OnSegmentOpened(index);
         diag_prev_bytes = 0;
@@ -406,7 +418,7 @@ void MuxThread::Run() {
                                                {"finalize_ms", std::to_string(finalize_ms)}};
         logging::log(logging::LogLevel::Info, "mux_thread", "output I/O timing",
                      std::span<const logging::LogField>(io_fields, std::size(io_fields)));
-        seg.writer.reset();
+        release_writer();
         m_state.diagnostics.OnSegmentFinalized(finalize_ms, ok);
 
         // Query the real on-disk size regardless of `ok`: a failed Finalize()
@@ -435,8 +447,7 @@ void MuxThread::Run() {
         info.seal = seal;
 
         if (!ok) {
-            write_error = true;
-            m_state.diagnostics.OnMuxFailure();
+            fail_writer();
             // Deliberately NOT deleting seg.path here. RecordingCoordinator
             // keeps this segment's recovery-manifest entry precisely because
             // the engine failed (see RecordingCoordinator::FinishRecording,
@@ -610,8 +621,7 @@ void MuxThread::Run() {
         mp.is_key = true;
         mp.bytes = std::move(payload.bytes);
         if (!seg.writer->Push(std::move(mp))) {
-            write_error = true;
-            m_state.diagnostics.OnMuxFailure();
+            fail_writer();
             return;
         }
         // CodecDelay offsets the stored block timestamp. Compare the session PTS heard after it is subtracted.
@@ -682,8 +692,7 @@ void MuxThread::Run() {
             mp.bytes = std::move(payload.bytes);
         }
         if (!seg.writer->Push(std::move(mp))) {
-            write_error = true;
-            m_state.diagnostics.OnMuxFailure();
+            fail_writer();
             return;
         }
         audio_hold.AdvanceVideo(payload.pts_ns);
@@ -813,8 +822,7 @@ void MuxThread::Run() {
                 preroll.is_key = true;
                 preroll.bytes = packet.bytes;
                 if (!seg.writer->Push(std::move(preroll))) {
-                    write_error = true;
-                    m_state.diagnostics.OnMuxFailure();
+                    fail_writer();
                     return;
                 }
             }
@@ -1049,12 +1057,6 @@ void MuxThread::Run() {
 
     // --- Step 3: Finalize the final segment ---
     report_completed(finalize_segment(/*session_end=*/true));
-
-    if (write_error || !any_segment_opened) {
-        if (!m_state.HasFailure()) {
-            m_state.RecordFailure(E_FAIL, ErrorPhase::Mux, "Matroska stream write failed");
-        }
-    }
 
     {
         std::lock_guard lk(m_state.stats_mutex);
