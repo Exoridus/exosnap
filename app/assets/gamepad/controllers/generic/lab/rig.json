@@ -1,21 +1,19 @@
 {
   "schemaVersion": 1,
   "id": "generic",
-  "modelId": "GenericPro",
-  "sourceModelId": "XboxOneClean",
+  "modelId": "GenericOriginal",
+  "sourceModelId": "GenericOriginal",
   "rootNode": "controller__generic",
-  "sourceUnits": "native OBJ normalized to 4.05 maximum extent",
+  "sourceUnits": "millimetres * 0.012563, node scale 2.0, normalized to 4.05 maximum extent",
   "geometry": {
-    "sourceTriangles": 7078,
-    "glbTriangles": 7078,
-    "sourceVertexReferences": 21234,
-    "uniqueVertices": 4545,
-    "indexSavings": 16689,
-    "originalParts": 25,
-    "glbNodeCount": 76,
-    "glbGeometryMeshes": 25,
-    "glbBytes": 217164,
-    "geometryBytes": 187908
+    "sourceTriangles": 35888,
+    "glbTriangles": 35888,
+    "uniqueVertices": 29428,
+    "originalParts": 27,
+    "glbNodeCount": 68,
+    "glbGeometryMeshes": 39,
+    "glbBytes": 955208,
+    "geometryBytes": 921608
   },
   "parts": [
     {
@@ -25,9 +23,9 @@
       "control": null,
       "parent": null,
       "pivot": [
-        0,
-        0,
-        0
+        0.0,
+        0.0,
+        0.0
       ],
       "rotation": [
         0,
@@ -37,7 +35,7 @@
       ],
       "sourceIndex": 0,
       "motion": null,
-      "physicalSource": "XboxOneClean"
+      "physicalSource": "ExoSnap original geometry"
     },
     {
       "file": "bottom_shell.obj",
@@ -46,9 +44,9 @@
       "control": null,
       "parent": null,
       "pivot": [
-        0,
-        0,
-        0
+        0.0,
+        0.0,
+        0.0
       ],
       "rotation": [
         0,
@@ -58,7 +56,7 @@
       ],
       "sourceIndex": 1,
       "motion": null,
-      "physicalSource": "XboxOneClean"
+      "physicalSource": "ExoSnap original geometry"
     },
     {
       "file": "extra.obj",
@@ -67,9 +65,9 @@
       "control": null,
       "parent": null,
       "pivot": [
-        0,
-        0,
-        0
+        0.0,
+        0.0,
+        0.0
       ],
       "rotation": [
         0,
@@ -79,18 +77,18 @@
       ],
       "sourceIndex": 2,
       "motion": null,
-      "physicalSource": "XboxOneClean"
+      "physicalSource": "ExoSnap original geometry"
     },
     {
-      "file": "left_trigger.obj",
-      "node": "part__left_trigger",
-      "role": "trigger",
-      "control": "l2",
+      "file": "left_well.obj",
+      "node": "part__left_well",
+      "role": "housing",
+      "control": null,
       "parent": null,
       "pivot": [
-        -0.59,
-        0.08,
-        -0.52
+        0.0,
+        0.0,
+        0.0
       ],
       "rotation": [
         0,
@@ -99,28 +97,19 @@
         1
       ],
       "sourceIndex": 3,
-      "motion": {
-        "kind": "trigger",
-        "control": "left_trigger",
-        "angleXDegrees": -10.886198107485642,
-        "translation": [
-          0,
-          0,
-          0
-        ]
-      },
-      "physicalSource": "XboxOneClean"
+      "motion": null,
+      "physicalSource": "ExoSnap original geometry"
     },
     {
-      "file": "right_trigger.obj",
-      "node": "part__right_trigger",
-      "role": "trigger",
-      "control": "r2",
+      "file": "right_well.obj",
+      "node": "part__right_well",
+      "role": "housing",
+      "control": null,
       "parent": null,
       "pivot": [
-        0.59,
-        0.08,
-        -0.52
+        0.0,
+        0.0,
+        0.0
       ],
       "rotation": [
         0,
@@ -129,28 +118,19 @@
         1
       ],
       "sourceIndex": 4,
-      "motion": {
-        "kind": "trigger",
-        "control": "right_trigger",
-        "angleXDegrees": -10.886198107485642,
-        "translation": [
-          0,
-          0,
-          0
-        ]
-      },
-      "physicalSource": "XboxOneClean"
+      "motion": null,
+      "physicalSource": "ExoSnap original geometry"
     },
     {
-      "file": "left_stick.obj",
-      "node": "part__left_stick",
-      "role": "stick-stem",
-      "control": "ls",
-      "parent": "left_ring.obj",
+      "file": "left_trigger.obj",
+      "node": "part__left_trigger",
+      "role": "trigger",
+      "control": "l2",
+      "parent": null,
       "pivot": [
-        0,
-        0,
-        0
+        -0.590446,
+        -0.113064,
+        -0.427131
       ],
       "rotation": [
         0,
@@ -159,19 +139,28 @@
         1
       ],
       "sourceIndex": 5,
-      "motion": null,
-      "physicalSource": "XboxOneClean"
+      "motion": {
+        "kind": "trigger",
+        "control": "left_trigger",
+        "angleXDegrees": -11,
+        "translation": [
+          0,
+          0,
+          0
+        ]
+      },
+      "physicalSource": "ExoSnap original geometry"
     },
     {
-      "file": "right_stick.obj",
-      "node": "part__right_stick",
-      "role": "stick-stem",
-      "control": "rs",
-      "parent": "right_ring.obj",
+      "file": "left_bumper.obj",
+      "node": "part__left_bumper",
+      "role": "button",
+      "control": "l1",
+      "parent": null,
       "pivot": [
-        0,
-        0,
-        0
+        -0.603008,
+        0.0,
+        -0.502507
       ],
       "rotation": [
         0,
@@ -180,8 +169,16 @@
         1
       ],
       "sourceIndex": 6,
-      "motion": null,
-      "physicalSource": "XboxOneClean"
+      "motion": {
+        "kind": "press",
+        "control": "left_shoulder",
+        "translation": [
+          0.0,
+          -0.001508,
+          0.010678
+        ]
+      },
+      "physicalSource": "ExoSnap original geometry"
     },
     {
       "file": "left_ring.obj",
@@ -190,9 +187,9 @@
       "control": "ls",
       "parent": null,
       "pivot": [
-        -0.53,
-        0.21,
-        -0.26
+        -0.341705,
+        -0.010168,
+        0.144471
       ],
       "rotation": [
         0,
@@ -205,21 +202,21 @@
         "kind": "stick",
         "axis": "left_stick",
         "maxTiltDegrees": 16,
-        "clickTravel": 0.008,
+        "clickTravel": 0.007538,
         "frontSign": 1
       },
-      "physicalSource": "XboxOneClean"
+      "physicalSource": "ExoSnap original geometry"
     },
     {
-      "file": "right_ring.obj",
-      "node": "part__right_ring",
-      "role": "stick-pivot",
-      "control": "rs",
-      "parent": null,
+      "file": "left_stick.obj",
+      "node": "part__left_stick",
+      "role": "stick-stem",
+      "control": "ls",
+      "parent": "left_ring.obj",
       "pivot": [
-        0.27,
-        0.21,
-        0.05
+        0.0,
+        0.0,
+        0.0
       ],
       "rotation": [
         0,
@@ -228,25 +225,19 @@
         1
       ],
       "sourceIndex": 8,
-      "motion": {
-        "kind": "stick",
-        "axis": "right_stick",
-        "maxTiltDegrees": 16,
-        "clickTravel": 0.008,
-        "frontSign": 1
-      },
-      "physicalSource": "XboxOneClean"
+      "motion": null,
+      "physicalSource": "ExoSnap original geometry"
     },
     {
-      "file": "a_button.obj",
-      "node": "part__a_button",
-      "role": "button",
-      "control": "b1",
-      "parent": null,
+      "file": "left_cap.obj",
+      "node": "part__left_cap",
+      "role": "stick-cap",
+      "control": "ls",
+      "parent": "left_ring.obj",
       "pivot": [
-        0,
-        0,
-        0
+        0.0,
+        0.0,
+        0.0
       ],
       "rotation": [
         0,
@@ -255,27 +246,19 @@
         1
       ],
       "sourceIndex": 9,
-      "motion": {
-        "kind": "press",
-        "control": "south",
-        "translation": [
-          0,
-          -0.008,
-          0
-        ]
-      },
-      "physicalSource": "XboxOneClean"
+      "motion": null,
+      "physicalSource": "ExoSnap original geometry"
     },
     {
-      "file": "b_button.obj",
-      "node": "part__b_button",
-      "role": "button",
-      "control": "b2",
+      "file": "right_trigger.obj",
+      "node": "part__right_trigger",
+      "role": "trigger",
+      "control": "r2",
       "parent": null,
       "pivot": [
-        0,
-        0,
-        0
+        0.590446,
+        -0.113064,
+        -0.427131
       ],
       "rotation": [
         0,
@@ -285,26 +268,27 @@
       ],
       "sourceIndex": 10,
       "motion": {
-        "kind": "press",
-        "control": "east",
+        "kind": "trigger",
+        "control": "right_trigger",
+        "angleXDegrees": -11,
         "translation": [
           0,
-          -0.008,
+          0,
           0
         ]
       },
-      "physicalSource": "XboxOneClean"
+      "physicalSource": "ExoSnap original geometry"
     },
     {
-      "file": "x_button.obj",
-      "node": "part__x_button",
+      "file": "right_bumper.obj",
+      "node": "part__right_bumper",
       "role": "button",
-      "control": "b3",
+      "control": "r1",
       "parent": null,
       "pivot": [
-        0,
-        0,
-        0
+        0.603008,
+        0.0,
+        -0.502507
       ],
       "rotation": [
         0,
@@ -315,25 +299,25 @@
       "sourceIndex": 11,
       "motion": {
         "kind": "press",
-        "control": "west",
+        "control": "right_shoulder",
         "translation": [
-          0,
-          -0.008,
-          0
+          0.0,
+          -0.001508,
+          0.010678
         ]
       },
-      "physicalSource": "XboxOneClean"
+      "physicalSource": "ExoSnap original geometry"
     },
     {
-      "file": "y_button.obj",
-      "node": "part__y_button",
-      "role": "button",
-      "control": "b4",
+      "file": "right_ring.obj",
+      "node": "part__right_ring",
+      "role": "stick-pivot",
+      "control": "rs",
       "parent": null,
       "pivot": [
-        0,
-        0,
-        0
+        0.341705,
+        -0.010168,
+        0.144471
       ],
       "rotation": [
         0,
@@ -343,26 +327,24 @@
       ],
       "sourceIndex": 12,
       "motion": {
-        "kind": "press",
-        "control": "north",
-        "translation": [
-          0,
-          -0.008,
-          0
-        ]
+        "kind": "stick",
+        "axis": "right_stick",
+        "maxTiltDegrees": 16,
+        "clickTravel": 0.007538,
+        "frontSign": 1
       },
-      "physicalSource": "XboxOneClean"
+      "physicalSource": "ExoSnap original geometry"
     },
     {
-      "file": "back_button.obj",
-      "node": "part__back_button",
-      "role": "button",
-      "control": "select",
-      "parent": null,
+      "file": "right_stick.obj",
+      "node": "part__right_stick",
+      "role": "stick-stem",
+      "control": "rs",
+      "parent": "right_ring.obj",
       "pivot": [
-        0,
-        0,
-        0
+        0.0,
+        0.0,
+        0.0
       ],
       "rotation": [
         0,
@@ -371,27 +353,19 @@
         1
       ],
       "sourceIndex": 13,
-      "motion": {
-        "kind": "press",
-        "control": "back",
-        "translation": [
-          0,
-          -0.003,
-          0
-        ]
-      },
-      "physicalSource": "XboxOneClean"
+      "motion": null,
+      "physicalSource": "ExoSnap original geometry"
     },
     {
-      "file": "guide_button.obj",
-      "node": "part__guide_button",
-      "role": "button",
-      "control": "home",
-      "parent": null,
+      "file": "right_cap.obj",
+      "node": "part__right_cap",
+      "role": "stick-cap",
+      "control": "rs",
+      "parent": "right_ring.obj",
       "pivot": [
-        0,
-        0,
-        0
+        0.0,
+        0.0,
+        0.0
       ],
       "rotation": [
         0,
@@ -400,27 +374,19 @@
         1
       ],
       "sourceIndex": 14,
-      "motion": {
-        "kind": "press",
-        "control": "home",
-        "translation": [
-          0,
-          -0.008,
-          0
-        ]
-      },
-      "physicalSource": "XboxOneClean"
+      "motion": null,
+      "physicalSource": "ExoSnap original geometry"
     },
     {
-      "file": "start_button.obj",
-      "node": "part__start_button",
+      "file": "a_button.obj",
+      "node": "part__a_button",
       "role": "button",
-      "control": "start",
+      "control": "b1",
       "parent": null,
       "pivot": [
-        0,
-        0,
-        0
+        0.653166,
+        0.149776,
+        0.005051
       ],
       "rotation": [
         0,
@@ -431,25 +397,25 @@
       "sourceIndex": 15,
       "motion": {
         "kind": "press",
-        "control": "start",
+        "control": "south",
         "translation": [
-          0,
-          -0.003,
-          0
+          -0.000247,
+          -0.016329,
+          7.3e-05
         ]
       },
-      "physicalSource": "XboxOneClean"
+      "physicalSource": "ExoSnap original geometry"
     },
     {
-      "file": "left_cap.obj",
-      "node": "part__left_cap",
-      "role": "stick-cap",
-      "control": "ls",
-      "parent": "left_ring.obj",
+      "file": "b_button.obj",
+      "node": "part__b_button",
+      "role": "button",
+      "control": "b2",
+      "parent": null,
       "pivot": [
-        0,
-        0,
-        0
+        0.790159,
+        0.152074,
+        -0.131893
       ],
       "rotation": [
         0,
@@ -458,19 +424,27 @@
         1
       ],
       "sourceIndex": 16,
-      "motion": null,
-      "physicalSource": "XboxOneClean"
+      "motion": {
+        "kind": "press",
+        "control": "east",
+        "translation": [
+          -0.000247,
+          -0.016329,
+          7.3e-05
+        ]
+      },
+      "physicalSource": "ExoSnap original geometry"
     },
     {
-      "file": "right_cap.obj",
-      "node": "part__right_cap",
-      "role": "stick-cap",
-      "control": "rs",
-      "parent": "right_ring.obj",
+      "file": "x_button.obj",
+      "node": "part__x_button",
+      "role": "button",
+      "control": "b3",
+      "parent": null,
       "pivot": [
-        0,
-        0,
-        0
+        0.516323,
+        0.156177,
+        -0.131912
       ],
       "rotation": [
         0,
@@ -479,19 +453,27 @@
         1
       ],
       "sourceIndex": 17,
-      "motion": null,
-      "physicalSource": "XboxOneClean"
+      "motion": {
+        "kind": "press",
+        "control": "west",
+        "translation": [
+          -0.000247,
+          -0.016329,
+          7.3e-05
+        ]
+      },
+      "physicalSource": "ExoSnap original geometry"
     },
     {
-      "file": "left_bumper.obj",
-      "node": "part__left_bumper",
+      "file": "y_button.obj",
+      "node": "part__y_button",
       "role": "button",
-      "control": "l1",
+      "control": "b4",
       "parent": null,
       "pivot": [
-        -0.48,
-        0.16,
-        -0.61
+        0.653167,
+        0.148631,
+        -0.268812
       ],
       "rotation": [
         0,
@@ -502,25 +484,25 @@
       "sourceIndex": 18,
       "motion": {
         "kind": "press",
-        "control": "left_shoulder",
+        "control": "north",
         "translation": [
-          0,
-          -0.008,
-          0.003
+          -0.000247,
+          -0.016329,
+          7.3e-05
         ]
       },
-      "physicalSource": "XboxOneClean"
+      "physicalSource": "ExoSnap original geometry"
     },
     {
-      "file": "right_bumper.obj",
-      "node": "part__right_bumper",
+      "file": "dpad_up.obj",
+      "node": "part__dpad_up",
       "role": "button",
-      "control": "r1",
+      "control": "up",
       "parent": null,
       "pivot": [
-        0.48,
-        0.16,
-        -0.61
+        -0.653259,
+        0.155311,
+        -0.131908
       ],
       "rotation": [
         0,
@@ -531,25 +513,25 @@
       "sourceIndex": 19,
       "motion": {
         "kind": "press",
-        "control": "right_shoulder",
+        "control": "dpad_up",
         "translation": [
-          0,
-          -0.008,
-          0.003
+          0.000133,
+          -0.008793,
+          3.9e-05
         ]
       },
-      "physicalSource": "XboxOneClean"
+      "physicalSource": "ExoSnap original geometry"
     },
     {
-      "file": "dpad_up.obj",
-      "node": "part__dpad_up",
+      "file": "dpad_down.obj",
+      "node": "part__dpad_down",
       "role": "button",
-      "control": "up",
+      "control": "down",
       "parent": null,
       "pivot": [
-        0,
-        0,
-        0
+        -0.653259,
+        0.155311,
+        -0.131908
       ],
       "rotation": [
         0,
@@ -560,25 +542,25 @@
       "sourceIndex": 20,
       "motion": {
         "kind": "press",
-        "control": "dpad_up",
+        "control": "dpad_down",
         "translation": [
-          0,
-          -0.008,
-          0
+          0.000133,
+          -0.008793,
+          3.9e-05
         ]
       },
-      "physicalSource": "XboxOneClean"
+      "physicalSource": "ExoSnap original geometry"
     },
     {
-      "file": "dpad_down.obj",
-      "node": "part__dpad_down",
+      "file": "dpad_left.obj",
+      "node": "part__dpad_left",
       "role": "button",
-      "control": "down",
+      "control": "left",
       "parent": null,
       "pivot": [
-        0,
-        0,
-        0
+        -0.653259,
+        0.155311,
+        -0.131908
       ],
       "rotation": [
         0,
@@ -589,25 +571,25 @@
       "sourceIndex": 21,
       "motion": {
         "kind": "press",
-        "control": "dpad_down",
+        "control": "dpad_left",
         "translation": [
-          0,
-          -0.008,
-          0
+          0.000133,
+          -0.008793,
+          3.9e-05
         ]
       },
-      "physicalSource": "XboxOneClean"
+      "physicalSource": "ExoSnap original geometry"
     },
     {
-      "file": "dpad_left.obj",
-      "node": "part__dpad_left",
+      "file": "dpad_right.obj",
+      "node": "part__dpad_right",
       "role": "button",
-      "control": "left",
+      "control": "right",
       "parent": null,
       "pivot": [
-        0,
-        0,
-        0
+        -0.653259,
+        0.155311,
+        -0.131908
       ],
       "rotation": [
         0,
@@ -618,25 +600,25 @@
       "sourceIndex": 22,
       "motion": {
         "kind": "press",
-        "control": "dpad_left",
+        "control": "dpad_right",
         "translation": [
-          0,
-          -0.008,
-          0
+          0.000133,
+          -0.008793,
+          3.9e-05
         ]
       },
-      "physicalSource": "XboxOneClean"
+      "physicalSource": "ExoSnap original geometry"
     },
     {
-      "file": "dpad_right.obj",
-      "node": "part__dpad_right",
+      "file": "back_button.obj",
+      "node": "part__back_button",
       "role": "button",
-      "control": "right",
+      "control": "select",
       "parent": null,
       "pivot": [
-        0,
-        0,
-        0
+        -0.233666,
+        0.156121,
+        -0.276379
       ],
       "rotation": [
         0,
@@ -647,14 +629,72 @@
       "sourceIndex": 23,
       "motion": {
         "kind": "press",
-        "control": "dpad_right",
+        "control": "back",
         "translation": [
-          0,
-          -0.008,
-          0
+          5e-06,
+          -0.005653,
+          4.4e-05
         ]
       },
-      "physicalSource": "XboxOneClean"
+      "physicalSource": "ExoSnap original geometry"
+    },
+    {
+      "file": "start_button.obj",
+      "node": "part__start_button",
+      "role": "button",
+      "control": "start",
+      "parent": null,
+      "pivot": [
+        0.233666,
+        0.156121,
+        -0.276379
+      ],
+      "rotation": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "sourceIndex": 24,
+      "motion": {
+        "kind": "press",
+        "control": "start",
+        "translation": [
+          -5e-06,
+          -0.005653,
+          4.4e-05
+        ]
+      },
+      "physicalSource": "ExoSnap original geometry"
+    },
+    {
+      "file": "guide_button.obj",
+      "node": "part__guide_button",
+      "role": "button",
+      "control": "home",
+      "parent": null,
+      "pivot": [
+        0.0,
+        0.156461,
+        -0.232409
+      ],
+      "rotation": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "sourceIndex": 25,
+      "motion": {
+        "kind": "press",
+        "control": "home",
+        "translation": [
+          -0.0,
+          -0.006281,
+          3.1e-05
+        ]
+      },
+      "physicalSource": "ExoSnap original geometry"
     },
     {
       "file": "generic_share_button.obj",
@@ -663,9 +703,9 @@
       "control": "share",
       "parent": null,
       "pivot": [
-        0,
-        0,
-        0
+        0.0,
+        0.155584,
+        -0.002513
       ],
       "rotation": [
         0,
@@ -673,17 +713,17 @@
         0,
         1
       ],
-      "sourceIndex": -1,
+      "sourceIndex": 26,
       "motion": {
         "kind": "press",
         "control": "share",
         "translation": [
-          0,
-          -0.008,
-          0
+          -0.0,
+          -0.005652,
+          -0.000106
         ]
       },
-      "physicalSource": "XboxOneClean/back_button.obj"
+      "physicalSource": "ExoSnap original geometry"
     }
   ],
   "controls": [
@@ -952,14 +992,14 @@
       ],
       "nodes": [
         {
-          "id": "part__left_stick",
-          "file": "left_stick.obj",
-          "role": "stick-stem"
-        },
-        {
           "id": "part__left_ring",
           "file": "left_ring.obj",
           "role": "stick-pivot"
+        },
+        {
+          "id": "part__left_stick",
+          "file": "left_stick.obj",
+          "role": "stick-stem"
         },
         {
           "id": "part__left_cap",
@@ -983,14 +1023,14 @@
       ],
       "nodes": [
         {
-          "id": "part__right_stick",
-          "file": "right_stick.obj",
-          "role": "stick-stem"
-        },
-        {
           "id": "part__right_ring",
           "file": "right_ring.obj",
           "role": "stick-pivot"
+        },
+        {
+          "id": "part__right_stick",
+          "file": "right_stick.obj",
+          "role": "stick-stem"
         },
         {
           "id": "part__right_cap",
@@ -1127,12 +1167,5 @@
       "has2D": true,
       "has3D": true
     }
-  ],
-  "motionPolicy": "Source pivots and original mechanics; analog control amounts 0..1; sticks X/Y -1..1",
-  "materials": {
-    "sourceColors": true,
-    "markings": "external source SVG mask / Qt CustomMaterial",
-    "ghost": "runtime material shader, not baked into GLB"
-  },
-  "nativeQtValidated": false
+  ]
 }

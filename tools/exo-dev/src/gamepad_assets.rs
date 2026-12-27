@@ -256,7 +256,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn steam_2026_fallback_uses_only_generic_geometry_and_keeps_misc1_inert() {
+    fn steam_2026_preserves_the_reviewed_fallback_and_keeps_misc1_inert() {
+        use sha2::{Digest, Sha256};
+
         let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
         let root = repo.join(ASSETS);
         let json = |path: PathBuf| -> serde_json::Value {
@@ -264,36 +266,32 @@ mod tests {
         };
         let catalog = json(root.join("catalog.json"));
         assert_eq!(catalog["controllers"][15]["id"], "steam_controller_2026");
-        let generic = root.join("generic");
         let fallback = root.join("steam_controller_2026");
-        let original = json(generic.join("mapping.json"));
         let replacement = json(fallback.join("mapping.json"));
         assert_eq!(replacement["id"], "steam_controller_2026");
-        assert_eq!(replacement["license"], original["license"]);
+        assert_eq!(replacement["license"]["spdx"], "MIT AND CC0-1.0");
         assert_eq!(replacement["source"], "source.svg");
-        assert!(
-            std::fs::read(fallback.join("source.svg")).unwrap()
-                == std::fs::read(generic.join("source.svg")).unwrap(),
-            "The embedded source must contain only the existing Generic geometry"
+        // The cleared Luna drawing is independent of future Generic artwork.
+        let source = std::fs::read(fallback.join("source.svg")).unwrap();
+        assert_eq!(
+            hex::encode(Sha256::digest(source)),
+            "4a192594e161098c1c344f39dfb9ac4635f589edefe0033fe8e1255fa4b97ccc"
         );
-        let mut expected = original["layers"].clone();
-        let share = expected
-            .as_array_mut()
+        let share = replacement["layers"]
+            .as_array()
             .unwrap()
-            .iter_mut()
+            .iter()
             .find(|layer| layer["control"] == "misc1")
             .unwrap();
-        share["binding"] = serde_json::Value::Null;
-        assert_eq!(replacement["layers"], expected);
+        assert_eq!(share["id"], "btn-share");
+        assert!(share["binding"].is_null());
         let mut expected_files = HashSet::new();
         for layer in replacement["layers"].as_array().unwrap() {
             let file = layer["file"].as_str().unwrap();
             expected_files.insert(PathBuf::from(file));
             let actual = std::fs::read_to_string(fallback.join(file)).unwrap();
-            let expected = std::fs::read_to_string(generic.join(file))
-                .unwrap()
-                .replace("id=\"asset-generic-", "id=\"asset-steam_controller_2026-");
-            assert_eq!(actual, expected, "{file}");
+            let id = layer["id"].as_str().unwrap();
+            assert!(actual.contains(&format!("id=\"asset-steam_controller_2026-{id}\"")));
         }
         let actual_files: HashSet<_> = std::fs::read_dir(fallback.join("elements"))
             .unwrap()

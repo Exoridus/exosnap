@@ -6,14 +6,13 @@ The native widget and HTML viewer use the same SVG sources and JSON mappings.
 Available artwork does not imply qualified support for a physical input device.
 Steam Deck has full and compact views, with compact as the catalog default.
 Steam Controller (2015) and Steam Controller (2026) retain separate layout IDs.
-The 2026 layout uses exact copies of Generic artwork, not the physical controller's
-silhouette. Its Quick Access input remains unqualified and inert, including the
-generic drawing's Share symbol. It has no paddle or touch-surface graphics.
+The 2026 layout retains a separate Xelu/Luna fallback silhouette. Its Quick
+Access input remains unqualified and inert, including the Share symbol. It has no paddle or touch-surface graphics.
 
 Most artwork is adapted from AL2009man's Gamepad Asset Pack, under the MIT
 license in [LICENSE.txt](LICENSE.txt), with ExoSnap contributors' revisions.
-Generic and the Steam Controller 2026 fallback use a CC0 Xelu/Luna body with MIT
-controls. GameCube artwork retains GPL-3.0-only terms.
+Generic uses original MIT artwork, mesh and rig. The Steam Controller 2026
+fallback uses a CC0 Xelu/Luna body with MIT controls. GameCube artwork retains GPL-3.0-only terms.
 Original sources, attribution, changes and license terms for each exception
 are documented in [SOURCE-NOTICE.txt](SOURCE-NOTICE.txt).
 The application source code retains its own license.
@@ -23,7 +22,12 @@ reviewed independent replacement provenance before inclusion.
 ## Controller Lab packs
 
 The Controller Lab exports one pack per layout. `controller-packs.lock.json`
-pins the Lab commit and its CI artifact. It also lists the layouts whose 2D
+pins the Lab commit and its CI artifact. Generic is supplied separately.
+Its `nativeManifestSha256` entry pins the licensed manifest, which identifies
+the original archive by SHA-256. Keep Generic out of Lab batch imports.
+A different manifest for that layout blocks its replacement.
+
+The lock also lists the layouts whose 2D
 artwork stays native, the packs that are not imported, and the packs whose Lab
 face-button names follow printed labels. Import and verify with:
 

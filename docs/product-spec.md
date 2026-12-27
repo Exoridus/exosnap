@@ -285,8 +285,8 @@ Manual selection additionally offers DualShock 4, Joy-Cons in a grip or separate
 in upright or horizontal orientation, the Steam Controller (2015 and 2026), Steam Deck compact and full views,
 Xbox 360, GameCube, DualSense Edge and Xbox Elite. Compact is the default Steam Deck artwork in the
 asset catalog. Artwork availability does not establish physical device support.
-Generic uses a vendor-neutral controller silhouette. Selecting a Joy-Con drawing does not combine physical devices.
-Steam Controller (2026, generic artwork) retains its saved layout identity and uses the same silhouette as Generic.
+Generic uses an unbranded dual-grip silhouette with symmetric lower sticks. Selecting a Joy-Con drawing does not combine physical devices.
+Steam Controller (2026, generic artwork) retains its saved layout identity and keeps its separate Xelu/Luna fallback silhouette.
 It does not depict the physical controller's shape or imply qualified hardware support.
 Quick Access remains inactive, including the generic Share symbol. Paddle and touch-surface graphics are absent.
 
