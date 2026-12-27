@@ -923,7 +923,7 @@ exosnap_add_gtest(
     SOURCES
         tests/test_diagnostics.cpp
         tests/test_dpc_trace_sample.cpp
-    LIBRARIES exosnap_diagnostics_test_support exosnap_capability exosnap_engine
+    LIBRARIES exosnap_diagnostics_test_support exosnap_observability exosnap_capability exosnap_engine
 )
 target_include_directories(diagnostics_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 

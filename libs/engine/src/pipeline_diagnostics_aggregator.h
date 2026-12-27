@@ -511,6 +511,7 @@ class PipelineDiagnosticsAggregator {
     void OnSegmentFinalized(double ms, bool succeeded) noexcept;
     void OnSplitTransition(DiagnosticsSplitTrigger trigger) noexcept;
     void OnMuxFailure() noexcept;
+    void OnDiskWriteFailure() noexcept;
     void OnReorderWindow(uint32_t packets, uint32_t peak_packets, uint64_t bytes, uint64_t peak_bytes) noexcept;
     void SetSplitPending(bool pending) noexcept;
     // A/V clock slaving state for one audio track (AudioThread). raw_drift_ms is

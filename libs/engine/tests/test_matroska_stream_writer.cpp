@@ -17,6 +17,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <io.h>
 #include <ios>
 #include <limits>
 #include <memory>
@@ -26,7 +27,9 @@
 #endif
 #include <numeric>
 #include <optional>
+#include <share.h>
 #include <string>
+#include <sys/locking.h>
 #include <utility>
 #include <vector>
 
@@ -2461,6 +2464,23 @@ MatroskaStreamConfig MakeReservedHdrConfig(const std::string& path) {
 
 constexpr uint64_t kMaxCllId = 0x55BCULL;
 constexpr uint64_t kMaxFallId = 0x55BDULL;
+
+TEST_F(StreamWriterTest, HeaderSeekDetectsFailedBufferedWrite) {
+    std::unique_ptr<FILE, decltype(&std::fclose)> lock(nullptr, &std::fclose);
+    auto config = MakeConfig(tmp_, true, false);
+    config.after_write = [&](OutputIoOperation, uint64_t) {
+        if (lock)
+            return;
+        // The header is buffered. Deny its first byte when the segment-size seek flushes it.
+        lock.reset(_fsopen(tmp_.c_str(), "rb+", _SH_DENYNO));
+        ASSERT_NE(lock, nullptr);
+        ASSERT_EQ(_locking(_fileno(lock.get()), _LK_NBLCK, 1), 0);
+    };
+    MatroskaStreamWriter writer;
+    EXPECT_FALSE(writer.Open(config));
+    ASSERT_NE(lock, nullptr);
+    EXPECT_TRUE(writer.io_timings().write_failed);
+}
 
 TEST_F(StreamWriterTest, MaterialFlushAndCloseFailuresFailFinalizationAndKeepSource) {
     using exosnap::engine::OutputIoOperation;
