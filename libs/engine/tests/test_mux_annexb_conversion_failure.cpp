@@ -157,21 +157,30 @@ TEST(MuxOutputFailure, HeaderWriteFailureIsCountedBeforeTheSegmentOpens) {
 
 TEST(MuxOutputFailure, MaterialFailuresReachTheSessionBeforeTheSegmentCallback) {
     using exosnap::engine::OutputIoOperation;
+    struct Observations {
+        bool failed_at_close = false;
+        bool failed_at_callback = false;
+        std::vector<exosnap::engine::CompletedSegment> segments;
+    };
     for (const auto operation :
          {OutputIoOperation::ClusterWrite, OutputIoOperation::TrailerWrite, OutputIoOperation::CrtFlush,
           OutputIoOperation::Close, OutputIoOperation::DurabilityFlush}) {
         SCOPED_TRACE(static_cast<int>(operation));
         const auto out = exosnap_test::UniqueTempPath("mux_io_failure.mkv");
         auto state = MakeH264State(out);
-        state->output_io_failure = [operation, &state](OutputIoOperation actual) {
-            if (operation == OutputIoOperation::ClusterWrite && actual == OutputIoOperation::Close)
-                EXPECT_TRUE(state->HasFailure());
+        const auto observed = std::make_shared<Observations>();
+        const std::weak_ptr<SessionState> session = state;
+        state->output_io_failure = [operation, session, observed](OutputIoOperation actual) {
+            if (actual == OutputIoOperation::Close) {
+                if (const auto current = session.lock())
+                    observed->failed_at_close = current->HasFailure();
+            }
             return actual == operation;
         };
-        std::vector<exosnap::engine::CompletedSegment> segments;
-        state->segment_callback = [&](const auto& segment) {
-            EXPECT_EQ(state->HasFailure(), !segment.succeeded);
-            segments.push_back(segment);
+        state->segment_callback = [session, observed](const auto& segment) {
+            if (const auto current = session.lock())
+                observed->failed_at_callback = current->HasFailure();
+            observed->segments.push_back(segment);
         };
         auto mux = std::make_shared<MuxThread>(state);
         PushVideo(*state, MakeAnnexBAccessUnit(), 0);
@@ -189,8 +198,11 @@ TEST(MuxOutputFailure, MaterialFailuresReachTheSessionBeforeTheSegmentCallback) 
         EXPECT_EQ(snapshot.mux.failures, material ? 1u : 0u);
         EXPECT_EQ(snapshot.disk.write_failures, material ? 1u : 0u);
         EXPECT_EQ(snapshot.disk.durability_flush_failures > 0, !material);
-        ASSERT_EQ(segments.size(), 1u);
-        EXPECT_EQ(segments[0].succeeded, !material);
+        if (operation == OutputIoOperation::ClusterWrite)
+            EXPECT_TRUE(observed->failed_at_close);
+        ASSERT_EQ(observed->segments.size(), 1u);
+        EXPECT_EQ(observed->failed_at_callback, material);
+        EXPECT_EQ(observed->segments[0].succeeded, !material);
         EXPECT_TRUE(std::filesystem::exists(out));
         EXPECT_GT(std::filesystem::file_size(out), 0u);
         if (material)

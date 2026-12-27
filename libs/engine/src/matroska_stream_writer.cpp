@@ -196,7 +196,8 @@ class DurableFileIo final : public libebml::IOCallback {
         // Fseek64 (_fseeki64), not std::fseek: fseek's offset is a 32-bit `long`
         // on Windows and silently truncates an offset >= 2 GiB instead of
         // failing loudly. A long recording routinely crosses that boundary.
-        if (Fseek64(m_file, offset, static_cast<int>(mode)) != 0) {
+        // UCRT can report a successful seek after its implicit buffer flush failed.
+        if (Fseek64(m_file, offset, static_cast<int>(mode)) != 0 || std::ferror(m_file) != 0) {
             m_timings.write_failed = true;
             throw std::runtime_error("Failed to seek matroska output file");
         }
