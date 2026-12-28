@@ -283,6 +283,23 @@ MappedGamepadArtwork PrepareMappedGamepadArtwork(const QString& mapping_path, QS
         return true;
     };
 
+    if (mapping.value("id").toString().startsWith(QStringLiteral("joycon_"))) {
+        for (const auto side : {QLatin1Char('l'), QLatin1Char('r')}) {
+            for (int light = 0; light < 4; ++light) {
+                const auto id = QStringLiteral("body-led-%1%2").arg(side).arg(light + 1);
+                auto window = Find(body, id);
+                if (window.isNull())
+                    continue;
+                auto group = document.createElement(QStringLiteral("g"));
+                group.appendChild(window);
+                const QJsonObject layer{{"pressElement", id}, {"pressMode", "tint"}, {"pressColor", "#50ff57"}};
+                if (!add(group, layer, id, {}))
+                    return fail();
+                result.player_lights.insert(id, static_cast<uint8_t>(1U << light));
+            }
+        }
+    }
+
     for (const auto& value : mapping.value("layers").toArray()) {
         const auto layer = value.toObject();
         const auto source_id = layer.value("id").toString();

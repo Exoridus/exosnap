@@ -231,8 +231,23 @@ TEST(RecordingPresetStore, GamepadOverlayRoundTripsInLiveConfig) {
     }
 }
 
-TEST(RecordingPresetStore, GamepadOverlayLayoutIndicesRemainStable) {
-    const std::array<std::string_view, 20> ids{"dualsense",
+TEST(RecordingPresetStore, RetiredGamepadSlotFallsBackWithoutShiftingLaterProfiles) {
+    const QString path = UniqueTempPath();
+    ASSERT_TRUE(WriteTomlString(path, QStringLiteral("schema_version = 26\n"
+                                                     "audio_contract = \"exosnap.audio.v1.3-final.1\"\n"
+                                                     "[live.gamepad]\nlayout = 12\n"
+                                                     "[[presets]]\nid = \"preset.deck\"\nname = \"Deck\"\n"
+                                                     "[presets.gamepad]\nlayout = 13\n")));
+    RecordingPresetStore store(path);
+    const auto restored = store.Load();
+    ASSERT_TRUE(restored.live);
+    ASSERT_EQ(restored.user_presets.size(), 1u);
+    EXPECT_EQ(ProjectedGamepad(*restored.live).layout, 2);
+    EXPECT_EQ(ProjectedGamepad(restored.user_presets.front().config).layout, 12);
+}
+
+TEST(RecordingPresetStore, GamepadOverlayLayoutOrder) {
+    const std::array<std::string_view, 19> ids{"dualsense",
                                                "xbox_series",
                                                "generic",
                                                "dualshock4",
@@ -244,7 +259,6 @@ TEST(RecordingPresetStore, GamepadOverlayLayoutIndicesRemainStable) {
                                                "joycon_right",
                                                "joycon_left_horizontal",
                                                "joycon_right_horizontal",
-                                               "steam_controller",
                                                "steam_deck_full",
                                                "steam_deck_compact",
                                                "steam_controller_2026",
@@ -270,7 +284,7 @@ TEST(RecordingPresetStore, GamepadOverlayLegacyEffectsAreDisabledInLiveAndUserPr
     ASSERT_EQ(restored.user_presets.size(), 1u);
     for (const auto* config : {&*restored.live, &restored.user_presets.front().config}) {
         const auto settings = ProjectedGamepad(*config);
-        EXPECT_EQ(settings.layout, 15);
+        EXPECT_EQ(settings.layout, 14);
         EXPECT_FALSE(settings.glass);
         EXPECT_FALSE(settings.glow);
     }

@@ -265,7 +265,7 @@ mod tests {
             serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
         };
         let catalog = json(root.join("catalog.json"));
-        assert_eq!(catalog["controllers"][15]["id"], "steam_controller_2026");
+        assert_eq!(catalog["controllers"][14]["id"], "steam_controller_2026");
         let fallback = root.join("steam_controller_2026");
         let replacement = json(fallback.join("mapping.json"));
         assert_eq!(replacement["id"], "steam_controller_2026");

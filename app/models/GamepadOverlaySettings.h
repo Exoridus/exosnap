@@ -8,8 +8,8 @@
 
 namespace exosnap {
 
-// Indices are persisted in profiles; append entries without reordering them.
-inline constexpr std::array<std::string_view, 20> kGamepadOverlayArtworkIds{"dualsense",
+// Legacy profiles reserve slot 12. Keep the disk conversion at the profile boundary.
+inline constexpr std::array<std::string_view, 19> kGamepadOverlayArtworkIds{"dualsense",
                                                                             "xbox_series",
                                                                             "generic",
                                                                             "dualshock4",
@@ -21,7 +21,6 @@ inline constexpr std::array<std::string_view, 20> kGamepadOverlayArtworkIds{"dua
                                                                             "joycon_right",
                                                                             "joycon_left_horizontal",
                                                                             "joycon_right_horizontal",
-                                                                            "steam_controller",
                                                                             "steam_deck_full",
                                                                             "steam_deck_compact",
                                                                             "steam_controller_2026",

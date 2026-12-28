@@ -40,12 +40,12 @@
     {
       "id": "btn-l4",
       "role": "button",
-      "binding": null,
+      "control": "left_paddle1",
       "bounds": {
-        "x": 129.7137298583984,
-        "y": 239.87915039062497,
-        "width": 35.30149841308594,
-        "height": 30.164825439453097
+        "x": 131,
+        "y": 160,
+        "width": 67,
+        "height": 48
       },
       "pressElement": "btn-l4-pressure",
       "inputStatus": "unqualified",
@@ -53,18 +53,17 @@
         "key": "l4",
         "label": "Left back button"
       },
-      "control": "left_paddle1",
       "file": "elements/btn-l4.svg"
     },
     {
       "id": "btn-r4",
       "role": "button",
-      "binding": null,
+      "control": "right_paddle1",
       "bounds": {
-        "x": 379.6913757324218,
-        "y": 239.87915039062497,
-        "width": 35.301513671875,
-        "height": 30.164825439453097
+        "x": 346.707,
+        "y": 160,
+        "width": 67,
+        "height": 48
       },
       "pressElement": "btn-r4-pressure",
       "inputStatus": "unqualified",
@@ -72,7 +71,6 @@
         "key": "r4",
         "label": "Right back button"
       },
-      "control": "right_paddle1",
       "file": "elements/btn-r4.svg"
     },
     {
@@ -231,10 +229,10 @@
         "availability": "device-dependent"
       },
       "bounds": {
-        "x": 255.84748840332028,
-        "y": 203.15254211425776,
-        "width": 35.75059509277341,
-        "height": 18.964141845703125
+        "x": 260.35,
+        "y": 202.635,
+        "width": 24,
+        "height": 20
       },
       "pressElement": "home-logo",
       "pressMode": "tint",
@@ -441,7 +439,7 @@
     {
       "id": "btn-fn-l",
       "role": "button",
-      "binding": null,
+      "control": "left_paddle2",
       "bounds": {
         "x": 170.6500091552734,
         "y": 255.8973236083984,
@@ -454,13 +452,12 @@
         "key": "fn-l",
         "label": "Fn left"
       },
-      "control": "left_paddle2",
       "file": "elements/btn-fn-l.svg"
     },
     {
       "id": "btn-fn-r",
       "role": "button",
-      "binding": null,
+      "control": "right_paddle2",
       "bounds": {
         "x": 348.5919799804687,
         "y": 255.7599945068359,
@@ -473,7 +470,6 @@
         "key": "fn-r",
         "label": "Fn right"
       },
-      "control": "right_paddle2",
       "file": "elements/btn-fn-r.svg"
     }
   ]

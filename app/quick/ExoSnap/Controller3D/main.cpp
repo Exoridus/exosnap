@@ -82,7 +82,7 @@ int main(int argc, char** argv) {
         "normal-click",        "normal-diagonal-click", "normal-unavailable", "normal-unsupported",
         "normal-side",         "ghost-neutral",         "ghost-full",         "ghost-pattern",
         "ghost-side",          "ghost-depth",           "normal-depth",       "normal-closeup-neutral",
-        "normal-closeup-half", "normal-closeup-full"};
+        "normal-closeup-half", "normal-closeup-full",   "normal-rear",        "ghost-rear"};
     if (!scenarios.contains(scenario)) {
         qCritical("Unknown controller3d fixture");
         return 2;
@@ -108,7 +108,19 @@ int main(int argc, char** argv) {
         settings.device = qEnvironmentVariable("EXOSNAP_CONTROLLER3D_DEVICE").toStdString();
         owner.Configure(settings);
     }
-    const auto reading = Fixture(scenario, NowCapture100ns());
+    auto reading = Fixture(scenario, NowCapture100ns());
+    const auto single = Option(args, QStringLiteral("--controller-control"));
+    if (args.contains(QStringLiteral("--controller-control"))) {
+        const auto control = ControlFromName(single.toStdString());
+        if (!capture || control == Control::Count || !state.Supported(control) || scenario.endsWith("unavailable") ||
+            scenario.endsWith("unsupported")) {
+            qCritical("Expected a mapped controller control in a connected visual test");
+            return 2;
+        }
+        reading = Fixture(QStringLiteral("normal-neutral"), reading.capture_100ns);
+        reading.state.controls[static_cast<size_t>(control)] = {ControlStatus::Active,
+                                                                scenario.endsWith("half") ? .5F : 1.0F, 0};
+    }
     if (capture)
         state.ApplyReading(reading, reading.capture_100ns);
 
@@ -120,6 +132,7 @@ int main(int argc, char** argv) {
     if (size.size() != 2 || size[0].toInt() < 120 || size[1].toInt() < 100 || size[0].toInt() > 4096 ||
         size[1].toInt() > 4096)
         return 2;
+    const float yaw = scenario.endsWith("side") ? -65.0F : scenario.endsWith("rear") ? 180.0F : 0.0F;
     engine.setInitialProperties(
         {{QStringLiteral("controller"), QVariant::fromValue(&state)},
          {QStringLiteral("capture"), capture},
@@ -129,8 +142,7 @@ int main(int argc, char** argv) {
          {QStringLiteral("ghost"), scenario.startsWith("ghost")},
          {QStringLiteral("pattern"), scenario.endsWith("pattern")},
          {QStringLiteral("closeup"), scenario.contains("closeup")},
-         {QStringLiteral("viewRotation"),
-          QVariant::fromValue(scenario.endsWith("side") ? QVector3D(0, -65, 0) : QVector3D())}});
+         {QStringLiteral("viewRotation"), QVariant::fromValue(QVector3D(0, yaw, 0))}});
     engine.loadFromModule("ExoSnap.Controller3DPilot", "PilotWindow");
     if (engine.rootObjects().isEmpty())
         return 2;
@@ -142,7 +154,8 @@ int main(int argc, char** argv) {
     if (capture && scenario.endsWith("depth")) {
         depth_component.loadUrl(QUrl(QStringLiteral("qrc:/qt/qml/ExoSnap/Controller3DPilot/ControllerDepthProbe.qml")));
         depth_probe.reset(depth_component.createWithInitialProperties(
-            {{QStringLiteral("parent"), QVariant::fromValue(window->findChild<QObject*>("controllerRig"))}}));
+            {{QStringLiteral("parent"), QVariant::fromValue(window->findChild<QObject*>("controllerRig"))},
+             {QStringLiteral("controller"), QVariant::fromValue(&state)}}));
         if (!depth_probe)
             return 2;
     }
@@ -226,8 +239,7 @@ int main(int argc, char** argv) {
         const bool saved = first.save(output);
         bool depth_probe_verified = true;
         if (depth_probe) {
-            for (auto* shell : window->findChildren<QObject*>(QStringLiteral("controllerShell")))
-                shell->setProperty("visible", false);
+            depth_probe->setProperty("exposed", true);
             depth_probe->setProperty("visible", false);
             const auto uncovered = window->grabWindow();
             depth_probe->setProperty("visible", true);
@@ -237,6 +249,8 @@ int main(int argc, char** argv) {
         }
         QJsonObject receipt{
             {"scenario", scenario},
+            {"pack", model->id},
+            {"control", single},
             {"frames", frames},
             {"requested_fps", fps},
             {"elapsed_ms", measured_ms},

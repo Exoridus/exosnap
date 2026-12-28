@@ -175,6 +175,35 @@ TEST(GamepadFrameSampler, UsesPreparedScratchAndPreservesAtlasWhenSticksMove) {
     EXPECT_EQ(output.atlas.use_count(), owners);
 }
 
+TEST(GamepadFrameSampler, PlayerAssignmentAloneChangesTheSampledWindowAndDisconnectClearsIt) {
+    auto history = std::make_shared<gamepad::DeviceHistory>();
+    auto sprites = Sprites();
+    GamepadSpritePart lamp;
+    lamp.idle = {0, 0, 2, 2};
+    lamp.pressed = {2, 0, 2, 2};
+    lamp.bounds = {0.5F, 0.5F, 0.05F, 0.05F};
+    lamp.player_light = 2;
+    sprites.parts.push_back(lamp);
+    auto prepared = GamepadFrameSampler::Prepare(sprites, gamepad::HistoryReadView(history));
+    ASSERT_TRUE(prepared.succeeded());
+    auto& sampler = **prepared.value();
+    SpriteLayerSnapshot output;
+    ASSERT_TRUE(sampler.PrepareOutput(output).succeeded());
+    SceneItemProperties properties;
+    properties.placement = {0, 0, 1, 1};
+    for (int i = 0; i < 3; ++i) {
+        auto reading = Reading(100 + i, 0);
+        reading.device.player_index = i;
+        reading.connected = i != 2;
+        history->Push(reading);
+        ASSERT_EQ(sampler.Sample(CaptureTime100ns{reading.capture_100ns}, properties, {0, 0, 480, 320}, output),
+                  ReadResult::Updated);
+        ASSERT_TRUE(sampler.SampleChanged());
+        ASSERT_EQ(output.quads.size(), 3u);
+        EXPECT_EQ(output.quads.back().source, i == 1 ? lamp.pressed : lamp.idle);
+    }
+}
+
 TEST(GamepadFrameSampler, SelectionChangeAndBackwardsTimeNeverReusePressedFutureState) {
     auto history = std::make_shared<gamepad::DeviceHistory>();
     auto sprites = Sprites();

@@ -6,16 +6,16 @@
   "rootNode": "controller__switch_pro",
   "sourceUnits": "native OBJ normalized to 4.05 maximum extent",
   "geometry": {
-    "sourceTriangles": 5438,
-    "glbTriangles": 5438,
-    "sourceVertexReferences": 16314,
-    "uniqueVertices": 3981,
-    "indexSavings": 12333,
-    "originalParts": 25,
-    "glbNodeCount": 77,
-    "glbGeometryMeshes": 22,
-    "glbBytes": 173316,
-    "geometryBytes": 146420
+    "sourceTriangles": 5672,
+    "glbTriangles": 5672,
+    "sourceVertexReferences": 17016,
+    "uniqueVertices": 4333,
+    "indexSavings": 12683,
+    "originalParts": 35,
+    "glbNodeCount": 97,
+    "glbGeometryMeshes": 32,
+    "glbBytes": 192900,
+    "geometryBytes": 156272
   },
   "parts": [
     {
@@ -241,7 +241,7 @@
       "file": "a_button.obj",
       "node": "part__a_button",
       "role": "button",
-      "control": "b2",
+      "control": "b1",
       "parent": null,
       "pivot": [
         0,
@@ -257,7 +257,7 @@
       "sourceIndex": 9,
       "motion": {
         "kind": "press",
-        "control": "east",
+        "control": "south",
         "translation": [
           0,
           -0.008,
@@ -270,7 +270,7 @@
       "file": "b_button.obj",
       "node": "part__b_button",
       "role": "button",
-      "control": "b1",
+      "control": "b2",
       "parent": null,
       "pivot": [
         0,
@@ -286,7 +286,7 @@
       "sourceIndex": 10,
       "motion": {
         "kind": "press",
-        "control": "south",
+        "control": "east",
         "translation": [
           0,
           -0.008,
@@ -299,7 +299,7 @@
       "file": "x_button.obj",
       "node": "part__x_button",
       "role": "button",
-      "control": "b4",
+      "control": "b3",
       "parent": null,
       "pivot": [
         0,
@@ -315,7 +315,7 @@
       "sourceIndex": 11,
       "motion": {
         "kind": "press",
-        "control": "north",
+        "control": "west",
         "translation": [
           0,
           -0.008,
@@ -328,7 +328,7 @@
       "file": "y_button.obj",
       "node": "part__y_button",
       "role": "button",
-      "control": "b3",
+      "control": "b4",
       "parent": null,
       "pivot": [
         0,
@@ -344,7 +344,7 @@
       "sourceIndex": 12,
       "motion": {
         "kind": "press",
-        "control": "west",
+        "control": "north",
         "translation": [
           0,
           -0.008,
@@ -684,6 +684,206 @@
         ]
       },
       "physicalSource": "SwitchPro"
+    },
+    {
+      "file": "a_legend.obj",
+      "node": "part__a_legend",
+      "role": "decoration",
+      "control": null,
+      "parent": "a_button.obj",
+      "pivot": [
+        0,
+        0,
+        0
+      ],
+      "rotation": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "motion": null,
+      "physicalSource": "ExoSnap"
+    },
+    {
+      "file": "b_legend.obj",
+      "node": "part__b_legend",
+      "role": "decoration",
+      "control": null,
+      "parent": "b_button.obj",
+      "pivot": [
+        0,
+        0,
+        0
+      ],
+      "rotation": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "motion": null,
+      "physicalSource": "ExoSnap"
+    },
+    {
+      "file": "x_legend.obj",
+      "node": "part__x_legend",
+      "role": "decoration",
+      "control": null,
+      "parent": "x_button.obj",
+      "pivot": [
+        0,
+        0,
+        0
+      ],
+      "rotation": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "motion": null,
+      "physicalSource": "ExoSnap"
+    },
+    {
+      "file": "y_legend.obj",
+      "node": "part__y_legend",
+      "role": "decoration",
+      "control": null,
+      "parent": "y_button.obj",
+      "pivot": [
+        0,
+        0,
+        0
+      ],
+      "rotation": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "motion": null,
+      "physicalSource": "ExoSnap"
+    },
+    {
+      "file": "guide_legend.obj",
+      "node": "part__guide_legend",
+      "role": "decoration",
+      "control": null,
+      "parent": "guide_button.obj",
+      "pivot": [
+        0,
+        0,
+        0
+      ],
+      "rotation": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "motion": null,
+      "physicalSource": "ExoSnap"
+    },
+    {
+      "file": "dpad_up_legend.obj",
+      "node": "part__dpad_up_legend",
+      "role": "decoration",
+      "control": null,
+      "parent": "dpad_up.obj",
+      "pivot": [
+        0,
+        0,
+        0
+      ],
+      "rotation": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "motion": null,
+      "physicalSource": "ExoSnap"
+    },
+    {
+      "file": "dpad_down_legend.obj",
+      "node": "part__dpad_down_legend",
+      "role": "decoration",
+      "control": null,
+      "parent": "dpad_down.obj",
+      "pivot": [
+        0,
+        0,
+        0
+      ],
+      "rotation": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "motion": null,
+      "physicalSource": "ExoSnap"
+    },
+    {
+      "file": "dpad_left_legend.obj",
+      "node": "part__dpad_left_legend",
+      "role": "decoration",
+      "control": null,
+      "parent": "dpad_left.obj",
+      "pivot": [
+        0,
+        0,
+        0
+      ],
+      "rotation": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "motion": null,
+      "physicalSource": "ExoSnap"
+    },
+    {
+      "file": "dpad_right_legend.obj",
+      "node": "part__dpad_right_legend",
+      "role": "decoration",
+      "control": null,
+      "parent": "dpad_right.obj",
+      "pivot": [
+        0,
+        0,
+        0
+      ],
+      "rotation": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "motion": null,
+      "physicalSource": "ExoSnap"
+    },
+    {
+      "file": "misc_legend.obj",
+      "node": "part__misc_legend",
+      "role": "decoration",
+      "control": null,
+      "parent": "misc.obj",
+      "pivot": [
+        0,
+        0,
+        0
+      ],
+      "rotation": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "motion": null,
+      "physicalSource": "ExoSnap"
     }
   ],
   "controls": [
@@ -700,8 +900,8 @@
       ],
       "nodes": [
         {
-          "id": "part__b_button",
-          "file": "b_button.obj",
+          "id": "part__a_button",
+          "file": "a_button.obj",
           "role": "button"
         }
       ],
@@ -721,8 +921,8 @@
       ],
       "nodes": [
         {
-          "id": "part__a_button",
-          "file": "a_button.obj",
+          "id": "part__b_button",
+          "file": "b_button.obj",
           "role": "button"
         }
       ],
@@ -742,8 +942,8 @@
       ],
       "nodes": [
         {
-          "id": "part__y_button",
-          "file": "y_button.obj",
+          "id": "part__x_button",
+          "file": "x_button.obj",
           "role": "button"
         }
       ],
@@ -763,8 +963,8 @@
       ],
       "nodes": [
         {
-          "id": "part__x_button",
-          "file": "x_button.obj",
+          "id": "part__y_button",
+          "file": "y_button.obj",
           "role": "button"
         }
       ],
@@ -1130,8 +1330,8 @@
   ],
   "motionPolicy": "Source pivots and original mechanics; analog control amounts 0..1; sticks X/Y -1..1",
   "materials": {
-    "sourceColors": true,
-    "markings": "external source SVG mask / Qt CustomMaterial",
+    "sourceColors": false,
+    "markings": "geometry parented to movable controls",
     "ghost": "runtime material shader, not baked into GLB"
   },
   "nativeQtValidated": false

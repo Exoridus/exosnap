@@ -178,6 +178,11 @@ std::shared_ptr<const GamepadSpriteSet> RasterizeGamepad(const QString& path, in
     add_part(QStringLiteral("body"), 0, PadMotion::None, true);
     if (!mapped.svg.isEmpty()) {
         for (const auto& id : mapped.interactive_ids) {
+            if (const auto light = mapped.player_lights.value(id)) {
+                add_part(id, 0, PadMotion::None, false);
+                result->parts.back().player_light = light;
+                continue;
+            }
             const auto binding = mapped.controls.value(id);
             if (!binding.live)
                 continue;
@@ -220,11 +225,12 @@ std::shared_ptr<const GamepadSpriteSet> RasterizeGamepad(const QString& path, in
 
 std::shared_ptr<const engine::SpriteLayerSnapshot> GamepadLayer(const GamepadSpriteSet& sprites,
                                                                 const gamepad::GamepadState& input,
-                                                                engine::SpriteContentRect placement, float opacity) {
+                                                                engine::SpriteContentRect placement, float opacity,
+                                                                uint8_t player_lights) {
     auto layer = std::make_shared<engine::SpriteLayerSnapshot>();
     if (!engine::PrepareGamepadLayer(sprites, *layer).succeeded())
         return nullptr;
-    engine::FillGamepadLayer(sprites, input, placement, opacity, *layer);
+    engine::FillGamepadLayer(sprites, input, placement, opacity, *layer, player_lights);
     return layer;
 }
 

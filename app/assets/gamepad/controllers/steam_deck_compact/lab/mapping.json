@@ -42,10 +42,10 @@
       "role": "button",
       "binding": null,
       "bounds": {
-        "x": 13.836776733398438,
-        "y": 104.73174285888672,
-        "width": 26.326446533203125,
-        "height": 16.536521911621094
+        "x": 14.24,
+        "y": 110.79,
+        "width": 25.52,
+        "height": 16.42
       },
       "pressElement": "btn-l4-pressure",
       "inputStatus": "unqualified",
@@ -59,10 +59,10 @@
       "role": "button",
       "binding": null,
       "bounds": {
-        "x": 14.836776733398438,
-        "y": 121.73174285888672,
-        "width": 26.32645034790039,
-        "height": 16.536521911621094
+        "x": 16.24,
+        "y": 132.79,
+        "width": 25.52,
+        "height": 16.42
       },
       "pressElement": "btn-l5-pressure",
       "inputStatus": "unqualified",
@@ -76,10 +76,10 @@
       "role": "button",
       "binding": null,
       "bounds": {
-        "x": 175.50677490234375,
-        "y": 104.73174285888672,
-        "width": 26.326446533203125,
-        "height": 16.536521911621094
+        "x": 175.91,
+        "y": 110.79,
+        "width": 25.52,
+        "height": 16.42
       },
       "pressElement": "btn-r4-pressure",
       "inputStatus": "unqualified",
@@ -93,10 +93,10 @@
       "role": "button",
       "binding": null,
       "bounds": {
-        "x": 174.50677490234375,
-        "y": 121.73174285888672,
-        "width": 26.326446533203125,
-        "height": 16.536521911621094
+        "x": 173.91,
+        "y": 132.79,
+        "width": 25.52,
+        "height": 16.42
       },
       "pressElement": "btn-r5-pressure",
       "inputStatus": "unqualified",

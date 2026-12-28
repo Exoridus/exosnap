@@ -193,10 +193,10 @@
         "availability": "device-dependent"
       },
       "bounds": {
-        "x": 255.84748840332028,
-        "y": 203.15254211425776,
-        "width": 35.75059509277341,
-        "height": 18.964141845703125
+        "x": 260.35,
+        "y": 202.635,
+        "width": 24,
+        "height": 20
       },
       "pressElement": "home-logo",
       "pressMode": "tint",

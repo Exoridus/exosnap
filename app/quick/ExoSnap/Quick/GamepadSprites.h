@@ -22,6 +22,6 @@ using engine::PadMotion;
 [[nodiscard]] std::shared_ptr<const engine::SpriteLayerSnapshot> GamepadLayer(const GamepadSpriteSet& sprites,
                                                                               const gamepad::GamepadState& state,
                                                                               engine::SpriteContentRect placement,
-                                                                              float opacity);
+                                                                              float opacity, uint8_t player_lights = 0);
 
 } // namespace exosnap::quick

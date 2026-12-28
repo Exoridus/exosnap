@@ -81,7 +81,6 @@ foreach(controller IN ITEMS
     joycon_right
     joycon_left_horizontal
     joycon_right_horizontal
-    steam_controller
     steam_deck_full
     steam_deck_compact
     steam_controller_2026

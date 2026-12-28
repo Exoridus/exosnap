@@ -69,10 +69,14 @@ and Xbox Elite, is adapted from this pack except for the sources identified
 below. Modifications include transparent line artwork, separated moving
 controls, pressure surfaces, alternate layouts and neutral generic controls.
 
-## Generic Dual-Stick
+## Generic Dual-Stick and original ExoSnap controller parts
 
 The GenericOriginal artwork, model and rig are original ExoSnap assets.
 The SVG paths are projected from the same geometry used in the GLB.
+The same license covers ExoSnap's original Steam Deck assemblies, Joy-Con rail
+details and indicators, button markings, Xbox 360 Guide cap and bezel, and
+additional parts for DualSense Edge, Xbox Series and Elite. The underlying
+artwork and donor meshes retain their respective licenses.
 
 MIT License
 
@@ -123,7 +127,7 @@ the application's GPL-3.0-or-later license.
 
 Modified by ExoSnap contributors, 2026-11-01: retraced as transparent line
 artwork, separated controls and pressure surfaces, removed decorative branding,
-and added an original cube motif and outlined START/PAUSE label.
+and added an outlined START/PAUSE label.
 The editable source is gamecube/source.svg with gamecube/mapping.json.
 
 The START/PAUSE label uses outlined Inter SemiBold glyphs.

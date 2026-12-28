@@ -8,7 +8,9 @@
       "svg": [
         "btn-a"
       ],
-      "nodes": []
+      "nodes": [
+        "part__a_button"
+      ]
     },
     {
       "source": "east",
@@ -16,7 +18,9 @@
       "svg": [
         "btn-x"
       ],
-      "nodes": []
+      "nodes": [
+        "part__x_button"
+      ]
     },
     {
       "source": "west",
@@ -24,7 +28,9 @@
       "svg": [
         "btn-b"
       ],
-      "nodes": []
+      "nodes": [
+        "part__b_button"
+      ]
     },
     {
       "source": "north",
@@ -32,7 +38,9 @@
       "svg": [
         "btn-y"
       ],
-      "nodes": []
+      "nodes": [
+        "part__y_button"
+      ]
     },
     {
       "source": "left_shoulder",
@@ -40,7 +48,9 @@
       "svg": [
         "btn-sl"
       ],
-      "nodes": []
+      "nodes": [
+        "part__paddle4"
+      ]
     },
     {
       "source": "right_shoulder",
@@ -48,7 +58,9 @@
       "svg": [
         "btn-sr"
       ],
-      "nodes": []
+      "nodes": [
+        "part__paddle2"
+      ]
     },
     {
       "source": "left_stick",
@@ -56,7 +68,11 @@
       "svg": [
         "stick-l-cap"
       ],
-      "nodes": []
+      "nodes": [
+        "part__right_stick",
+        "part__right_ring",
+        "part__right_cap"
+      ]
     },
     {
       "source": "left_stick_click",
@@ -64,7 +80,9 @@
       "svg": [
         "stick-l-cap"
       ],
-      "nodes": []
+      "nodes": [
+        "part__right_cap"
+      ]
     },
     {
       "source": "start",
@@ -72,7 +90,9 @@
       "svg": [
         "btn-menu"
       ],
-      "nodes": []
+      "nodes": [
+        "part__start_button"
+      ]
     },
     {
       "source": "home",
@@ -80,13 +100,17 @@
       "svg": [
         "btn-home"
       ],
-      "nodes": []
+      "nodes": [
+        "part__guide_button"
+      ]
     }
   ],
   "provenance": {
-    "labCommit": "3deb9535dbcdb37a34d463e537d902a783cc6ef6",
+    "manifestSha256": "db5b854f3bb3e06233ad2a1421a5ba3b758845cc1d70b659b2908741ab5f0f2e",
+    "sourceModel": "JoyconRight",
     "artworkLicense": "MIT",
-    "artworkCopyright": "Copyright (c) 2024 Al. Lopez"
+    "artworkCopyright": "Copyright (c) 2024 Al. Lopez",
+    "modelLicense": "MIT"
   },
   "reference2D": {
     "bounds": [
@@ -101,5 +125,23 @@
     ],
     "aspect": 2.2396,
     "orientation": "horizontal"
+  },
+  "reference3D": {
+    "min": [
+      -2.025,
+      -0.9034,
+      -0.5719
+    ],
+    "max": [
+      2.025,
+      0.9034,
+      0.5719
+    ],
+    "anchor": [
+      0.0,
+      0.0,
+      0.0
+    ],
+    "extent": 4.05
   }
 }

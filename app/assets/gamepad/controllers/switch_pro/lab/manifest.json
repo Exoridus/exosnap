@@ -9,31 +9,32 @@
   "format2D": "source.svg + mapping.json + generated elements + controls.json",
   "format3D": "glTF 2.0 binary GLB with named nodes + rig.json",
   "runtime2D": "Qt QPainter/QSvgRenderer prepared atlas, not SVG render on every frame",
-  "runtime3D": "Balsam Qt Mesh/QML pre-import preferred; Qt 6.12 RuntimeLoader for development",
+  "runtime3D": "ExoSnap native GLB subset with rig.json motion",
   "controlContract": "canonical GamepadState v1; one host input, separate 2D/3D render rules",
   "playerIndex": "provider-only; unknown is null; browser Gamepad.index is not player index",
   "licensing": {
     "svg": "MIT",
     "svgCopyright": "Copyright (c) 2024 Al. Lopez",
-    "mesh": "MIT (licensed 3dco+ / Xbox One source)",
+    "mesh": "MIT (3dco+ with ExoSnap adaptations)",
     "separateSourceLicenses": true
   },
   "missing2DElements": [],
   "geometry": {
-    "sourceTriangles": 5438,
-    "glbTriangles": 5438,
-    "sourceVertexReferences": 16314,
-    "uniqueVertices": 3981,
-    "indexSavings": 12333,
-    "originalParts": 25,
-    "glbNodeCount": 77,
-    "glbGeometryMeshes": 22,
-    "glbBytes": 173316,
-    "geometryBytes": 146420
+    "sourceTriangles": 5672,
+    "glbTriangles": 5672,
+    "sourceVertexReferences": 17016,
+    "uniqueVertices": 4333,
+    "indexSavings": 12683,
+    "originalParts": 35,
+    "glbNodeCount": 97,
+    "glbGeometryMeshes": 32,
+    "glbBytes": 192900,
+    "geometryBytes": 156272
   },
   "sourceHashes": {
     "references/controllers/switch_pro/source.svg": "62c361f1a39d39a828e286ae4ee6682b2d82fe7dc7169e0149d0df4ffa26d685",
     "references/controllers/switch_pro/mapping.json": "c913dcdf56f3712eecb14019b2418b5bcf433fc09c88c86034de540fdf67b92b",
+    "assemblies/SOURCE-NOTICE.txt": "dc8a72b778be29f1a98ec78cdd22260af0642011779020d6765bebdabbdfa639",
     "assets/SwitchPro/info.json": "5a72db2764098e9e5a4504dfe859a1790efd5f28b48165c0df4d0033b297a319",
     "assets/SwitchPro/top_shell.obj": "42aa7bcce88ad32f239229b78802c283413c33d2bbc3105dbd314267ad77be28",
     "assets/SwitchPro/bottom_shell.obj": "d7519ee7a9fb12da1f58249d4d14df8599bbe26fb07c8ca499c9bbebe51f7878",
@@ -80,9 +81,10 @@
     "elements/btn-view.svg": "a94f10fa6dfa04c41fe83fd54fa2d5bb2cd2fa2524769083bf1d457edbaf4ae6",
     "elements/btn-menu.svg": "5e2a2d308dd0161f3aa80914fe5972350136e22a9d0f4874b6255e61ccb2be30",
     "elements/dpad.svg": "1ae89b198868e47565de06b7f03330a020877a6d6fcf0ad0cbc7a592a40c54f3",
-    "model.glb": "b2a9d8ffb0f61ee4fb2b42fa353f9509436beb2cecd1476dc1c53e1195d90e24",
-    "rig.json": "c26f279d49acf00d518e29b09afb8de9551c0548963a2a3f4e85b263d3c4125e",
-    "controls.json": "c29a9498811e2b53febaf24edf08be5fb59a21b476f01d68892477206fd38096"
+    "NOTICE.txt": "dc8a72b778be29f1a98ec78cdd22260af0642011779020d6765bebdabbdfa639",
+    "model.glb": "b005ccad3cc132ad1ecd6ba0e90d0d6633ff2d31b91eef46f1fa640f6c28c6bb",
+    "rig.json": "e5aa7719cb4d9a06eabf0f3adb43dcdfa4a09d1a60eaf6228b0627e073937d4e",
+    "controls.json": "7dea51f1d4397d8739938c9a4a045cd7f137427f162636308c213ad106b80dc7"
   },
   "nativeQtValidated": false
 }

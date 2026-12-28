@@ -6,16 +6,16 @@
   "rootNode": "controller__dualsense",
   "sourceUnits": "native OBJ normalized to 4.05 maximum extent",
   "geometry": {
-    "sourceTriangles": 6998,
-    "glbTriangles": 6998,
-    "sourceVertexReferences": 20994,
-    "uniqueVertices": 4562,
-    "indexSavings": 16432,
-    "originalParts": 27,
-    "glbNodeCount": 82,
-    "glbGeometryMeshes": 23,
-    "glbBytes": 199420,
-    "geometryBytes": 171348
+    "sourceTriangles": 7152,
+    "glbTriangles": 7152,
+    "sourceVertexReferences": 21456,
+    "uniqueVertices": 4792,
+    "indexSavings": 16664,
+    "originalParts": 32,
+    "glbNodeCount": 92,
+    "glbGeometryMeshes": 28,
+    "glbBytes": 211204,
+    "geometryBytes": 177792
   },
   "parts": [
     {
@@ -299,7 +299,7 @@
       "file": "x_button.obj",
       "node": "part__x_button",
       "role": "button",
-      "control": "b3",
+      "control": "b4",
       "parent": null,
       "pivot": [
         0,
@@ -315,7 +315,7 @@
       "sourceIndex": 11,
       "motion": {
         "kind": "press",
-        "control": "west",
+        "control": "north",
         "translation": [
           0,
           -0.008,
@@ -328,7 +328,7 @@
       "file": "y_button.obj",
       "node": "part__y_button",
       "role": "button",
-      "control": "b4",
+      "control": "b3",
       "parent": null,
       "pivot": [
         0,
@@ -344,7 +344,7 @@
       "sourceIndex": 12,
       "motion": {
         "kind": "press",
-        "control": "north",
+        "control": "west",
         "translation": [
           0,
           -0.008,
@@ -726,6 +726,106 @@
       "sourceIndex": 26,
       "motion": null,
       "physicalSource": "DualSenseCompact"
+    },
+    {
+      "file": "a_legend.obj",
+      "node": "part__a_legend",
+      "role": "decoration",
+      "control": null,
+      "parent": "a_button.obj",
+      "pivot": [
+        0,
+        0,
+        0
+      ],
+      "rotation": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "motion": null,
+      "physicalSource": "ExoSnap"
+    },
+    {
+      "file": "b_legend.obj",
+      "node": "part__b_legend",
+      "role": "decoration",
+      "control": null,
+      "parent": "b_button.obj",
+      "pivot": [
+        0,
+        0,
+        0
+      ],
+      "rotation": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "motion": null,
+      "physicalSource": "ExoSnap"
+    },
+    {
+      "file": "x_legend.obj",
+      "node": "part__x_legend",
+      "role": "decoration",
+      "control": null,
+      "parent": "x_button.obj",
+      "pivot": [
+        0,
+        0,
+        0
+      ],
+      "rotation": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "motion": null,
+      "physicalSource": "ExoSnap"
+    },
+    {
+      "file": "y_legend.obj",
+      "node": "part__y_legend",
+      "role": "decoration",
+      "control": null,
+      "parent": "y_button.obj",
+      "pivot": [
+        0,
+        0,
+        0
+      ],
+      "rotation": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "motion": null,
+      "physicalSource": "ExoSnap"
+    },
+    {
+      "file": "guide_legend.obj",
+      "node": "part__guide_legend",
+      "role": "decoration",
+      "control": null,
+      "parent": "guide_button.obj",
+      "pivot": [
+        0,
+        0,
+        0
+      ],
+      "rotation": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "motion": null,
+      "physicalSource": "ExoSnap"
     }
   ],
   "controls": [
@@ -784,8 +884,8 @@
       ],
       "nodes": [
         {
-          "id": "part__x_button",
-          "file": "x_button.obj",
+          "id": "part__y_button",
+          "file": "y_button.obj",
           "role": "button"
         }
       ],
@@ -805,8 +905,8 @@
       ],
       "nodes": [
         {
-          "id": "part__y_button",
-          "file": "y_button.obj",
+          "id": "part__x_button",
+          "file": "x_button.obj",
           "role": "button"
         }
       ],
@@ -1172,8 +1272,8 @@
   ],
   "motionPolicy": "Source pivots and original mechanics; analog control amounts 0..1; sticks X/Y -1..1",
   "materials": {
-    "sourceColors": true,
-    "markings": "external source SVG mask / Qt CustomMaterial",
+    "sourceColors": false,
+    "markings": "geometry parented to movable controls",
     "ghost": "runtime material shader, not baked into GLB"
   },
   "nativeQtValidated": false

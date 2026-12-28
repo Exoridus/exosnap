@@ -107,7 +107,9 @@
     {
       "source": "sl",
       "control": "left_paddle1",
-      "svg": [],
+      "svg": [
+        "btn-sl"
+      ],
       "nodes": [
         "part__paddle1"
       ]
@@ -115,14 +117,16 @@
     {
       "source": "sr",
       "control": "left_paddle2",
-      "svg": [],
+      "svg": [
+        "btn-sr"
+      ],
       "nodes": [
         "part__paddle3"
       ]
     }
   ],
   "provenance": {
-    "labCommit": "3deb9535dbcdb37a34d463e537d902a783cc6ef6",
+    "manifestSha256": "d0b54887057a39ffbb788864c5c0da09c838f4c9fb08c9e446c40ab7357d45f1",
     "sourceModel": "JoyconLeft",
     "artworkLicense": "MIT",
     "artworkCopyright": "Copyright (c) 2024 Al. Lopez",

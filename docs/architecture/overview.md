@@ -40,12 +40,9 @@ SDL3 source. `ControllerState` uses `ReadControl` and the existing mapping's liv
 Unavailable input and disconnect clear transforms and highlights. The 2D `DisplayState` filter is not part
 of this path. The engine's Qt-free sprite snapshot and immutable CPU atlas contract are unchanged.
 
-C++ owns the radial response, local press geometry and parameter validation. A `QQuick3DGeometry` lathe
-builds the cap, rim, stem and well only when dimensions change. The static well is a sibling of the
-quaternion-tilted assembly, and click translation is beneath that rotation. Only cap/rim materials indicate
-stick clicks. The procedural shell is original geometry, not an imported controller mesh.
-Normal and Ghost use depth testing. Ghost shell transparency retains depth writes; colored controls stay opaque.
-No rear-hint or recording texture handoff is implemented. Qt owns its rendering device and resources.
+C++ loads each embedded GLB with its rig and canonical control bindings. Variants share identical vertex and index buffers while keeping separate transforms, materials and input bindings. The 2D and 3D renderers derive Joy-Con lights from the player assignment on the same sampled reading. A pack's presence does not qualify hardware. `NativeControllerPack` selects the model eligible for live rendering.
+
+Normal and Ghost use depth testing. Ghost draws a dim layer of movable controls behind the full scene. The nearest opaque surfaces mask this layer, while the translucent housing reveals rear inputs. The native producer renders offscreen into a D3D11 texture for the visual pipeline.
 
 ## Main data flows
 

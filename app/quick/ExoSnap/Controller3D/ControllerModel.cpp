@@ -7,6 +7,7 @@
 #include <QJsonObject>
 #include <QMutex>
 #include <QMutexLocker>
+#include <QSet>
 
 #include <algorithm>
 #include <cmath>
@@ -350,8 +351,22 @@ std::optional<ControllerModel> ParseControllerGlb(const QByteArray& glb, QString
     return model;
 }
 
-std::shared_ptr<const ControllerModel> LoadControllerModel(const QString& pack_directory, QStringList& warnings,
-                                                           QString& error) {
+static std::shared_ptr<ControllerModel> ReadControllerModel(const QString& pack_directory, QStringList& warnings,
+                                                            QString& error) {
+    if (pack_directory == QStringLiteral(":/gamepad/controllers/steam_controller_2026")) {
+        auto fallback = ReadControllerModel(QStringLiteral(":/gamepad/controllers/generic"), warnings, error);
+        if (!fallback)
+            return {};
+        // The fallback shares Generic's geometry and rig, but Quick Access is unqualified.
+        fallback->id = QStringLiteral("steam_controller_2026");
+        fallback->supported[static_cast<size_t>(gamepad::Control::Misc1)] = false;
+        for (auto& node : fallback->nodes) {
+            std::erase(node.controls, gamepad::Control::Misc1);
+            if (node.motion && node.motion->control == gamepad::Control::Misc1)
+                node.motion.reset();
+        }
+        return fallback;
+    }
     QFile glb_file(pack_directory + QStringLiteral("/lab/model.glb"));
     if (!glb_file.open(QIODevice::ReadOnly)) {
         error = QStringLiteral("%1 has no 3D model").arg(pack_directory);
@@ -382,6 +397,9 @@ std::shared_ptr<const ControllerModel> LoadControllerModel(const QString& pack_d
     for (const auto entry : pack->value(QStringLiteral("controls")).toArray()) {
         const auto binding = entry.toObject();
         const QString source = binding.value(QStringLiteral("source")).toString();
+        if (binding.value(QStringLiteral("control")).isNull() &&
+            binding.value(QStringLiteral("reason")).toString() == QStringLiteral("no SDL3 button"))
+            continue;
         const QString name = binding.value(QStringLiteral("control")).toString();
         const auto control = gamepad::ControlFromName(name.toStdString());
         if (control == gamepad::Control::Count) {
@@ -411,7 +429,18 @@ std::shared_ptr<const ControllerModel> LoadControllerModel(const QString& pack_d
             return {};
         }
         auto& node = model->nodes[static_cast<size_t>(*found)];
-        node.housing = part.value(QStringLiteral("role")).toString() == QStringLiteral("housing");
+        const auto role = part.value(QStringLiteral("role")).toString();
+        node.housing = role == QStringLiteral("housing");
+        node.decoration = role == QStringLiteral("decoration");
+        if (part.contains(QStringLiteral("playerLight"))) {
+            const int light = part.value(QStringLiteral("playerLight")).toInt();
+            if (light < 1 || light > 4 || !node.decoration || !node.controls.empty() ||
+                !part.value(QStringLiteral("motion")).isNull()) {
+                error = QStringLiteral("Invalid player indicator %1").arg(node_name);
+                return {};
+            }
+            node.player_light = static_cast<uint8_t>(1U << (light - 1));
+        }
         const auto motion = part.value(QStringLiteral("motion")).toObject();
         if (motion.isEmpty())
             continue;
@@ -458,7 +487,12 @@ std::shared_ptr<const ControllerModel> LoadControllerModel(const QString& pack_d
         MarkSupported(*model, rig_motion.click);
         node.motion = rig_motion;
     }
-    return std::make_shared<const ControllerModel>(std::move(*model));
+    return std::make_shared<ControllerModel>(std::move(*model));
+}
+
+std::shared_ptr<const ControllerModel> LoadControllerModel(const QString& pack_directory, QStringList& warnings,
+                                                           QString& error) {
+    return ReadControllerModel(pack_directory, warnings, error);
 }
 
 std::shared_ptr<const ControllerModel> SharedControllerModel(const QString& pack_directory, QStringList& warnings,
@@ -471,9 +505,16 @@ std::shared_ptr<const ControllerModel> SharedControllerModel(const QString& pack
         return found->second.first;
     }
     QStringList loaded_warnings;
-    auto model = LoadControllerModel(pack_directory, loaded_warnings, error);
-    if (model)
+    auto model = ReadControllerModel(pack_directory, loaded_warnings, error);
+    if (model) {
+        // QByteArray shares immutable buffers. Keep each variant's material, pivots and controls local.
+        static QSet<QByteArray> buffers;
+        for (auto& mesh : model->meshes) {
+            mesh.vertices = *buffers.insert(mesh.vertices);
+            mesh.indices = *buffers.insert(mesh.indices);
+        }
         cache.emplace(pack_directory, std::pair{model, loaded_warnings});
+    }
     warnings += loaded_warnings;
     return model;
 }
