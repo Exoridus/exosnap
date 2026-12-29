@@ -577,6 +577,36 @@ TEST(RecordViewModelAdapterTest, CachedStillSurvivesRefreshAndOtherTargetsKeepAP
     EXPECT_FALSE(stills.contains(QStringLiteral("window:74")));
 }
 
+TEST(RecordViewModelAdapterTest, RetiresMissingStillUrlsAndRejectsLateDisplayFrames) {
+    RecordViewModel source;
+    source.targets = {
+        {engine::CaptureTarget::Kind::Monitor, 41, "Display"},
+        {engine::CaptureTarget::Kind::Window, 73, "Document"},
+    };
+    RecordViewModelAdapter adapter(&source);
+    SeedWindowIdentities(adapter, source);
+    const auto window = QStringLiteral("window:73");
+    const auto display = QStringLiteral("display:41");
+    adapter.setTargetStill(display, QStringLiteral("display-url"));
+    adapter.setTargetStillUnavailable(display);
+    adapter.setTargetStill(window, QStringLiteral("window-url"));
+    int changes = 0;
+    QObject::connect(&adapter, &RecordViewModelAdapter::targetStillOptionsChanged, [&changes] { ++changes; });
+
+    source.targets.erase(source.targets.begin());
+    ++source.targets_revision;
+    adapter.synchronize();
+    EXPECT_FALSE(adapter.targetVisible(display));
+    adapter.setTargetStill(display, QStringLiteral("late-url"));
+    EXPECT_FALSE(adapter.targetStillOptions().contains(display));
+    EXPECT_TRUE(adapter.targetStillOptions().contains(window));
+    EXPECT_EQ(changes, 1);
+
+    adapter.setSource(nullptr);
+    EXPECT_TRUE(adapter.targetStillOptions().isEmpty());
+    EXPECT_EQ(changes, 2);
+}
+
 TEST(RecordViewModelAdapterTest, VisibleIdentitiesAreForwardedOnceInLayoutOrder) {
     RecordViewModel source;
     source.targets = {

@@ -411,6 +411,7 @@ class RecordViewModelAdapter : public QObject {
     QVariantList target_options_;
     QVariantList display_target_options_;
     QVariantList window_target_options_;
+    QSet<QString> target_identities_;
     QHash<QString, QString> target_stills_;
     QSet<QString> stale_target_stills_;
     QStringList visible_target_identities_;
