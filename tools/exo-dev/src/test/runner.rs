@@ -7,7 +7,7 @@
 //! source identity is taken under that lock before the build and again before
 //! the receipt, so a change made to the working tree mid-run is reported as
 //! drift rather than attributed to the result. Every run that got the tree
-//! publishes a receipt, including a failing one: a broken run must never leave
+//! and validated its ownership publishes a receipt, including failures. A broken run must never leave
 //! an older successful receipt standing as its outcome. `reusable` is the one
 //! field a consumer reads.
 //!
@@ -106,8 +106,7 @@ pub struct RunResult {
     /// The full ctest output.
     pub log: PathBuf,
     pub receipt_path: PathBuf,
-    /// This run's receipt, for a run that got the tree lock. A run that did
-    /// not writes none: the file belongs to whoever holds the tree.
+    /// Only a run that locked and validated the tree can publish a receipt.
     pub receipt: Option<Receipt>,
     pub receipt_published: bool,
 }
@@ -379,7 +378,7 @@ pub fn run(options: &Options, host: &dyn Host, console: &mut Console) -> RunResu
 
     if !build_dir.is_dir() {
         console.line(format!(
-            "Build dir '{}' does not exist. Configure it first (cmake --preset ...) or pass --build-dir.",
+            "Build dir '{}' does not exist. Use the existing primary checkout and its configured preset. For first setup see docs/dev/build-and-test.md.",
             build_dir.display()
         ));
         return RunResult {
@@ -558,6 +557,9 @@ impl Run<'_> {
                 self.build_dir.display()
             ));
         }
+        if let Err(error) = self.check_build_tree() {
+            return self.did_not_start(&error);
+        }
         self.tree_mark = Some(tree.child_env());
 
         let exit_code = match self.invoke() {
@@ -574,15 +576,48 @@ impl Run<'_> {
         exit_code
     }
 
-    /// The run never held the tree. No receipt: the file describes the tree,
-    /// the tree belongs to another run, and publishing would replace its
-    /// verdict with this run's inability to start.
+    fn check_build_tree(&self) -> anyhow::Result<()> {
+        let root = &self.options.repo_root;
+        if !root.join("CMakeLists.txt").try_exists()?
+            && !root.join("CMakePresets.json").try_exists()?
+        {
+            return Ok(());
+        }
+        let cache = self.build_dir.join("CMakeCache.txt");
+        for (key, expected) in [
+            ("CMAKE_HOME_DIRECTORY", root),
+            ("CMAKE_CACHEFILE_DIR", &self.build_dir),
+        ] {
+            let recorded = freshness::cache_value(&cache, key)
+                .with_context(|| format!("missing {key} in {}", cache.display()))?;
+            let actual = std::fs::canonicalize(&recorded)
+                .with_context(|| format!("cannot resolve {key}={recorded}"))?;
+            anyhow::ensure!(
+                actual == std::fs::canonicalize(expected)?,
+                "{key}={recorded} does not match {}. Use the build configured here.",
+                expected.display()
+            );
+        }
+        if let Some(config) = freshness::cache_value(&cache, "CMAKE_BUILD_TYPE")
+            && !config.is_empty()
+            && !config.eq_ignore_ascii_case(&self.options.config)
+            && freshness::cache_value(&cache, "CMAKE_CONFIGURATION_TYPES").is_none()
+        {
+            anyhow::bail!(
+                "CMAKE_BUILD_TYPE={config} does not match --config {}",
+                self.options.config
+            );
+        }
+        Ok(())
+    }
+
+    /// A rejected tree can belong to another checkout. Preserve its receipt.
     fn did_not_start(&mut self, error: &anyhow::Error) -> i32 {
         self.console
             .line(format!("The test run did not start: {error:#}"));
         if self.receipt_path.is_file() {
             self.console.line(format!(
-                "No receipt was written: {} belongs to the run that holds this tree.",
+                "No receipt was written: {} belongs to a different run.",
                 self.receipt_path.display()
             ));
         }

@@ -354,6 +354,53 @@ fn a_failed_build_stops_before_the_suite_runs_and_says_so_in_the_receipt() {
 }
 
 #[test]
+fn a_foreign_build_tree_cannot_certify_the_current_checkout() {
+    let repo = exo_dev::test_support::fixture_repo_committed(&[
+        (".qt-version", "6.12.0\n"),
+        ("CMakeLists.txt", "project(exosnap NONE)\n"),
+    ]);
+    let (_root, build) = configured_tree("");
+    let receipt = build.join("Testing/last-run-receipt.json");
+    std::fs::create_dir_all(receipt.parent().unwrap()).unwrap();
+    std::fs::write(&receipt, "previous owner").unwrap();
+    let result = run(&Options {
+        no_build: false,
+        allow_stale: false,
+        ..options(repo.path(), &build)
+    });
+    assert_eq!(result.code(), 4, "{}", result.output);
+    assert!(result.output.contains("CMAKE_HOME_DIRECTORY"));
+    assert_eq!(std::fs::read_to_string(receipt).unwrap(), "previous owner");
+}
+
+#[test]
+fn a_moved_or_mislabelled_build_cannot_replace_test_evidence() {
+    let repo = exo_dev::test_support::fixture_repo_committed(&[
+        (".qt-version", "6.12.0\n"),
+        ("CMakeLists.txt", "project(exosnap NONE)\n"),
+    ]);
+    let build = hand_written_tree("");
+    for (recorded, mismatch) in [
+        (repo.path(), "CMAKE_CACHEFILE_DIR"),
+        (build.path(), "CMAKE_BUILD_TYPE"),
+    ] {
+        std::fs::write(
+            build.path().join("CMakeCache.txt"),
+            format!(
+                "CMAKE_HOME_DIRECTORY:INTERNAL={}\nCMAKE_CACHEFILE_DIR:INTERNAL={}\nCMAKE_BUILD_TYPE:STRING=Release\n",
+                repo.path().display(),
+                recorded.display()
+            ),
+        )
+        .unwrap();
+        let result = run(&options(repo.path(), build.path()));
+        assert_eq!(result.code(), 4, "{}", result.output);
+        assert!(result.output.contains(mismatch), "{}", result.output);
+        assert!(!build.path().join("Testing/last-run-receipt.json").exists());
+    }
+}
+
+#[test]
 fn a_failing_run_replaces_an_older_successful_receipt() {
     let repo = source_repo();
     let (_root, build) = configured_tree("");
