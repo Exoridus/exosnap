@@ -75,6 +75,7 @@ struct WaveformCacheService::OverviewCursor {
     std::shared_ptr<engine::WaveformStreamWriter> builder;
     std::unique_ptr<CountingDecoder> decoder;
     std::uint64_t generation = 0;
+    std::uint64_t request_id = 0;
     std::uint64_t last_used = 0;
     std::uint64_t consumed_samples = 0;
     std::size_t working_bytes = 0;
@@ -142,23 +143,14 @@ std::unique_ptr<engine::WaveformAudioDecoder> WaveformCacheService::openDecoder(
 void WaveformCacheService::releaseSources() {
     {
         std::lock_guard lock(mutex_);
-        cancel_running_ = true;
-        cancel_pcm_ = true;
+        resetAnalysisLocked();
         release_pcm_cursor_ = true;
-        cleanup_overviews_ = true;
         visible_interests_.clear();
         interest_distances_.clear();
         source_access_.clear();
-        requested_jobs_.clear();
-        queue_.clear();
-        pcm_queue_.clear();
-        availability_checks_.clear();
-        for (auto& [key, writer] : provisional_writers_)
-            retired_writers_.push_back(std::move(writer));
-        provisional_writers_.clear();
-        provisional_working_bytes_ = 0;
     }
     cv_.notify_all();
+    emit pcmInterestsInvalidated({});
 }
 
 void WaveformCacheService::setVisibleInterest(std::uint64_t clip, const QString& key, qint64 distance_us) {
@@ -224,13 +216,16 @@ QString WaveformCacheService::request(const engine::WaveformSourceKey& source, c
             requested.proof = access->second.proof;
             requested.persistent = bool(requested.proof);
         }
-        if (!requested_jobs_.contains(key) && requested_jobs_.size() >= kMaxLayouts)
-            requested_jobs_.erase(requested_jobs_.begin());
-        requested_jobs_[key] = requested;
         auto& status = status_[key];
-        if (status.state == State::Queued || status.state == State::Analyzing)
+        const auto prior = requested_jobs_.find(key);
+        const bool active = prior != requested_jobs_.end();
+        if (!active && requested_jobs_.size() >= kMaxLayouts)
+            requested_jobs_.erase(requested_jobs_.begin());
+        requested.request_id = active && status.state != State::Failed ? prior->second.request_id : ++next_request_id_;
+        requested_jobs_[key] = requested;
+        if (active && (status.state == State::Queued || status.state == State::Analyzing))
             return qkey;
-        if (status.state == State::Ready) {
+        if (active && status.state == State::Ready) {
             availability_checks_[key] = requested;
         } else {
             status.state = State::Queued;
@@ -294,34 +289,38 @@ bool WaveformCacheService::foregroundBusy() const {
     return busy_;
 }
 
+void WaveformCacheService::resetAnalysisLocked() {
+    ++generation_;
+    cleanup_overviews_ = true;
+    cancel_pcm_ = true;
+    pcm_queue_.clear();
+    pcm_interests_.clear();
+    pcm_entries_.clear();
+    pcm_lru_.clear();
+    queue_.clear();
+    availability_checks_.clear();
+    requested_jobs_.clear();
+    if (running_)
+        cancel_running_ = true;
+    status_.clear();
+    in_progress_.reset();
+    in_progress_key_.clear();
+    layouts_.clear();
+    for (auto& [key, writer] : provisional_writers_)
+        retired_writers_.push_back(std::move(writer));
+    provisional_writers_.clear();
+    provisional_working_bytes_ = 0;
+    pending_blocks_.clear();
+    blocks_.clear();
+    block_lru_.clear();
+}
+
 qint64 WaveformCacheService::clearCache() {
     qint64 released = 0;
     {
         std::lock_guard lock(mutex_);
         released = static_cast<qint64>(store_->Retire());
-        ++generation_;
-        cleanup_overviews_ = true;
-        cancel_pcm_ = true;
-        pcm_queue_.clear();
-        pcm_interests_.clear();
-        pcm_entries_.clear();
-        pcm_lru_.clear();
-        queue_.clear();
-        availability_checks_.clear();
-        requested_jobs_.clear();
-        if (running_)
-            cancel_running_ = true;
-        status_.clear();
-        in_progress_.reset();
-        in_progress_key_.clear();
-        layouts_.clear();
-        for (auto& [key, writer] : provisional_writers_)
-            retired_writers_.push_back(std::move(writer));
-        provisional_writers_.clear();
-        provisional_working_bytes_ = 0;
-        pending_blocks_.clear();
-        blocks_.clear();
-        block_lru_.clear();
+        resetAnalysisLocked();
     }
     cv_.notify_all();
     emit pcmInterestsInvalidated({});
@@ -824,7 +823,7 @@ void WaveformCacheService::workerLoop() {
         bool retired_job = false;
         {
             std::lock_guard lock(mutex_);
-            retired_job = !requested_jobs_.contains(job->key);
+            retired_job = cancel_running_ || !currentRequestLocked(job->key, job->request_id);
         }
         if (retired_job)
             discardOverview(job->key);
@@ -843,20 +842,16 @@ void WaveformCacheService::checkAvailability(const Job& job, std::uint64_t gener
     {
         std::lock_guard lock(mutex_);
         const auto status = status_.find(job.key);
-        if (generation != generation_ || status == status_.end() || status->second.state != State::Ready ||
-            status->second.source_available == available)
+        if (generation != generation_ || !currentRequestLocked(job.key, job.request_id) || status == status_.end() ||
+            status->second.state != State::Ready || status->second.source_available == available)
             return;
         status->second.source_available = available;
     }
     QMetaObject::invokeMethod(
         this,
-        [this, key = QString::fromStdString(job.key), available, generation]() {
-            {
-                std::lock_guard lock(mutex_);
-                if (generation != generation_)
-                    return;
-            }
-            emit sourceAvailabilityChanged(key, available);
+        [this, key = QString::fromStdString(job.key), available, id = job.request_id]() {
+            if (currentRequest(key, id))
+                emit sourceAvailabilityChanged(key, available);
         },
         Qt::QueuedConnection);
 }
@@ -1030,38 +1025,57 @@ void WaveformCacheService::publishProgressBlocks(const Job& job, engine::Wavefor
     }
 }
 
-bool WaveformCacheService::setStatus(const std::string& key, const Status& status,
-                                     std::optional<std::uint64_t> generation) {
+bool WaveformCacheService::currentRequest(const QString& key, std::uint64_t request_id) const {
+    std::lock_guard lock(mutex_);
+    return currentRequestLocked(key.toStdString(), request_id);
+}
+
+bool WaveformCacheService::currentRequestLocked(const std::string& key, std::uint64_t request_id) const {
+    const auto request = requested_jobs_.find(key);
+    return request != requested_jobs_.end() && request->second.request_id == request_id;
+}
+
+bool WaveformCacheService::setStatus(const Job& job, const Status& status) {
     bool availability_changed = false;
     {
         std::lock_guard lock(mutex_);
-        if (generation && *generation != generation_)
+        if (cancel_running_ || !currentRequestLocked(job.key, job.request_id))
             return false;
-        auto& current = status_[key];
+        auto& current = status_[job.key];
         availability_changed = current.source_available != status.source_available;
         current = status;
     }
-    const QString qkey = QString::fromStdString(key);
-    const bool available = status.source_available;
     if (availability_changed) {
         QMetaObject::invokeMethod(
-            this, [this, qkey, available]() { emit sourceAvailabilityChanged(qkey, available); }, Qt::QueuedConnection);
+            this,
+            [this, key = QString::fromStdString(job.key), available = status.source_available, id = job.request_id]() {
+                if (currentRequest(key, id))
+                    emit sourceAvailabilityChanged(key, available);
+            },
+            Qt::QueuedConnection);
     }
     return true;
 }
 
-void WaveformCacheService::postProgress(const std::string& key, std::uint64_t completed, std::uint64_t total,
-                                        std::uint64_t generation) {
-    const QString qkey = QString::fromStdString(key);
+void WaveformCacheService::postProgress(const Job& job, std::uint64_t completed, std::uint64_t total) {
     QMetaObject::invokeMethod(
         this,
-        [this, qkey, completed, total, generation]() {
-            {
-                std::lock_guard lock(mutex_);
-                if (generation != generation_)
-                    return;
-            }
-            emit progress(qkey, static_cast<qint64>(completed), static_cast<qint64>(total));
+        [this, key = QString::fromStdString(job.key), completed, total, id = job.request_id]() {
+            if (currentRequest(key, id))
+                emit progress(key, static_cast<qint64>(completed), static_cast<qint64>(total));
+        },
+        Qt::QueuedConnection);
+}
+
+void WaveformCacheService::publishReady(const Job& job, std::uint64_t samples, bool available) {
+    if (!setStatus(job, Status{State::Ready, available, samples, samples}))
+        return;
+    postProgress(job, samples, samples);
+    QMetaObject::invokeMethod(
+        this,
+        [this, key = QString::fromStdString(job.key), id = job.request_id] {
+            if (currentRequest(key, id))
+                emit ready(key);
         },
         Qt::QueuedConnection);
 }
@@ -1087,9 +1101,10 @@ void WaveformCacheService::purgeOverviews() {
     std::vector<std::string> retired;
     {
         std::lock_guard lock(mutex_);
-        for (const auto& [key, cursor] : overview_cursors_)
-            if (cursor->generation != generation_ || !requested_jobs_.contains(key))
+        for (const auto& [key, cursor] : overview_cursors_) {
+            if (!currentRequestLocked(key, cursor->request_id))
                 retired.push_back(key);
+        }
     }
     for (const auto& key : retired)
         discardOverview(key);
@@ -1101,28 +1116,24 @@ void WaveformCacheService::runJob(const Job& job) {
     {
         std::lock_guard lock(mutex_);
         generation = generation_;
-        if (cancel_running_ || !requested_jobs_.contains(job.key))
+        if (cancel_running_ || !currentRequestLocked(job.key, job.request_id))
             return;
     }
     const auto fail = [&](const QString& reason, bool available = true) {
         discardOverview(job.key);
-        if (!setStatus(job.key, Status{State::Failed, available, job.sample_count, 0}, generation))
+        if (!setStatus(job, Status{State::Failed, available, job.sample_count, 0}))
             return;
         QMetaObject::invokeMethod(
             this,
-            [this, qkey, reason, generation] {
-                {
-                    std::lock_guard lock(mutex_);
-                    if (generation != generation_)
-                        return;
-                }
-                emit failed(qkey, reason);
+            [this, qkey, reason, id = job.request_id] {
+                if (currentRequest(qkey, id))
+                    emit failed(qkey, reason);
             },
             Qt::QueuedConnection);
     };
     const auto defer = [&] {
         std::lock_guard lock(mutex_);
-        if (generation != generation_ || cancel_running_ || !requested_jobs_.contains(job.key))
+        if (generation != generation_ || cancel_running_ || !currentRequestLocked(job.key, job.request_id))
             return;
         deferred_overviews_[job.key] = std::chrono::steady_clock::now() + std::chrono::milliseconds(50);
         queue_.push_back(job);
@@ -1134,7 +1145,7 @@ void WaveformCacheService::runJob(const Job& job) {
         }
     };
     auto found = overview_cursors_.find(job.key);
-    if (found != overview_cursors_.end() && found->second->generation != generation) {
+    if (found != overview_cursors_.end() && found->second->request_id != job.request_id) {
         discardOverview(job.key);
         found = overview_cursors_.end();
     }
@@ -1144,20 +1155,7 @@ void WaveformCacheService::runJob(const Job& job) {
             if (const auto layout = layoutFor(job.key)) {
                 std::error_code availability_error;
                 const bool available = job.access || std::filesystem::is_regular_file(job.path, availability_error);
-                setStatus(job.key, Status{State::Ready, available, layout->sample_count, layout->sample_count},
-                          generation);
-                postProgress(job.key, layout->sample_count, layout->sample_count, generation);
-                QMetaObject::invokeMethod(
-                    this,
-                    [this, qkey, generation] {
-                        {
-                            std::lock_guard lock(mutex_);
-                            if (generation != generation_)
-                                return;
-                        }
-                        emit ready(qkey);
-                    },
-                    Qt::QueuedConnection);
+                publishReady(job, layout->sample_count, available);
                 return;
             }
         }
@@ -1168,6 +1166,7 @@ void WaveformCacheService::runJob(const Job& job) {
         }
         auto cursor = std::make_unique<OverviewCursor>();
         cursor->generation = generation;
+        cursor->request_id = job.request_id;
         engine::MediaCacheWriteFailure failure = engine::MediaCacheWriteFailure::None;
         cursor->builder = engine::WaveformStreamWriter::Open(*store_, job.key, job.sample_count, error, &failure);
         if (!cursor->builder) {
@@ -1203,7 +1202,7 @@ void WaveformCacheService::runJob(const Job& job) {
             analysis_peak_bytes_ = std::max(analysis_peak_bytes_, overview_working_bytes_ + provisional_working_bytes_);
         }
         overview_cursors_.emplace(job.key, std::move(cursor));
-        if (!setStatus(job.key, Status{State::Analyzing, true, job.sample_count, 0}, generation)) {
+        if (!setStatus(job, Status{State::Analyzing, true, job.sample_count, 0})) {
             discardOverview(job.key);
             return;
         }
@@ -1282,11 +1281,11 @@ void WaveformCacheService::runJob(const Job& job) {
     const auto now = std::chrono::steady_clock::now();
     if (now - cursor.last_progress >= kProgressInterval) {
         cursor.last_progress = now;
-        postProgress(job.key, completed, job.sample_count, generation);
+        postProgress(job, completed, job.sample_count);
     }
     if (cursor.consumed_samples < job.sample_count) {
         std::lock_guard lock(mutex_);
-        if (generation == generation_ && !cancel_running_ && requested_jobs_.contains(job.key))
+        if (generation == generation_ && !cancel_running_ && currentRequestLocked(job.key, job.request_id))
             queue_.push_back(job);
         return;
     }
@@ -1324,20 +1323,7 @@ void WaveformCacheService::runJob(const Job& job) {
     }
     discardOverview(job.key);
     overview_phase_.store("publishing-ready", std::memory_order_relaxed);
-    if (!setStatus(job.key, Status{State::Ready, true, job.sample_count, job.sample_count}, generation))
-        return;
-    postProgress(job.key, job.sample_count, job.sample_count, generation);
-    QMetaObject::invokeMethod(
-        this,
-        [this, qkey, generation] {
-            {
-                std::lock_guard lock(mutex_);
-                if (generation != generation_)
-                    return;
-            }
-            emit ready(qkey);
-        },
-        Qt::QueuedConnection);
+    publishReady(job, job.sample_count, true);
 }
 
 } // namespace exosnap

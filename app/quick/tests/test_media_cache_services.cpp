@@ -585,6 +585,44 @@ TEST(WaveformCacheService, PartialResultsAreReadableAndCancellationPublishesNoth
     EXPECT_EQ(FilesWithSuffix(fixture.root, ".tmp"), 0u);
 }
 
+TEST(WaveformCacheService, CancelAndImmediateRequestRestartAnInFlightDecode) {
+    WaveformFixture fixture;
+    fixture.control->gated = true;
+    auto service = fixture.Service();
+    const auto source = SourceKey(45);
+    const auto key = service->request(source, fixture.source_path, kThreeSecondsUs);
+    const bool decoding = WaitFor([&] { return fixture.control->opens.load() == 1; });
+    service->cancel(key);
+    const auto replacement = service->request(source, fixture.source_path, kThreeSecondsUs);
+    fixture.control->Open();
+    ASSERT_TRUE(decoding);
+    EXPECT_EQ(key, replacement);
+    ASSERT_TRUE(WaitFor([&] { return service->state(key) == WaveformCacheService::State::Ready; }));
+    EXPECT_EQ(fixture.control->opens.load(), 2);
+    EXPECT_EQ(service->completedSamples(key), 3 * 48000);
+}
+
+TEST(WaveformCacheService, ReleasingSourcesRetiresQueuedOverviewAndPcmRequests) {
+    WaveformFixture fixture;
+    auto service = fixture.Service();
+    service->setForegroundBusy(true);
+    const auto source = SourceKey(46);
+    const auto key = service->request(source, fixture.source_path, kThreeSecondsUs);
+    const auto ticket = service->requestPcmWindow(key, 0, 128, 1);
+    ASSERT_NE(ticket, 0u);
+    service->releaseSources();
+    EXPECT_EQ(service->state(key), WaveformCacheService::State::Unknown);
+    EXPECT_EQ(service->pcmWindow(ticket).state, WaveformCacheService::DetailState::Unavailable);
+    EXPECT_EQ(service->request(source, fixture.source_path, kThreeSecondsUs), key);
+    const auto next = service->requestPcmWindow(key, 0, 128, 2);
+    ASSERT_NE(next, 0u);
+    service->setForegroundBusy(false);
+    EXPECT_TRUE(WaitFor([&] {
+        return service->state(key) == WaveformCacheService::State::Ready &&
+               service->pcmWindow(next).state == WaveformCacheService::DetailState::Ready;
+    }));
+}
+
 TEST(WaveformCacheService, ClearDropsQueuedProgressAndPrivateStaging) {
     WaveformFixture fixture;
     fixture.control->gated = true;
