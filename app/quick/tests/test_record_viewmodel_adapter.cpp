@@ -1,3 +1,4 @@
+#include "CaptureTargetStillProvider.h"
 #include "RecordViewModelAdapter.h"
 
 #include "viewmodels/RecordViewModel.h"
@@ -11,6 +12,23 @@
 
 namespace exosnap::quick {
 namespace {
+
+TEST(CaptureTargetStillProviderTest, EvictionAndReappearanceUseFreshGenerationTokens) {
+    CaptureTargetStillProvider provider;
+    const auto window = QStringLiteral("window:73");
+    QImage still(4, 4, QImage::Format_RGB32);
+    still.fill(Qt::blue);
+    const auto first = provider.submitStill(window, still);
+    provider.retainOnly({});
+    EXPECT_TRUE(provider.requestImage(QStringLiteral("window-73"), nullptr, {}).isNull());
+    const auto other = provider.submitStill(QStringLiteral("window:74"), still);
+    still.fill(Qt::red);
+    const auto replacement = provider.submitStill(window, still);
+    EXPECT_NE(first, replacement);
+    EXPECT_NE(first.section('/', -1), other.section('/', -1));
+    EXPECT_NE(other.section('/', -1), replacement.section('/', -1));
+    EXPECT_EQ(provider.requestImage(replacement.section('/', -2), nullptr, {}), still);
+}
 
 void SeedWindowIdentities(RecordViewModelAdapter& adapter, const RecordViewModel& source) {
     QHash<quintptr, QString> identities;

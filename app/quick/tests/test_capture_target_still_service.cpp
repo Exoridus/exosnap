@@ -118,6 +118,7 @@ void ensureApplication() {
     static char* argv[] = {program_name, nullptr};
     static int argc = 1;
     static const QCoreApplication app(argc, argv);
+    exosnap::diagnostics::AppLog::setMinSeverity(exosnap::diagnostics::LogSeverity::Debug);
 }
 
 auto captureItemsCreated() {

@@ -40,11 +40,11 @@ QImage CaptureTargetStillProvider::requestImage(const QString& id, QSize* size, 
 
 QString CaptureTargetStillProvider::submitStill(const QString& identity, QImage image) {
     const QString key = providerKey(identity);
-    unsigned generation = 0;
+    quint64 generation = 0;
     {
         QMutexLocker lock(&mutex_);
         stills_.insert(key, std::move(image));
-        generation = ++generations_[key];
+        generation = ++generation_;
     }
     return QStringLiteral("image://%1/%2/%3").arg(providerId(), key, QString::number(generation));
 }
@@ -58,9 +58,6 @@ void CaptureTargetStillProvider::retainOnly(const QSet<QString>& identities) {
     QMutexLocker lock(&mutex_);
     for (auto it = stills_.begin(); it != stills_.end();)
         it = keys.contains(it.key()) ? std::next(it) : stills_.erase(it);
-    // The generations of a dropped key are NOT forgotten. A window that comes
-    // back would otherwise reuse generation 1, and QML would answer that URL
-    // out of its pixmap cache with the pixels of the previous window.
 }
 
 } // namespace exosnap::quick
