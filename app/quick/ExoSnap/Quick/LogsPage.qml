@@ -27,7 +27,7 @@ Item {
     // The DestinationReady contract and a direct logs request both wait on this
     // surface existing, and the workspace focuses it once it does.
     function focusPrimary(): void {
-        logView.forceActiveFocus();
+        logView.focusPrimary();
     }
 
     // The log has no addressable landmarks — every row is the same kind of thing
@@ -218,6 +218,8 @@ Item {
                     // reveal and its restore both do. Imperative sync rather
                     // than a binding, so the user's own typing is not fighting
                     // a binding for ownership of the field's text.
+                    // A first reveal sets the filter before this lazy page exists.
+                    Component.onCompleted: logSearchField.text = root.logs.searchQuery
                     Connections {
                         target: root.logs
 

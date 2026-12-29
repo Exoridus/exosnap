@@ -1,3 +1,5 @@
+pragma ComponentBehavior: Bound
+
 import QtQuick
 import QtQuick.Controls.Basic
 
@@ -77,6 +79,13 @@ Control {
                           : root.capturing ? qsTr("Press a key combination")
                           : root.bindingText !== "" ? root.bindingText : qsTr("Not set")
 
+    // A hidden StackLayout page can keep keyboard focus. Leaving it must
+    // release the capture so the owner can resume global registrations.
+    onVisibleChanged: {
+        if (!root.visible && root.activeFocus)
+            root.focus = false;
+    }
+
     onActiveFocusChanged: {
         root.heldModifiers = 0;
         if (root.activeFocus)
@@ -86,6 +95,8 @@ Control {
     }
 
     Keys.onPressed: event => {
+        if (!root.capturing)
+            return;
         const chord = event.modifiers & (Qt.ControlModifier | Qt.AltModifier | Qt.ShiftModifier | Qt.MetaModifier);
         if ((event.key === Qt.Key_Tab || event.key === Qt.Key_Backtab)
                 && (chord & ~Qt.ShiftModifier) === 0) {
@@ -113,6 +124,8 @@ Control {
             clearAction.forceActiveFocus(Qt.TabFocusReason);
     }
     Keys.onReleased: event => {
+        if (!root.capturing)
+            return;
         const bit = root.modifierBit(event.key);
         if (bit !== 0)
             root.heldModifiers = root.heldModifiers & ~bit;

@@ -62,6 +62,45 @@ TestCase {
         verify(control.activeFocus);
     }
 
+    Component {
+        id: tabChain
+
+        Item {
+            property alias group: group
+            property alias after: after
+            ExoSegmentedControl {
+                id: group
+                options: ["All", "Info", "Issues"]
+            }
+            TextInput {
+                id: after
+                activeFocusOnTab: true
+            }
+        }
+    }
+
+    function test_tab_skips_the_individual_radio_buttons() {
+        const host = createTemporaryObject(tabChain, testCase);
+        host.group.forceActiveFocus();
+        keyClick(Qt.Key_Tab);
+        verify(host.after.activeFocus);
+        keyClick(Qt.Key_Backtab, Qt.ShiftModifier);
+        verify(host.group.activeFocus);
+    }
+
+    function test_empty_options_do_not_emit_an_invalid_index() {
+        const control = createTemporaryObject(segmentedComponent, testCase);
+        const spy = createTemporaryObject(signalSpyComponent, testCase, {
+            target: control,
+            signalName: "selected"
+        });
+        control.forceActiveFocus();
+        control.options = [];
+        keyClick(Qt.Key_End);
+        keyClick(Qt.Key_Home);
+        compare(spy.count, 0);
+    }
+
     function test_arrows_move_the_selection_and_wrap() {
         let control = createTemporaryObject(segmentedComponent, testCase);
         verify(control);
@@ -88,6 +127,18 @@ TestCase {
         keyClick(Qt.Key_Up);
         compare(control.currentIndex, 1);
         compare(spy.count, 5);
+    }
+
+    function test_pointer_then_arrows_do_not_leave_an_old_button_armed() {
+        const control = createTemporaryObject(segmentedComponent, testCase);
+        control.selected.connect(index => { control.currentIndex = index; });
+        mouseClick(control, control.width / 2, control.height / 2);
+        compare(control.currentIndex, 1);
+        keyClick(Qt.Key_Right);
+        compare(control.currentIndex, 2);
+        keyClick(Qt.Key_Space);
+        compare(control.currentIndex, 2);
+        verify(control.activeFocus);
     }
 
     function test_home_and_end_reach_the_ends() {
