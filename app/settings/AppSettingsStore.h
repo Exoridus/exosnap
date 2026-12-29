@@ -202,24 +202,28 @@ class AppSettingsStore {
 
     [[nodiscard]] PersistedAppSettings Load() const;
 
+    [[nodiscard]] SettingsWriteDecision WriteDecision(SettingsLoadOutcome outcome, SettingsWriteIntent intent) const {
+        return ResolveSettingsWrite(outcome, unreadable_file_preserved_, intent);
+    }
+
     // Returns false when the settings could not be persisted: no path is
-    // configured, or QSettings reported an error after sync(). The result is
+    // configured, a failed load is still protected, or sync failed. The result is
     // [[nodiscard]] on purpose — ignoring it is how a failed write used to
     // become an invisible loss of the user's change.
     [[nodiscard]] bool Save(const PersistedAppSettings& settings) const;
 
     // Move an existing settings file aside to "<settings.ini>.corrupt" so that
-    // an unreadable file is preserved rather than overwritten. Called exactly
-    // once, immediately before the first write that follows a
-    // SettingsLoadOutcome::ReadFailed load. Any earlier backup is replaced —
+    // an unreadable file is preserved before saving a deliberate edit.
+    // A failed attempt can be retried on the next edit. Any earlier backup is replaced -
     // one unreadable file is kept, not a growing pile. Returns true when a
     // backup was made and writes its path to `out_backup_path` if given.
-    bool BackupUnreadableFile(QString* out_backup_path = nullptr) const;
+    bool BackupUnreadableFile(QString* out_backup_path = nullptr);
 
     [[nodiscard]] const QString& SettingsFilePath() const;
 
   private:
     QString settings_path_;
+    bool unreadable_file_preserved_ = false;
 };
 
 } // namespace exosnap

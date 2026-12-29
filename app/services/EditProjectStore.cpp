@@ -16,9 +16,19 @@ namespace {
 using edit::project::MaxBytes;
 constexpr qsizetype DigestBytes = 32;
 
+// QSaveFile resolves a destination symlink, including one whose target does
+// not yet exist. Check the directory entry itself before opening the writer.
+using FileType = std::filesystem::file_type;
+FileType DocumentType(const QString& path) {
+    if (path.isEmpty() || path.contains(QChar::Null))
+        return FileType::none;
+    std::error_code error;
+    return std::filesystem::symlink_status(QFileInfo(path).filesystemAbsoluteFilePath(), error).type();
+}
+
 QByteArray ReadDocument(const QString& path) {
     QFile file(path);
-    if (!file.open(QIODevice::ReadOnly) || file.size() < DigestBytes ||
+    if (DocumentType(path) != FileType::regular || !file.open(QIODevice::ReadOnly) || file.size() < DigestBytes ||
         file.size() > static_cast<qint64>(MaxBytes) + DigestBytes)
         return {};
     const auto bytes = file.read(MaxBytes + DigestBytes + 1);
@@ -63,6 +73,18 @@ bool ResolveReferences(edit::EditSnapshot& snapshot, const QString& path, bool w
         if (media.isEmpty() || media.contains(QChar::Null))
             return false;
         media = QDir::fromNativeSeparators(media);
+        // A Qt resource URL is absolute to QDir, but is not a media file.
+        // Preserve extended drive paths and UNC names for offline relinking.
+        auto name = QStringView(media);
+        if (name.startsWith(QLatin1String("//?/")))
+            name = name.sliced(4);
+        const auto colon = name.lastIndexOf(QLatin1Char(':'));
+        if (colon >= 0 && (colon != 1 || name.size() < 3 || name[2] != QLatin1Char('/') || !name[0].isLetter()))
+            return false;
+#ifdef Q_OS_WIN
+        if (QDir::isAbsolutePath(media) && !std::filesystem::path(media.toStdWString()).is_absolute())
+            return false;
+#endif
         if (writing) {
             if (!QDir::isAbsolutePath(media))
                 return false;
@@ -91,12 +113,8 @@ bool EditProjectStore::RemoveCheckpoint(const QString& path, const QByteArray& d
     lock.setStaleLockTime(0);
     if (!lock.tryLock(0))
         return false;
-    std::error_code error;
-    const auto status = std::filesystem::symlink_status(QFileInfo(path).filesystemAbsoluteFilePath(), error);
-    if (status.type() == std::filesystem::file_type::not_found)
+    if (DocumentType(path) == FileType::not_found)
         return true;
-    if (error || !std::filesystem::is_regular_file(status))
-        return false;
     const auto bytes = ReadDocument(path);
     return bytes.size() >= DigestBytes && bytes.last(DigestBytes) == digest &&
            Digest(QByteArrayView(bytes).chopped(DigestBytes)) == digest && QFile::remove(path);
@@ -117,8 +135,8 @@ QString EditProjectStore::Read(const QString& path, EditSnapshot& snapshot, Proj
         {reinterpret_cast<const uint8_t*>(payload.data()), static_cast<size_t>(payload.size())}, candidate, &settings);
     if (status == project::Status::Unsupported)
         return tr("This project uses an unsupported file version.");
-    if (status != project::Status::Ok || !ResolveReferences(candidate, path, false) ||
-        !Workspace{}.restoreProject(candidate))
+    if (status != project::Status::Ok || !Workspace{}.restoreProject(candidate) ||
+        !ResolveReferences(candidate, path, false))
         return tr("The project contains invalid editor data.");
     snapshot = std::move(candidate);
     state = std::move(settings);
@@ -139,22 +157,31 @@ QString EditProjectStore::Write(const QString& path, const QByteArray& expected,
                                  static_cast<qsizetype>(encoded->size()));
     const auto checksum = Digest(payload);
     QLockFile lock(path + QStringLiteral(".write-lock"));
+    lock.setStaleLockTime(0);
     if (!lock.tryLock(0))
         return tr("Another editor is writing this project.");
+    const auto destination_allowed = [&] {
+        const auto type = DocumentType(path);
+        if (checkpoint)
+            return type == FileType::not_found || type == FileType::regular;
+        return expected.isEmpty() ? type == FileType::not_found : type == FileType::regular;
+    };
+    if (!destination_allowed())
+        return expected.isEmpty() ? tr("Choose a new project filename to preserve the existing file.")
+                                  : tr("This project changed outside the editor. Use Save As to keep your edits.");
     QSaveFile file(path);
     if (!file.open(QIODevice::WriteOnly) || file.write(payload.data(), payload.size()) != payload.size() ||
         file.write(checksum) != checksum.size())
         return file.errorString();
-    if (!checkpoint) {
-        if (expected.isEmpty() && QFileInfo::exists(path))
-            return tr("Choose a new project filename to preserve the existing file.");
-        if (!expected.isEmpty()) {
-            const auto prior = ReadDocument(path);
-            if (prior.size() < DigestBytes || prior.last(DigestBytes) != expected ||
-                Digest(QByteArrayView(prior).chopped(DigestBytes)) != expected)
-                return tr("This project changed outside the editor. Use Save As to keep your edits.");
-        }
+    if (!checkpoint && !expected.isEmpty()) {
+        const auto prior = ReadDocument(path);
+        if (prior.size() < DigestBytes || prior.last(DigestBytes) != expected ||
+            Digest(QByteArrayView(prior).chopped(DigestBytes)) != expected)
+            return tr("This project changed outside the editor. Use Save As to keep your edits.");
     }
+    if (!destination_allowed())
+        return expected.isEmpty() ? tr("Choose a new project filename to preserve the existing file.")
+                                  : tr("This project changed outside the editor. Use Save As to keep your edits.");
     if (!file.commit())
         return file.errorString();
     digest = checksum;

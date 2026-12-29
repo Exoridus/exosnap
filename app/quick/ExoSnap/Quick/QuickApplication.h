@@ -90,7 +90,7 @@ namespace exosnap::quick {
 
 class QuickApplication {
   public:
-    QuickApplication();
+    explicit QuickApplication(PersistedAppSettings startup_settings);
     ~QuickApplication();
 
     QuickApplication(const QuickApplication&) = delete;
@@ -956,11 +956,7 @@ class QuickApplication {
     // runs on every config mirror sync, so without this the same line would be
     // written dozens of times per edit.
     std::string last_logged_dirty_field_;
-    // QCR-201. Set once the user has deliberately written over a settings file
-    // that failed to load: from then on the file is theirs again and every
-    // write, incidental ones included, is legitimate. See ResolveSettingsWrite.
-    bool settings_load_failure_superseded_ = false;
-    // Latched like preset_store_repaired_: the load happens in the constructor,
+    // Latched like preset_store_repaired_: the load happens before construction,
     // long before the notification manager is wired up in initializeNotifications().
     bool settings_load_failed_pending_ = false;
     // One warning per session for refused incidental writes — the geometry
