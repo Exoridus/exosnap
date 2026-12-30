@@ -22,6 +22,9 @@ namespace exosnap {
 namespace {
 
 constexpr int kSchemaVersion = 1;
+// One entry holds two Windows paths and a handful of scalar fields. Allow
+// even fully JSON-escaped long paths without buffering arbitrary files.
+constexpr qint64 kMaxEntryBytes = 1024 * 1024;
 
 QJsonObject EntryToJson(const RecoveryManifestEntry& e) {
     QJsonObject obj;
@@ -36,11 +39,12 @@ QJsonObject EntryToJson(const RecoveryManifestEntry& e) {
 }
 
 bool EntryFromJson(const QJsonObject& obj, RecoveryManifestEntry& out) {
-    const QString id = obj.value(QStringLiteral("id")).toString().trimmed();
-    if (id.isEmpty())
+    const QString id = obj.value(QStringLiteral("id")).toString();
+    if (id.isEmpty() || id != id.trimmed() || id.contains(QChar::Null))
         return false;
-    const QString artefact = obj.value(QStringLiteral("artefact_path")).toString().trimmed();
-    if (artefact.isEmpty())
+    const QString artefact = obj.value(QStringLiteral("artefact_path")).toString();
+    const QString destination = obj.value(QStringLiteral("final_output_path")).toString();
+    if (artefact.trimmed().isEmpty() || artefact.contains(QChar::Null) || destination.contains(QChar::Null))
         return false;
     const QString container = obj.value(QStringLiteral("intended_container")).toString().trimmed().toLower();
     if (container != QStringLiteral("mkv") && container != QStringLiteral("mp4"))
@@ -49,7 +53,7 @@ bool EntryFromJson(const QJsonObject& obj, RecoveryManifestEntry& out) {
     out.id = id;
     out.artefact_path = artefact;
     out.intended_container = container;
-    out.final_output_path = obj.value(QStringLiteral("final_output_path")).toString();
+    out.final_output_path = destination;
     out.started_at = obj.value(QStringLiteral("started_at")).toString();
     out.finalized = obj.value(QStringLiteral("finalized")).toBool(false);
     out.final_output_is_preferred = obj.value(QStringLiteral("final_output_is_preferred")).toBool(false);
@@ -57,10 +61,16 @@ bool EntryFromJson(const QJsonObject& obj, RecoveryManifestEntry& out) {
 }
 
 std::optional<QJsonObject> ReadEntry(const QString& path) {
+    const QFileInfo info(path);
+    if (info.isSymLink() || !info.isFile())
+        return std::nullopt;
     QFile file(path);
     if (!file.open(QIODevice::ReadOnly))
         return std::nullopt;
-    const auto document = QJsonDocument::fromJson(file.readAll());
+    const auto bytes = file.read(kMaxEntryBytes + 1);
+    if (file.error() != QFileDevice::NoError || bytes.size() > kMaxEntryBytes || bytes.size() != file.size())
+        return std::nullopt;
+    const auto document = QJsonDocument::fromJson(bytes);
     return document.isObject() ? std::optional(document.object()) : std::nullopt;
 }
 
@@ -198,7 +208,8 @@ bool RecoveryManifestStore::CommitEntry(const QString& id, const QJsonObject& re
     const auto path = EntryPath(id);
     const auto bytes = QJsonDocument(record).toJson(QJsonDocument::Compact);
     QSaveFile file(path);
-    if (!QDir().mkpath(EntriesDirectory()) || !file.open(QIODevice::WriteOnly) || file.write(bytes) != bytes.size()) {
+    if (bytes.size() > kMaxEntryBytes || QFileInfo(path).isSymLink() || !QDir().mkpath(EntriesDirectory()) ||
+        !file.open(QIODevice::WriteOnly) || file.write(bytes) != bytes.size()) {
         diagnostics::AppLog::warning(QStringLiteral("recovery.manifest"),
                                      QStringLiteral("Cannot write recovery entry: %1").arg(path));
         return false;
@@ -214,11 +225,13 @@ bool RecoveryManifestStore::CommitEntry(const QString& id, const QJsonObject& re
 }
 
 bool RecoveryManifestStore::Add(const RecoveryManifestEntry& entry) {
-    if (entry.id.isEmpty())
+    const auto record = EntryToJson(entry);
+    RecoveryManifestEntry validated;
+    if (!EntryFromJson(record, validated))
         return false;
     const auto entry_lock = locks_->ForFile(EntryPath(entry.id));
     std::lock_guard lock(*entry_lock);
-    return CommitEntry(entry.id, EntryToJson(entry));
+    return CommitEntry(entry.id, record);
 }
 
 bool RecoveryManifestStore::UpdateFinalized(const QString& id, bool finalized) {
@@ -237,7 +250,7 @@ bool RecoveryManifestStore::UpdateFinalizedEntry(const QString& id, bool finaliz
     std::lock_guard lock(*entry_lock);
     auto record = ReadEntry(path);
     if (!record) {
-        if (QFile::exists(path))
+        if (QFile::exists(path) || QFileInfo(path).isSymLink())
             return false;
         const auto legacy = LoadLegacy();
         if (!legacy)
@@ -250,13 +263,13 @@ bool RecoveryManifestStore::UpdateFinalizedEntry(const QString& id, bool finaliz
         record = EntryToJson(*found);
         record->insert(QStringLiteral("legacy_override"), true);
     }
+    if (record->value(QStringLiteral("id")).toString() != id)
+        return false;
     if (record->value(QStringLiteral("removed")).toBool())
         return !require_existing;
-    if (require_existing) {
-        RecoveryManifestEntry entry;
-        if (!EntryFromJson(*record, entry) || entry.id != id)
-            return false;
-    }
+    RecoveryManifestEntry entry;
+    if (!EntryFromJson(*record, entry))
+        return false;
     record->insert(QStringLiteral("finalized"), finalized);
     return CommitEntry(id, *record);
 }
@@ -269,8 +282,13 @@ bool RecoveryManifestStore::Remove(const QString& id) {
     std::lock_guard lock(*entry_lock);
     const auto record = ReadEntry(path);
     const bool known_record = record && record->value(QStringLiteral("id")).toString() == id;
+    if (!known_record && (QFile::exists(path) || QFileInfo(path).isSymLink()))
+        return false;
     if (known_record && record->value(QStringLiteral("removed")).toBool())
         return true;
+    RecoveryManifestEntry entry;
+    if (record && !EntryFromJson(*record, entry))
+        return false;
 
     // A recording that was added directly owns its entry file. A legacy override still hides a separate record.
     if (!known_record || record->value(QStringLiteral("legacy_override")).toBool()) {

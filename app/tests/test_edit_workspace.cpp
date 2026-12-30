@@ -1060,6 +1060,11 @@ TEST(EditTimeParser, ClockRoundsOnlyPresentationAndParsesWithoutVideoRate) {
     EXPECT_TRUE(FormatTime((std::numeric_limits<Time>::max)(), context.fps, context.format));
 }
 
+TEST(EditTimeParser, AccumulatesTheLastRepresentableDigitWithoutOverflow) {
+    EXPECT_EQ(time_detail::Unsigned("9223372036854775807"), (std::numeric_limits<Time>::max)());
+    EXPECT_FALSE(time_detail::Unsigned("9223372036854775808"));
+}
+
 TEST(EditTimeParser, RejectsInvalidFramesSyntaxPrecisionAndOverflow) {
     const TimeFieldContext context{{30000, 1001}, 0, TimeFieldFormat::Seconds};
     for (const auto text : {"", "00:00:00:30", "00:00:60:00", "00:00:00;01", "1,2.3s", "1e3s", "1.5f", "0.0000001s",

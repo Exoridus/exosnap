@@ -497,7 +497,7 @@ QString RecordViewModelAdapter::targetIdentity(const engine::CaptureTarget& targ
                                                               : TargetIdentity(target);
 }
 bool RecordViewModelAdapter::targetVisible(const QString& identity) const {
-    if (identity.isEmpty())
+    if (!target_identities_.contains(identity))
         return false;
     if (!identity.startsWith(QStringLiteral("window:")))
         return true;
@@ -1020,6 +1020,12 @@ void RecordViewModelAdapter::rebuildPresentation() {
         target_options_selected_index_.reset();
         selected_target_identity_.clear();
         selected_target_available_ = false;
+        target_identities_.clear();
+        if (!target_stills_.isEmpty()) {
+            target_stills_.clear();
+            stale_target_stills_.clear();
+            emit targetStillOptionsChanged();
+        }
         if (!target_options_.isEmpty()) {
             target_options_.clear();
             display_target_options_.clear();
@@ -1047,10 +1053,14 @@ void RecordViewModelAdapter::rebuildPresentation() {
         QVariantList target_options;
         QVariantList display_target_options;
         QVariantList window_target_options;
+        target_identities_.clear();
+        target_identities_.reserve(static_cast<qsizetype>(source_->targets.size()));
         for (qsizetype index = 0; index < static_cast<qsizetype>(source_->targets.size()); ++index) {
             const auto& target = source_->targets[static_cast<std::size_t>(index)];
             const bool window = target.kind == exosnap::engine::CaptureTarget::Kind::Window;
             const QString identity = targetIdentity(target);
+            if (!identity.isEmpty())
+                target_identities_.insert(identity);
             const CaptureTargetPresentation presentation = ResolveCaptureTargetPresentation(
                 target, window ? CaptureTargetPresentationKind::Window : CaptureTargetPresentationKind::Display);
             // The distinguishing display suffix survives elision because the
@@ -1097,6 +1107,10 @@ void RecordViewModelAdapter::rebuildPresentation() {
                  row.value(QStringLiteral("applicationIdentity")).toString()});
         }
         hidden_targets_.setWindows(std::move(windows));
+        const auto removed = target_stills_.removeIf(
+            [this](QHash<QString, QString>::iterator it) { return !target_identities_.contains(it.key()); });
+        if (removed)
+            stale_target_stills_.intersect(target_identities_);
         // The deep compare stays: a rescan that finds the identical set of
         // windows must not republish, because targetOptionsChanged is what makes
         // the source picker rebuild its list.
@@ -1106,6 +1120,8 @@ void RecordViewModelAdapter::rebuildPresentation() {
             window_target_options_ = std::move(window_target_options);
             emit targetOptionsChanged();
         }
+        if (removed)
+            emit targetStillOptionsChanged();
     }
 
     if (source_->capture_mode == CaptureMode::Region) {
@@ -1180,7 +1196,7 @@ QString RecordViewModelAdapter::TargetIdentity(const exosnap::engine::CaptureTar
 // Still arrivals update card content without resetting the GridView model.
 // Resetting the QVariantList would recreate every delegate and flash the picker.
 void RecordViewModelAdapter::setTargetStill(QString identity, QString source) {
-    if (identity.isEmpty() || source.isEmpty())
+    if (!target_identities_.contains(identity) || source.isEmpty())
         return;
     const bool was_stale = stale_target_stills_.remove(identity);
     if (!was_stale && target_stills_.value(identity) == source)

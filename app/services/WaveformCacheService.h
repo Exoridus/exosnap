@@ -211,6 +211,7 @@ class WaveformCacheService : public QObject {
         std::shared_ptr<const engine::MediaReadCapability> access;
         std::shared_ptr<const engine::VerifiedMediaIdentity> proof;
         bool persistent = true;
+        std::uint64_t request_id = 0;
     };
     struct Status {
         State state = State::Unknown;
@@ -283,12 +284,16 @@ class WaveformCacheService : public QObject {
     void runJob(const Job& job);
     void discardOverview(const std::string& key);
     void purgeOverviews();
+    void resetAnalysisLocked();
+    bool currentRequestLocked(const std::string& key, std::uint64_t request_id) const;
+    bool currentRequest(const QString& key, std::uint64_t request_id) const;
     void removeVisibleInterestLocked(std::uint64_t clip);
     std::unique_ptr<engine::WaveformAudioDecoder> openDecoder(const Job& job, std::string& error,
                                                               const std::atomic<bool>* cancelled);
     void loadPendingBlocks();
-    bool setStatus(const std::string& key, const Status& status, std::optional<std::uint64_t> generation = {});
-    void postProgress(const std::string& key, std::uint64_t completed, std::uint64_t total, std::uint64_t generation);
+    bool setStatus(const Job& job, const Status& status);
+    void postProgress(const Job& job, std::uint64_t completed, std::uint64_t total);
+    void publishReady(const Job& job, std::uint64_t samples, bool available);
     void insertBlock(const BlockId& id, std::vector<engine::WaveformPeak> peaks, std::uint64_t generation,
                      std::uint64_t valid_samples);
     void publishProgressBlocks(const Job& job, engine::WaveformStreamWriter& builder, std::uint64_t previous,
@@ -326,6 +331,7 @@ class WaveformCacheService : public QObject {
     std::map<std::string, std::chrono::steady_clock::time_point> deferred_overviews_;
     std::size_t overview_working_bytes_ = 0;
     std::uint64_t overview_sequence_ = 0;
+    std::uint64_t next_request_id_ = 0;
     bool cleanup_overviews_ = false;
     struct VisibleInterest {
         std::string key;
@@ -354,7 +360,7 @@ class WaveformCacheService : public QObject {
     std::uint64_t next_pcm_ticket_ = 0;
     std::uint64_t next_pcm_job_ = 0;
     std::atomic<bool> cancel_pcm_{false};
-    // Bumped by clearCache(); work started under an older generation is discarded.
+    // Cache clears and source release invalidate all outstanding work.
     std::uint64_t generation_ = 0;
     std::size_t analysis_peak_bytes_ = 0;
     std::uint64_t decoder_seeks_ = 0;

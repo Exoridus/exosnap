@@ -29,6 +29,7 @@ Item {
 
     readonly property int section: workspace.shell.diagnosticsSection
     readonly property bool logsViewReady: logsLoader.status === Loader.Ready
+    readonly property bool logsVisible: workspace.visible && workspace.section === ShellAdapter.DiagnosticsLogs && workspace.logsViewReady
 
     objectName: "quickDiagnosticsWorkspace"
 
@@ -42,7 +43,7 @@ Item {
     }
 
     function focusLogs(): void {
-        if (workspace.section === ShellAdapter.DiagnosticsLogs && logsLoader.item)
+        if (workspace.logsVisible)
             logsLoader.item.focusPrimary();
     }
 
@@ -51,11 +52,15 @@ Item {
             workspace.ensureLogsLoaded();
     }
 
-    onSectionChanged: {
-        if (workspace.section === ShellAdapter.DiagnosticsLogs) {
-            workspace.ensureLogsLoaded();
+    // A direct return from another destination can keep the same section.
+    onLogsVisibleChanged: {
+        if (workspace.logsVisible)
             Qt.callLater(workspace.focusLogs);
-        }
+    }
+
+    onSectionChanged: {
+        if (workspace.section === ShellAdapter.DiagnosticsLogs)
+            workspace.ensureLogsLoaded();
     }
 
     StackLayout {
@@ -89,11 +94,6 @@ Item {
 
                 anchors.fill: parent
                 asynchronous: false
-
-                onStatusChanged: {
-                    if (logsLoader.status === Loader.Ready && workspace.section === ShellAdapter.DiagnosticsLogs)
-                        Qt.callLater(workspace.focusLogs);
-                }
             }
 
             Connections {

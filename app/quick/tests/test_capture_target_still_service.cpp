@@ -118,6 +118,7 @@ void ensureApplication() {
     static char* argv[] = {program_name, nullptr};
     static int argc = 1;
     static const QCoreApplication app(argc, argv);
+    exosnap::diagnostics::AppLog::setMinSeverity(exosnap::diagnostics::LogSeverity::Debug);
 }
 
 auto captureItemsCreated() {
@@ -249,6 +250,42 @@ TEST(CaptureTargetStillServiceTest, GrabsARealDisplay) {
     // The GPU mip and the final Qt resize round dimensions independently.
     EXPECT_NEAR(still.width(), width * scale, 2.0);
     EXPECT_NEAR(still.height(), height * scale, 2.0);
+}
+
+TEST(CaptureTargetStillServiceTest, WindowInvalidationPreservesOtherVisibleTargets) {
+    ensureApplication();
+    if (!wgcAvailable())
+        GTEST_SKIP() << "Windows.Graphics.Capture is not available in this session";
+
+    ColourWindow first;
+    ColourWindow second(RGB(255, 32, 0), 380);
+    ASSERT_NE(first.handle(), nullptr);
+    ASSERT_NE(second.handle(), nullptr);
+    exosnap::CaptureTargetStillService service;
+    const auto monitor = MonitorFromPoint(POINT{0, 0}, MONITOR_DEFAULTTOPRIMARY);
+    ASSERT_NE(monitor, nullptr);
+    const auto display = QStringLiteral("display:probe");
+    service.setVisibleTargets({probeRequest(QStringLiteral("first"), first.handle()),
+                               {display,
+                                {exosnap::engine::CaptureTarget::Kind::Monitor, reinterpret_cast<uintptr_t>(monitor),
+                                 "ExoSnap display probe"}}});
+    service.start();
+    service.invalidateWindow(reinterpret_cast<uintptr_t>(first.handle()));
+    QEventLoop loop;
+    int delivered = 0;
+    QObject::connect(&service, &exosnap::CaptureTargetStillService::stillReady, &loop,
+                     [&](const QString& identity, const QImage& image) {
+                         EXPECT_EQ(identity, display);
+                         EXPECT_FALSE(image.isNull());
+                         if (++delivered == 1)
+                             service.invalidateWindow(reinterpret_cast<uintptr_t>(second.handle()));
+                         else
+                             loop.quit();
+                     });
+    QTimer::singleShot(kGrabTimeoutMs, &loop, &QEventLoop::quit);
+    loop.exec();
+    service.stop();
+    EXPECT_EQ(delivered, 2);
 }
 
 TEST(CaptureTargetStillServiceTest, ObservesClosureWithoutAnActiveCaptureSession) {

@@ -35,7 +35,8 @@ class CaptureTargetStillProvider final : public QQuickImageProvider {
   private:
     mutable QMutex mutex_;
     QHash<QString, QImage> stills_;
-    QHash<QString, unsigned> generations_;
+    // An evicted identity must never reuse a URL still in the QML pixmap cache.
+    quint64 generation_ = 0;
 };
 
 } // namespace exosnap::quick

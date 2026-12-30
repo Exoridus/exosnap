@@ -561,18 +561,84 @@ TEST(AppSettingsStoreTest, AppSettingsStore_CorruptFileContent_IsReadFailed) {
         ASSERT_TRUE(file.open(QIODevice::WriteOnly));
         // Binary garbage with an unterminated group header: QSettings' INI
         // parser reports FormatError rather than silently yielding no keys.
-        file.write(QByteArray("[hotkeys\n\x01\x02\x00\x03 = = =\n", 26));
+        file.write(QByteArrayLiteral("[hotkeys\n\x01\x02\x00\x03 = = =\n"));
     }
 
     AppSettingsStore store(settings_path);
     EXPECT_EQ(store.Load().load_outcome, SettingsLoadOutcome::ReadFailed);
 }
 
-// The QCR-201 invariant itself, checked against the bytes on disk: a store that
-// failed to load must still be the store's own file after the caller decides not
-// to write. The store cannot enforce that on its own (it does not know the
-// caller's intent) — what it must provide is the fact the caller needs, plus a
-// way to preserve the file when the caller does eventually write.
+TEST(AppSettingsStoreTest, PartialIniFailureDoesNotApplyPreferencesOrConsent) {
+    QTemporaryDir directory;
+    ASSERT_TRUE(directory.isValid());
+    AppSettingsStore store(TempSettingsPath(directory));
+    QFile file(store.SettingsFilePath());
+    ASSERT_TRUE(file.open(QIODevice::WriteOnly));
+    file.write("[crash]\nreport_policy=always_send\n[update]\ncheck_updates_on_start=true\n"
+               "[window]\nminimize_to_tray=true\n[incomplete\n");
+    file.close();
+    const auto loaded = store.Load();
+    ASSERT_EQ(loaded.load_outcome, SettingsLoadOutcome::ReadFailed);
+    EXPECT_EQ(loaded.crash_report_policy, CrashReportPolicy::AskEveryTime);
+    EXPECT_FALSE(loaded.check_updates_on_start);
+    EXPECT_FALSE(loaded.minimize_to_tray);
+}
+
+TEST(AppSettingsStoreTest, InvalidConsentTokensCannotOptIn) {
+    QTemporaryDir directory;
+    ASSERT_TRUE(directory.isValid());
+    AppSettingsStore store(TempSettingsPath(directory));
+    {
+        QSettings settings(store.SettingsFilePath(), QSettings::IniFormat);
+        settings.setValue(QStringLiteral("crash/auto_send_crash_reports"), QStringLiteral("invalid"));
+        settings.setValue(QStringLiteral("update/check_updates_on_start"), QStringLiteral("invalid"));
+    }
+    EXPECT_EQ(store.Load().crash_report_policy, CrashReportPolicy::AskEveryTime);
+    EXPECT_FALSE(store.Load().check_updates_on_start);
+    {
+        QSettings settings(store.SettingsFilePath(), QSettings::IniFormat);
+        settings.setValue(QStringLiteral("crash/auto_send_crash_reports"), true);
+        settings.setValue(QStringLiteral("crash/report_policy"), QStringLiteral("unknown"));
+    }
+    EXPECT_EQ(store.Load().crash_report_policy, CrashReportPolicy::AskEveryTime);
+}
+
+TEST(AppSettingsStoreTest, FailedPreservationCannotBeFollowedByAnOverwrite) {
+    QTemporaryDir directory;
+    ASSERT_TRUE(directory.isValid());
+    AppSettingsStore store(TempSettingsPath(directory));
+    const auto path = store.SettingsFilePath();
+    ASSERT_TRUE(QDir().mkpath(path + QStringLiteral(".corrupt")));
+    QFile file(path);
+    const auto original = QByteArrayLiteral("[incomplete\n");
+    ASSERT_TRUE(file.open(QIODevice::WriteOnly));
+    ASSERT_EQ(file.write(original), original.size());
+    file.close();
+    auto loaded = store.Load();
+    ASSERT_EQ(loaded.load_outcome, SettingsLoadOutcome::ReadFailed);
+    EXPECT_EQ(store.WriteDecision(loaded.load_outcome, SettingsWriteIntent::UserEdit),
+              SettingsWriteDecision::PreserveThenWrite);
+    ASSERT_FALSE(store.BackupUnreadableFile());
+    loaded.minimize_to_tray = true;
+    EXPECT_FALSE(store.Save(loaded));
+    ASSERT_TRUE(file.open(QIODevice::ReadOnly));
+    EXPECT_EQ(file.readAll(), original);
+    file.close();
+    ASSERT_TRUE(QDir().rmdir(path + QStringLiteral(".corrupt")));
+    EXPECT_EQ(store.WriteDecision(loaded.load_outcome, SettingsWriteIntent::Incidental), SettingsWriteDecision::Refuse);
+    EXPECT_FALSE(store.Save(loaded));
+    EXPECT_EQ(store.WriteDecision(loaded.load_outcome, SettingsWriteIntent::UserEdit),
+              SettingsWriteDecision::PreserveThenWrite);
+    ASSERT_TRUE(store.BackupUnreadableFile());
+    EXPECT_EQ(store.WriteDecision(loaded.load_outcome, SettingsWriteIntent::Incidental), SettingsWriteDecision::Write);
+    ASSERT_TRUE(store.Save(loaded));
+    EXPECT_TRUE(store.Load().minimize_to_tray);
+    QFile backup(path + QStringLiteral(".corrupt"));
+    ASSERT_TRUE(backup.open(QIODevice::ReadOnly));
+    EXPECT_EQ(backup.readAll(), original);
+}
+
+// The store must preserve the failed file byte for byte before writing a fresh one.
 TEST(AppSettingsStoreTest, AppSettingsStore_BackupUnreadableFile_PreservesTheOriginalBytes) {
     QTemporaryDir temp_dir;
     ASSERT_TRUE(temp_dir.isValid());
@@ -1079,6 +1145,27 @@ TEST(AppSettingsStoreTest, LanguagePreferenceRoundTripsStableTokensAndRejectsUnk
 }
 } // namespace exosnap
 namespace exosnap {
+TEST(AppSettingsStoreTest, SparseHiddenRulesUseOnlyPresentRowsInNumericOrder) {
+    QTemporaryDir directory;
+    ASSERT_TRUE(directory.isValid());
+    AppSettingsStore store(TempSettingsPath(directory));
+    {
+        QSettings settings(store.SettingsFilePath(), QSettings::IniFormat);
+        settings.beginWriteArray(QStringLiteral("hidden_windows"), 2'000'000'000);
+        for (const int index : {11, 1, 200}) {
+            settings.setArrayIndex(index);
+            settings.setValue(QStringLiteral("kind"), QStringLiteral("application"));
+            settings.setValue(QStringLiteral("id"), QString::number(index));
+        }
+        settings.endArray();
+    }
+    const auto loaded = store.Load();
+    ASSERT_EQ(loaded.hidden_window_rules.size(), 3);
+    EXPECT_EQ(loaded.hidden_window_rules[0].id, QStringLiteral("1"));
+    EXPECT_EQ(loaded.hidden_window_rules[1].id, QStringLiteral("11"));
+    EXPECT_EQ(loaded.hidden_window_rules[2].id, QStringLiteral("200"));
+}
+
 TEST(AppSettingsStoreTest, HiddenWindowRulesRoundTripWithoutSessionState) {
     QTemporaryDir directory;
     ASSERT_TRUE(directory.isValid());

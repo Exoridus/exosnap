@@ -1,3 +1,4 @@
+#include "CaptureTargetStillProvider.h"
 #include "RecordViewModelAdapter.h"
 
 #include "viewmodels/RecordViewModel.h"
@@ -11,6 +12,23 @@
 
 namespace exosnap::quick {
 namespace {
+
+TEST(CaptureTargetStillProviderTest, EvictionAndReappearanceUseFreshGenerationTokens) {
+    CaptureTargetStillProvider provider;
+    const auto window = QStringLiteral("window:73");
+    QImage still(4, 4, QImage::Format_RGB32);
+    still.fill(Qt::blue);
+    const auto first = provider.submitStill(window, still);
+    provider.retainOnly({});
+    EXPECT_TRUE(provider.requestImage(QStringLiteral("window-73"), nullptr, {}).isNull());
+    const auto other = provider.submitStill(QStringLiteral("window:74"), still);
+    still.fill(Qt::red);
+    const auto replacement = provider.submitStill(window, still);
+    EXPECT_NE(first, replacement);
+    EXPECT_NE(first.section('/', -1), other.section('/', -1));
+    EXPECT_NE(other.section('/', -1), replacement.section('/', -1));
+    EXPECT_EQ(provider.requestImage(replacement.section('/', -2), nullptr, {}), still);
+}
 
 void SeedWindowIdentities(RecordViewModelAdapter& adapter, const RecordViewModel& source) {
     QHash<quintptr, QString> identities;
@@ -557,6 +575,36 @@ TEST(RecordViewModelAdapterTest, CachedStillSurvivesRefreshAndOtherTargetsKeepAP
     EXPECT_EQ(captured.value(QStringLiteral("source")).toString(),
               QStringLiteral("image://capture-target/window-73/1"));
     EXPECT_FALSE(stills.contains(QStringLiteral("window:74")));
+}
+
+TEST(RecordViewModelAdapterTest, RetiresMissingStillUrlsAndRejectsLateDisplayFrames) {
+    RecordViewModel source;
+    source.targets = {
+        {engine::CaptureTarget::Kind::Monitor, 41, "Display"},
+        {engine::CaptureTarget::Kind::Window, 73, "Document"},
+    };
+    RecordViewModelAdapter adapter(&source);
+    SeedWindowIdentities(adapter, source);
+    const auto window = QStringLiteral("window:73");
+    const auto display = QStringLiteral("display:41");
+    adapter.setTargetStill(display, QStringLiteral("display-url"));
+    adapter.setTargetStillUnavailable(display);
+    adapter.setTargetStill(window, QStringLiteral("window-url"));
+    int changes = 0;
+    QObject::connect(&adapter, &RecordViewModelAdapter::targetStillOptionsChanged, [&changes] { ++changes; });
+
+    source.targets.erase(source.targets.begin());
+    ++source.targets_revision;
+    adapter.synchronize();
+    EXPECT_FALSE(adapter.targetVisible(display));
+    adapter.setTargetStill(display, QStringLiteral("late-url"));
+    EXPECT_FALSE(adapter.targetStillOptions().contains(display));
+    EXPECT_TRUE(adapter.targetStillOptions().contains(window));
+    EXPECT_EQ(changes, 1);
+
+    adapter.setSource(nullptr);
+    EXPECT_TRUE(adapter.targetStillOptions().isEmpty());
+    EXPECT_EQ(changes, 2);
 }
 
 TEST(RecordViewModelAdapterTest, VisibleIdentitiesAreForwardedOnceInLayoutOrder) {

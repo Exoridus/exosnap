@@ -296,12 +296,17 @@ pub fn labelled_tree() -> tempfile::TempDir {
 
 /// A real CMake project with no languages, configured with Ninja: a tree a
 /// build system answers for, which a hand-written one never is. Returns the
-/// root holding `src/` and `build/`, and the build directory.
+/// source repository and its ignored build directory.
 pub fn configured_tree(extra_cmake: &str) -> (tempfile::TempDir, PathBuf) {
+    configure_ninja("Ninja", extra_cmake)
+}
+
+pub fn configure_ninja(generator: &str, extra_cmake: &str) -> (tempfile::TempDir, PathBuf) {
     let root = tempfile::tempdir().expect("create configured fixture");
-    let source = root.path().join("src");
-    let build = root.path().join("build");
-    std::fs::create_dir_all(&source).unwrap();
+    let source = root.path();
+    let build = source.join("build");
+    std::fs::write(source.join(".qt-version"), "6.12.0\n").unwrap();
+    std::fs::write(source.join(".gitignore"), "/build/\n").unwrap();
     std::fs::write(
         source.join("CMakeLists.txt"),
         format!(
@@ -315,12 +320,11 @@ pub fn configured_tree(extra_cmake: &str) -> (tempfile::TempDir, PathBuf) {
     )
     .unwrap();
     let mut command = crate::process::command("cmake");
-    command
-        .arg("-S")
-        .arg(&source)
-        .arg("-B")
-        .arg(&build)
-        .args(["-G", "Ninja"]);
+    command.arg("-S").arg(source).arg("-B").arg(&build).args([
+        "-G",
+        generator,
+        "-DCMAKE_BUILD_TYPE=Debug",
+    ]);
     if let Some(ninja) = ninja() {
         command.arg(format!("-DCMAKE_MAKE_PROGRAM={}", cmake_path(&ninja)));
     }
@@ -333,6 +337,7 @@ pub fn configured_tree(extra_cmake: &str) -> (tempfile::TempDir, PathBuf) {
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
+    super::init_committed_git_repo(source);
     (root, build)
 }
 
@@ -356,6 +361,15 @@ pub fn source_repo() -> tempfile::TempDir {
 /// accepting an unproven tree: what a hand-written tree needs to reach the
 /// suite at all.
 pub fn options(repo: &Path, build_dir: &Path) -> Options {
+    // Hand-written CTest registrations have no generator or build graph. They
+    // can exercise selection and failure paths, never prove Ninja freshness.
+    let cache = build_dir.join("CMakeCache.txt");
+    if build_dir.join("CTestTestfile.cmake").is_file() && !cache.exists() {
+        std::fs::write(cache, format!(
+            "CMAKE_HOME_DIRECTORY:INTERNAL={}\nCMAKE_CACHEFILE_DIR:INTERNAL={}\nCMAKE_GENERATOR:INTERNAL=Fixture\nCMAKE_BUILD_TYPE:STRING=Debug\n",
+            repo.display(), build_dir.display()
+        )).unwrap();
+    }
     Options {
         jobs: 2,
         no_build: true,

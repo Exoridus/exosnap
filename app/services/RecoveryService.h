@@ -37,8 +37,8 @@ class RecoveryService {
     // Optional; when empty the artefact's parent folder is used as last-resort fallback.
     void SetFallbackOutputFolder(const QString& folder);
 
-    // Load the manifest; remove entries whose artefact no longer exists on
-    // disk; return surviving candidates enriched with file-size metadata.
+    // Retire confirmed orphans and empty files. Defer inaccessible storage
+    // and offer only regular files with a known, positive size.
     [[nodiscard]] QVector<RecoveryCandidate> Scan();
 
     // "Finish" action: honour the manifest snapshot.
@@ -54,7 +54,8 @@ class RecoveryService {
     // On cancel or error the artefact and entry are preserved.
     RecoveryActionResult Finish(const RecoveryManifestEntry& entry, std::function<bool(float)> progress_cb = nullptr);
 
-    // "Discard" action: deletes the artefact file and removes the manifest entry.
+    // Discard reports the media result. Failed entry cleanup is logged separately
+    // so the caller does not offer a second delete after the file is gone.
     // The caller must have already shown an inline confirmation before calling.
     RecoveryActionResult Discard(const RecoveryManifestEntry& entry);
 
@@ -75,8 +76,7 @@ class RecoveryService {
     std::filesystem::path ResolveDestinationFolder(const RecoveryManifestEntry& entry) const;
 
     // Try the preferred name, then "name (2).ext" through "name (999).ext".
-    static std::filesystem::path ResolveUniqueOutputPath(const std::filesystem::path& preferred,
-                                                         bool include_companions = false);
+    static std::filesystem::path ResolveUniqueOutputPath(const std::filesystem::path& preferred);
 };
 
 } // namespace exosnap

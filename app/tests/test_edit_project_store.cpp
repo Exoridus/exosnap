@@ -149,6 +149,57 @@ TEST(EditProjectStore, RetirementKeepsLockedOrReplacedCheckpoints) {
     EXPECT_EQ(Contents(path), replacement);
 }
 
+TEST(EditProjectStore, WritesNeverFollowLinkedDestinationsEvenWhenTheTargetIsMissing) {
+    QTemporaryDir temp;
+    ASSERT_TRUE(temp.isValid());
+    const auto target = temp.filePath(QStringLiteral("other.exoproj"));
+    const auto path = temp.filePath(QStringLiteral("alias.exoproj"));
+    std::error_code error;
+    std::filesystem::create_symlink(QFileInfo(target).filesystemAbsoluteFilePath(),
+                                    QFileInfo(path).filesystemAbsoluteFilePath(), error);
+    if (error)
+        GTEST_SKIP() << "File symlink unavailable: " << error.message();
+    QByteArray digest("unchanged");
+    const auto snapshot = Workspace{}.snapshot();
+    EXPECT_FALSE(EditProjectStore::Write(path, {}, *snapshot, digest, false, {}).isEmpty());
+    EXPECT_EQ(digest, "unchanged");
+    ASSERT_FALSE(QFileInfo::exists(target));
+    QByteArray prior;
+    ASSERT_TRUE(EditProjectStore::Write(target, {}, *snapshot, prior, false, {}).isEmpty());
+    const auto bytes = Contents(target);
+    EXPECT_FALSE(EditProjectStore::Write(path, prior, *snapshot, digest, false, {{}, false}).isEmpty());
+    EXPECT_FALSE(EditProjectStore::Write(path, {}, *snapshot, digest, true, {{}, false}).isEmpty());
+    EXPECT_EQ(digest, "unchanged");
+    EXPECT_EQ(Contents(target), bytes);
+    EXPECT_TRUE(QFileInfo(path).isSymLink());
+}
+
+TEST(EditProjectStore, RelativeMediaCannotEscapeViaDirectoryLinkEvenWithMissingLeaf) {
+    QTemporaryDir temp;
+    ASSERT_TRUE(temp.isValid());
+    const auto folder = temp.filePath(QStringLiteral("project"));
+    ASSERT_TRUE(QDir().mkpath(folder));
+    const auto path = QDir(folder).filePath(QStringLiteral("saved.exoproj"));
+    Workspace workspace;
+    Asset asset;
+    asset.path = QDir(folder).filePath(QStringLiteral("media/source.mkv")).toStdWString();
+    asset.duration = 1'000'000;
+    ASSERT_TRUE(workspace.insert(workspace.addAsset(asset)));
+    QByteArray digest;
+    ASSERT_TRUE(EditProjectStore::Write(path, {}, *workspace.snapshot(), digest, false, {}).isEmpty());
+    std::error_code error;
+    std::filesystem::create_directory_symlink(QDir(temp.path()).filesystemAbsolutePath(),
+                                              QDir(folder).filesystemAbsolutePath() / "media", error);
+    if (error)
+        GTEST_SKIP() << "Directory symlink unavailable: " << error.message();
+    EditSnapshot result;
+    ProjectSessionState state;
+    QByteArray untouched("unchanged");
+    EXPECT_FALSE(EditProjectStore::Read(path, result, state, untouched).isEmpty());
+    EXPECT_TRUE(result.assets.empty());
+    EXPECT_EQ(untouched, "unchanged");
+}
+
 TEST(EditProjectStore, TraversalAndFutureSchemaLeaveOutputsUntouched) {
     QTemporaryDir temp;
     ASSERT_TRUE(temp.isValid());
@@ -158,14 +209,18 @@ TEST(EditProjectStore, TraversalAndFutureSchemaLeaveOutputsUntouched) {
     source.path = L"../unrelated.mkv";
     source.duration = 1'000'000;
     ASSERT_NE(workspace.addAsset(source), 0U);
-    auto encoded = project::Encode(*workspace.snapshot());
-    ASSERT_TRUE(encoded);
-    EditSnapshot result;
-    result.id_high_watermark = 42;
-    ProjectSessionState settings;
-    QByteArray digest("original");
-    for (const bool future : {false, true}) {
-        if (future)
+    for (const auto* ref : {L"../unrelated.mkv", L":/embedded.mkv", L"media:stream", L"future.mkv"}) {
+        EditSnapshot result;
+        result.id_high_watermark = 42;
+        ProjectSessionState settings;
+        QByteArray digest("original");
+        auto candidate = *workspace.snapshot();
+        auto asset = std::make_shared<Asset>(*candidate.assets.front());
+        asset->path = ref;
+        candidate.assets.front() = asset;
+        auto encoded = project::Encode(candidate);
+        ASSERT_TRUE(encoded);
+        if (asset->path == L"future.mkv")
             (*encoded)[8] = 2;
         const QByteArray payload(reinterpret_cast<const char*>(encoded->data()),
                                  static_cast<qsizetype>(encoded->size()));

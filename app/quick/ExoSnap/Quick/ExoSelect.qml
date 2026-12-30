@@ -249,9 +249,20 @@ ComboBox {
         }
     }
 
+    function restoreIndexBinding(): void {
+        root.currentIndex = Qt.binding(() => root.resolvedIndex);
+    }
+
+    // ComboBox can select row zero when an empty model refills even if the
+    // resolved index remains -1. No resolvedIndexChanged fires in that case.
+    onModelChanged: {
+        if (root.currentIndex !== root.resolvedIndex)
+            root.restoreIndexBinding();
+    }
+
     onActivated: index => {
         const option = root.options[index];
-        root.currentIndex = Qt.binding(() => root.resolvedIndex);
+        root.restoreIndexBinding();
         if (option && option.selectable)
             root.valueActivated(option.value);
     }
