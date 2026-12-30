@@ -365,8 +365,17 @@ fn same_registered_selection(
 }
 
 /// Builds, runs and judges one tree. Never returns an error: every failure is
-/// an exit code, a stated reason and, once the tree lock was held, a receipt.
+/// an exit code, a stated reason and, once tree ownership is verified, a receipt.
 pub fn run(options: &Options, host: &dyn Host, console: &mut Console) -> RunResult {
+    run_holding_tree(options, host, console).0
+}
+
+/// Keep the tree locked until the caller finishes collecting this run's files.
+pub(crate) fn run_holding_tree(
+    options: &Options,
+    host: &dyn Host,
+    console: &mut Console,
+) -> (RunResult, Option<Box<dyn HeldLock>>) {
     let build_dir = if options.build_dir.is_absolute() {
         options.build_dir.clone()
     } else {
@@ -381,14 +390,17 @@ pub fn run(options: &Options, host: &dyn Host, console: &mut Console) -> RunResu
             "Build dir '{}' does not exist. Use the existing primary checkout and its configured preset. For first setup see docs/dev/build-and-test.md.",
             build_dir.display()
         ));
-        return RunResult {
-            exit_code: 2,
-            failed_tests: Vec::new(),
-            log,
-            receipt_path,
-            receipt: None,
-            receipt_published: false,
-        };
+        return (
+            RunResult {
+                exit_code: 2,
+                failed_tests: Vec::new(),
+                log,
+                receipt_path,
+                receipt: None,
+                receipt_published: false,
+            },
+            None,
+        );
     }
 
     // Bounded by the same budget the verify runner uses, never the full core
@@ -462,7 +474,7 @@ pub fn run(options: &Options, host: &dyn Host, console: &mut Console) -> RunResu
         msvc: Vec::new(),
         config_dir: None,
         keep_config_dir: false,
-        tree_mark: None,
+        tree: None,
         targets: options.build_targets.clone(),
         auto_resolved: false,
         receipt,
@@ -473,14 +485,17 @@ pub fn run(options: &Options, host: &dyn Host, console: &mut Console) -> RunResu
     let exit_code = state.start();
     state.remove_config_dir();
 
-    RunResult {
-        exit_code,
-        failed_tests: state.failed_tests,
-        log: state.log,
-        receipt_path: state.receipt_path,
-        receipt: state.completed.then_some(state.receipt),
-        receipt_published: state.published,
-    }
+    (
+        RunResult {
+            exit_code,
+            failed_tests: state.failed_tests,
+            log: state.log,
+            receipt_path: state.receipt_path,
+            receipt: state.completed.then_some(state.receipt),
+            receipt_published: state.published,
+        },
+        state.tree,
+    )
 }
 
 struct Run<'a> {
@@ -499,7 +514,7 @@ struct Run<'a> {
     /// Set when the evidence in the configuration directory could not be
     /// secured: the original is then the only copy and must survive.
     keep_config_dir: bool,
-    tree_mark: Option<(String, String)>,
+    tree: Option<Box<dyn HeldLock>>,
     /// The build targets this run asked for, after `auto` resolution.
     targets: Vec<String>,
     /// True when `targets` came from the selected tests rather than the caller.
@@ -557,10 +572,10 @@ impl Run<'_> {
                 self.build_dir.display()
             ));
         }
+        self.tree = Some(tree);
         if let Err(error) = self.check_build_tree() {
             return self.did_not_start(&error);
         }
-        self.tree_mark = Some(tree.child_env());
 
         let exit_code = match self.invoke() {
             Ok(code) => code,
@@ -571,9 +586,7 @@ impl Run<'_> {
                 EXIT_INVALID_RUN
             }
         };
-        let exit_code = self.complete(exit_code);
-        drop(tree);
-        exit_code
+        self.complete(exit_code)
     }
 
     fn check_build_tree(&self) -> anyhow::Result<()> {
@@ -605,8 +618,11 @@ impl Run<'_> {
             "CMAKE_BUILD_TYPE"
         };
         let configs = freshness::cache_value(&cache, key).unwrap_or_default();
-        let matches =
-            |value: &str| !value.is_empty() && value.eq_ignore_ascii_case(&self.options.config);
+        let matches = |value: &str| {
+            !value.trim().is_empty()
+                && !value.contains(';')
+                && value.eq_ignore_ascii_case(&self.options.config)
+        };
         anyhow::ensure!(
             if multi {
                 configs.split(';').any(matches)
@@ -1269,6 +1285,12 @@ impl Run<'_> {
         }
         let mut command = crate::process::command(&program);
         command.arg("-C").arg(&self.build_dir).arg("-n");
+        if self.receipt.generator == "Ninja Multi-Config" {
+            // The default graph can be fresh while the configuration CTest will run is stale.
+            command
+                .arg("-f")
+                .arg(format!("build-{}.ninja", self.options.config));
+        }
         command.args(targets);
         self.env_for(&[]).apply(&mut command);
         let output = command
@@ -1555,7 +1577,7 @@ impl Run<'_> {
             env.set("EXOSNAP_CONFIG_DIR", config_dir);
         }
         env.extend(self.host.lock_env());
-        env.extend(self.tree_mark.iter().cloned());
+        env.extend(self.tree.iter().map(|lock| lock.child_env()));
         env.extend(marks.iter().cloned());
         env
     }
@@ -1588,6 +1610,23 @@ mod tests {
             labels: Vec::new(),
             disabled: false,
         }
+    }
+
+    #[test]
+    fn evidence_collection_keeps_the_tree_locked_after_publication() {
+        use crate::test_support::test_runner::{RecordingHost, configured_tree, options};
+
+        let (repo, build) = configured_tree("");
+        let host = RecordingHost::new();
+        let (result, tree) = run_holding_tree(
+            &options(repo.path(), &build),
+            &host,
+            &mut Console::captured(),
+        );
+        assert!(result.receipt_published);
+        assert_eq!(host.held(), [LockKind::Tree]);
+        drop(tree);
+        assert!(host.held().is_empty());
     }
 
     #[test]

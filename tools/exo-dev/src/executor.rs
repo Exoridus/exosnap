@@ -685,17 +685,22 @@ impl RealExecutor {
                 let mut test_log = None;
                 let outcome = self.native(check.name(), || {
                     let mut console = crate::test::host::Console::captured();
-                    let result = crate::test::runner::run(&options, host, &mut console);
+                    let (result, _tree) = crate::test::runner::run_holding_tree(&options, host, &mut console);
                     if result.receipt.as_ref().is_some_and(|receipt| receipt.ctest_exit_code.is_some()) {
                         test_log = Some(result.log.clone());
                     }
                     failed = result.failed_tests.clone();
                     if check.id == StepId::QmlSmoke {
-                        if let Some(log) = &test_log {
-                            std::fs::copy(log, ctx.runner.log_dir.join("qml-smoke-ctest.log"))?;
-                        }
-                        if result.receipt_published {
-                            std::fs::copy(&result.receipt_path, ctx.runner.log_dir.join("qml-smoke-receipt.json"))?;
+                        for (source, name) in [
+                            (result.receipt_published.then_some(&result.receipt_path), "qml-smoke-receipt.json"),
+                            (test_log.as_ref(), "qml-smoke-ctest.log"),
+                        ] {
+                            let destination = ctx.runner.log_dir.join(name);
+                            if let Some(source) = source {
+                                std::fs::copy(source, destination)?;
+                            } else if destination.try_exists()? {
+                                std::fs::remove_file(destination)?;
+                            }
                         }
                     }
                     Ok((console.text().to_string(), tests_outcome(&result)))
@@ -1270,6 +1275,8 @@ mod tests {
         std::fs::write(build.join("Testing/last-run-receipt.json"), "foreign").unwrap();
         std::fs::write(build.join("Testing/last-run.log"), "foreign").unwrap();
         let logs = tempfile::tempdir().unwrap();
+        std::fs::write(logs.path().join("qml-smoke-receipt.json"), "previous").unwrap();
+        std::fs::write(logs.path().join("qml-smoke-ctest.log"), "previous").unwrap();
         let mut executor = executor(logs.path());
         executor.ctx.repo_root = repo.path().to_path_buf();
         executor.ctx.build_dir = build.display().to_string();

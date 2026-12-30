@@ -424,26 +424,60 @@ fn ninja_requires_an_explicit_matching_configuration() {
         );
         assert!(result.result.receipt.is_none());
     }
+    for config in ["Debug;Release", "   "] {
+        std::fs::write(
+            build.path().join("CMakeCache.txt"),
+            format!(
+                "CMAKE_HOME_DIRECTORY:INTERNAL={}\nCMAKE_CACHEFILE_DIR:INTERNAL={}\nCMAKE_GENERATOR:INTERNAL=Ninja\nCMAKE_BUILD_TYPE:STRING={config}\n",
+                repo.path().display(), build.path().display()
+            ),
+        ).unwrap();
+        let result = run(&Options {
+            config: config.into(),
+            ..options(repo.path(), build.path())
+        });
+        assert!(result.result.receipt.is_none(), "{}", result.output);
+    }
 }
 
 #[test]
 fn multi_config_checks_the_selected_configuration_against_the_cached_list() {
-    let repo = source_repo();
-    let build = labelled_tree();
-    std::fs::write(
-        build.path().join("CMakeCache.txt"),
-        format!(
-            "CMAKE_HOME_DIRECTORY:INTERNAL={}\nCMAKE_CACHEFILE_DIR:INTERNAL={}\nCMAKE_GENERATOR:INTERNAL=Ninja Multi-Config\nCMAKE_CONFIGURATION_TYPES:STRING=Debug;Release\n",
-            repo.path().display(), build.path().display()
-        ),
-    )
-    .unwrap();
-    let valid = run(&options(repo.path(), build.path()));
+    let (repo, build) = exo_dev::test_support::test_runner::configure_ninja(
+        "Ninja Multi-Config",
+        r#"add_custom_command(OUTPUT "$<CONFIG>.stamp" COMMAND "${CMAKE_COMMAND}" -E touch "$<CONFIG>.stamp")
+           add_custom_target(stamp ALL DEPENDS "$<CONFIG>.stamp")"#,
+    );
+    let valid = run(&Options {
+        no_build: false,
+        ..options(repo.path(), &build)
+    });
     assert_eq!(valid.code(), 0, "{}", valid.output);
-    assert_eq!(valid.receipt()["reusable"], false);
+    assert_eq!(valid.receipt()["reusable"], true);
+    assert!(build.join("Debug.stamp").is_file());
+    assert!(!build.join("Release.stamp").exists());
+    let release = run(&Options {
+        config: "Release".into(),
+        allow_stale: false,
+        ..options(repo.path(), &build)
+    });
+    assert_eq!(release.code(), 3, "{}", release.output);
+    assert_eq!(release.receipt()["reusable"], false);
+    let built = run(&Options {
+        config: "Release".into(),
+        no_build: false,
+        ..options(repo.path(), &build)
+    });
+    assert_eq!(built.code(), 0, "{}", built.output);
+    assert!(build.join("Release.stamp").is_file());
+    let current = run(&Options {
+        config: "Release".into(),
+        allow_stale: false,
+        ..options(repo.path(), &build)
+    });
+    assert_eq!(current.receipt()["reusable"], true, "{}", current.output);
     let invalid = run(&Options {
         config: "MinSizeRel".into(),
-        ..options(repo.path(), build.path())
+        ..options(repo.path(), &build)
     });
     assert!(invalid.output.contains("CMAKE_CONFIGURATION_TYPES"));
     assert!(invalid.result.receipt.is_none());

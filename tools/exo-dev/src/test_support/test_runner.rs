@@ -298,6 +298,10 @@ pub fn labelled_tree() -> tempfile::TempDir {
 /// build system answers for, which a hand-written one never is. Returns the
 /// source repository and its ignored build directory.
 pub fn configured_tree(extra_cmake: &str) -> (tempfile::TempDir, PathBuf) {
+    configure_ninja("Ninja", extra_cmake)
+}
+
+pub fn configure_ninja(generator: &str, extra_cmake: &str) -> (tempfile::TempDir, PathBuf) {
     let root = tempfile::tempdir().expect("create configured fixture");
     let source = root.path();
     let build = source.join("build");
@@ -318,7 +322,7 @@ pub fn configured_tree(extra_cmake: &str) -> (tempfile::TempDir, PathBuf) {
     let mut command = crate::process::command("cmake");
     command.arg("-S").arg(source).arg("-B").arg(&build).args([
         "-G",
-        "Ninja",
+        generator,
         "-DCMAKE_BUILD_TYPE=Debug",
     ]);
     if let Some(ninja) = ninja() {
