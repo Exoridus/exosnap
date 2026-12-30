@@ -829,7 +829,8 @@ void WaveformCacheService::workerLoop() {
             discardOverview(job->key);
         {
             std::lock_guard lock(mutex_);
-            if (retired_job && !requested_jobs_.contains(job->key))
+            // Cancellation can arrive while the worker is discarding the cursor.
+            if (!requested_jobs_.contains(job->key))
                 status_.erase(job->key);
             running_.reset();
         }

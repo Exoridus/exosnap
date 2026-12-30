@@ -1353,10 +1353,7 @@ void QuickApplication::initializeRecordWorkflow() {
         return false;
     });
     QObject::connect(&capture_target_notifier_, &CaptureTargetNotifier::windowLifetimeInvalidated,
-                     &record_view_model_adapter_, [this](qulonglong) {
-                         target_still_service_.setVisibleTargets({});
-                         target_still_service_.stop();
-                     });
+                     &target_still_service_, &CaptureTargetStillService::invalidateWindow);
     capture_target_notifier_.start();
     synchronizeWindowIdentities(capture_target_notifier_.currentSnapshot());
     record_view_model_.targets = capture_target_notifier_.currentSnapshot().targets;

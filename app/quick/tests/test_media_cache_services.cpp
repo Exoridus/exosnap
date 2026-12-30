@@ -600,6 +600,8 @@ TEST(WaveformCacheService, CancelAndImmediateRequestRestartAnInFlightDecode) {
     ASSERT_TRUE(WaitFor([&] { return service->state(key) == WaveformCacheService::State::Ready; }));
     EXPECT_EQ(fixture.control->opens.load(), 2);
     EXPECT_EQ(service->completedSamples(key), 3 * 48000);
+    service->cancel(key);
+    EXPECT_TRUE(WaitFor([&] { return service->state(key) == WaveformCacheService::State::Unknown; }));
 }
 
 TEST(WaveformCacheService, ReleasingSourcesRetiresQueuedOverviewAndPcmRequests) {

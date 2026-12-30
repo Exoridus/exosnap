@@ -578,11 +578,6 @@ impl Run<'_> {
 
     fn check_build_tree(&self) -> anyhow::Result<()> {
         let root = &self.options.repo_root;
-        if !root.join("CMakeLists.txt").try_exists()?
-            && !root.join("CMakePresets.json").try_exists()?
-        {
-            return Ok(());
-        }
         let cache = self.build_dir.join("CMakeCache.txt");
         for (key, expected) in [
             ("CMAKE_HOME_DIRECTORY", root),
@@ -598,16 +593,29 @@ impl Run<'_> {
                 expected.display()
             );
         }
-        if let Some(config) = freshness::cache_value(&cache, "CMAKE_BUILD_TYPE")
-            && !config.is_empty()
-            && !config.eq_ignore_ascii_case(&self.options.config)
-            && freshness::cache_value(&cache, "CMAKE_CONFIGURATION_TYPES").is_none()
-        {
-            anyhow::bail!(
-                "CMAKE_BUILD_TYPE={config} does not match --config {}",
-                self.options.config
-            );
-        }
+        let generator = freshness::cache_value(&cache, "CMAKE_GENERATOR")
+            .filter(|value| !value.is_empty())
+            .context("missing CMAKE_GENERATOR")?;
+        let multi = generator == "Ninja Multi-Config"
+            || generator.starts_with("Visual Studio ")
+            || generator == "Xcode";
+        let key = if multi {
+            "CMAKE_CONFIGURATION_TYPES"
+        } else {
+            "CMAKE_BUILD_TYPE"
+        };
+        let configs = freshness::cache_value(&cache, key).unwrap_or_default();
+        let matches =
+            |value: &str| !value.is_empty() && value.eq_ignore_ascii_case(&self.options.config);
+        anyhow::ensure!(
+            if multi {
+                configs.split(';').any(matches)
+            } else {
+                matches(&configs)
+            },
+            "{key}={configs} does not match --config {}",
+            self.options.config
+        );
         Ok(())
     }
 
