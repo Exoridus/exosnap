@@ -692,7 +692,9 @@ class RecordingCoordinator {
     // current_manifest_id_, which is store-gated, cleared before PostResult, and
     // re-minted per split segment — names the on-disk session report and stays
     // constant across a split recording. Overwritten only at the next StartRecording.
+    void BeginReportSession(QString recording_session_id);
     QString recording_session_id_;
+    QString recording_started_at_;
 
     // armed-from-recovery state.
     bool is_armed_from_recovery_ = false;

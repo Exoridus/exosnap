@@ -1,4 +1,5 @@
 #include "RecordingCoordinator.h"
+#include "ExoSnapBuildInfo.h"
 #include "models/RecordingCapabilities.h"
 
 #include "models/CaptureTargetPresentation.h"
@@ -1265,7 +1266,7 @@ void RecordingCoordinator::PrepareAndRecordThreadProc(const PrepareContext& ctx)
     // store, stable across split segments, and not cleared before PostResult. Reset
     // the snapshot stash so the report for this recording cannot inherit the last
     // one's counters.
-    recording_session_id_ = QUuid::createUuid().toString(QUuid::WithoutBraces);
+    BeginReportSession(QUuid::createUuid().toString(QUuid::WithoutBraces));
     {
         std::lock_guard<std::mutex> lock(committed_config_mutex_);
         has_last_committed_config_ = false;
@@ -3155,8 +3156,13 @@ bool RecordingCoordinator::DrainSegmentRemuxJobsForTest(bool cancel) {
     return DrainSegmentRemuxJobs(cancel);
 }
 
-void RecordingCoordinator::BeginReportSessionForTest(QString recording_session_id) {
+void RecordingCoordinator::BeginReportSession(QString recording_session_id) {
     recording_session_id_ = std::move(recording_session_id);
+    recording_started_at_ = QDateTime::currentDateTimeUtc().toString(Qt::ISODateWithMs);
+}
+
+void RecordingCoordinator::BeginReportSessionForTest(QString recording_session_id) {
+    BeginReportSession(std::move(recording_session_id));
     frozen_ledger_sink_->Clear();
     {
         std::lock_guard<std::mutex> lock(diagnostics_guard_mutex_);
@@ -3571,9 +3577,9 @@ RecordingCoordinator::BuildSessionReportJob(const UiRecordingResult& result) {
 
     inputs.window_capture_stall_episodes = WindowCaptureStallEpisodes();
 
-    const QDateTime ended = QDateTime::currentDateTime();
-    inputs.ended_at = ended.toString(Qt::ISODate);
-    inputs.started_at = ended.addMSecs(-static_cast<qint64>(result.elapsed_seconds * 1000.0)).toString(Qt::ISODate);
+    inputs.app_version = QString::fromLatin1(build::kVersion);
+    inputs.started_at = recording_started_at_;
+    inputs.ended_at = QDateTime::currentDateTimeUtc().toString(Qt::ISODateWithMs);
 
     // Requested config (independent of the snapshot), stringified.
     switch (resolved_user_config_.bit_depth) {

@@ -320,6 +320,7 @@ exosnap_add_app_test_support(exosnap_diagnostics_test_support
     # into the coordinator test targets that all link this support lib.
     diagnostics/SessionReport.cpp
 )
+add_dependencies(exosnap_diagnostics_test_support exosnap_build_info)
 target_link_libraries(exosnap_diagnostics_test_support PUBLIC
     exosnap_output_model_test_support exosnap_capability exosnap_engine
     exosnap::crash_capture
