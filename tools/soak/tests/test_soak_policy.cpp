@@ -7,6 +7,7 @@
 #include <nlohmann/json.hpp>
 
 #include <cmath>
+#include <string>
 #include <vector>
 
 using exosnap::soak::SampleToJsonLine;
@@ -16,6 +17,7 @@ using exosnap::soak::SoakSample;
 using exosnap::soak::SoakThresholds;
 using exosnap::soak::SoakVerdict;
 using exosnap::soak::SummaryToJson;
+using exosnap::soak::SummaryToMarkdown;
 
 namespace {
 
@@ -184,6 +186,16 @@ TEST(Serialization, SampleLineIsWellFormedAndNewlineTerminated) {
     EXPECT_EQ(line.back(), '\n');
     EXPECT_NE(line.find("\"t_s\""), std::string::npos);
     EXPECT_NE(line.find("\"rss_bytes\""), std::string::npos);
+}
+
+TEST(Serialization, MarkdownDistinguishesUnavailableDriftFromMeasuredZero) {
+    auto samples = HealthyTimeline(1);
+    samples.front().av_drift_ms = 0;
+    samples.front().av_drift_available = false;
+    const auto report = [&] { return SummaryToMarkdown(SoakMetricsAggregator{}.Summarize(samples), {}); };
+    EXPECT_NE(report().find("av_drift_ms: unavailable (n=0)"), std::string::npos);
+    samples.front().av_drift_available = true;
+    EXPECT_NE(report().find("av_drift_ms: min=0.000000"), std::string::npos);
 }
 
 TEST(Serialization, SummaryJsonCarriesMetadataAndAdvisoryNote) {
