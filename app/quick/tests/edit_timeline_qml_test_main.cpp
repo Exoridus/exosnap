@@ -179,6 +179,7 @@ namespace {
 // trims without a decoder ever being asked for anything.
 EditContext FixtureContext() {
     EditContext context;
+    context.offline = true;
     context.output_path = QStringLiteral("D:/Recordings/clip.mkv");
     context.duration = QStringLiteral("1:40");
     context.size = QStringLiteral("120 MB");
@@ -2076,6 +2077,7 @@ class Setup final : public QObject {
         if (!review_ || path.isEmpty())
             return false;
         auto context = FixtureContext();
+        context.offline = false;
         context.mkv_master_path = path;
         context.output_path = path;
         context.duration_seconds = 2.0;
@@ -2123,6 +2125,7 @@ class Setup final : public QObject {
         record_view_model_.recent_recordings.push_back(recording);
         page_recordings_->synchronize();
         auto context = FixtureContext();
+        context.offline = false;
         context.output_path = reviewed_recording_path_;
         context.mkv_master_path = reviewed_recording_path_;
         context.duration_seconds = 2.0;
@@ -2202,6 +2205,7 @@ class Setup final : public QObject {
         const bool appended = editor.positionMs() == 100'300;
         EditSessionAdapter async_editor;
         auto media_context = context;
+        media_context.offline = false;
         media_context.mkv_master_path = exosnap::quick::test::TransportAmbiguousFixture();
         media_context.output_path = media_context.mkv_master_path;
         media_context.duration_seconds = 2.0;

@@ -276,6 +276,7 @@ TEST(EditRenderPresentation, LocalizesPolicyAndPreservesTechnicalDetail) {
 // A fixture clip: no master path, so nothing is opened, decoded or remuxed.
 EditContext MakeContext(double duration_seconds = 100.0) {
     EditContext context;
+    context.offline = true;
     context.output_path = QStringLiteral("D:/Recordings/clip.mkv");
     context.duration = QStringLiteral("1:40");
     context.size = QStringLiteral("120 MB");
@@ -1352,16 +1353,59 @@ TEST(EditWorkspaceAdapter, SplitMarkersUseHalfOpenSourceWindowsAndRetainTheirLab
     EXPECT_EQ(session.workspace().snap(12030000, 0, 50000), 12000000);
 }
 
+TEST(EditWorkspaceAdapter, MissingRecordingAdmissionIsQueuedAndCancellationCannotPublishLateAssets) {
+    EnsureApplication();
+    QTemporaryDir directory;
+    ASSERT_TRUE(directory.isValid());
+    QSemaphore entered;
+    QSemaphore release;
+    EditSessionAdapter session;
+    auto& pool = EditSessionAdapterTestPeer::metadataPool(session);
+    pool.start([&] {
+        entered.release();
+        release.acquire();
+    });
+    auto unblock = qScopeGuard([&] { release.release(); });
+    ASSERT_TRUE(entered.tryAcquire(1, 5000));
+    EditContext context;
+    context.output_path = directory.filePath(QStringLiteral("absent.mkv"));
+    context.duration_seconds = 3;
+    session.setEditContext(context);
+    EXPECT_TRUE(session.importPending());
+    bool heartbeat = false;
+    QTimer::singleShot(0, &session, [&] { heartbeat = true; });
+    QCoreApplication::processEvents();
+    EXPECT_TRUE(heartbeat);
+    EXPECT_TRUE(session.workspace().assets().empty());
+    session.cancelPendingImports();
+    release.release();
+    unblock.dismiss();
+    ASSERT_TRUE(pool.waitForDone(5000));
+    QCoreApplication::processEvents();
+    EXPECT_FALSE(session.importPending());
+    EXPECT_TRUE(session.workspace().assets().empty());
+
+    session.setEditContext(context);
+    ASSERT_TRUE(pool.waitForDone(5000));
+    QCoreApplication::processEvents();
+    ASSERT_EQ(session.workspace().assets().size(), 1u);
+    EXPECT_EQ(session.workspace().assets().front().state, edit::AssetState::Missing);
+    EXPECT_EQ(session.durationMs(), 3000);
+}
+
 TEST(EditWorkspaceAdapter, MissingAndFailedSegmentsRemainVisibleAtTheirOriginalDurations) {
     EnsureApplication();
     QTemporaryDir directory;
     ASSERT_TRUE(directory.isValid());
     EditSessionAdapter session;
     EditContext split = MakeContext(5);
+    split.offline = false;
     split.segments = {{directory.filePath(QStringLiteral("missing.mkv")), 2, true},
                       {directory.filePath(QStringLiteral("failed.mkv")), 3, false}};
 
     session.setEditContext(split);
+    ASSERT_TRUE(EditSessionAdapterTestPeer::metadataPool(session).waitForDone(5000));
+    QCoreApplication::processEvents();
 
     ASSERT_EQ(session.workspace().assets().size(), 2U);
     EXPECT_EQ(session.workspace().assets()[0].state, edit::AssetState::Missing);
@@ -3352,6 +3396,7 @@ TEST(EditWorkspaceAdapter, AsyncMediaAndRecordingPreserveFractionalPlacement) {
         QTimer::singleShot(5000, &loop, &QEventLoop::quit);
         if (recording) {
             auto context = MakeContext(0);
+            context.offline = false;
             context.output_path = path;
             context.mkv_master_path = path;
             session.setEditContextUs(context, 21);
@@ -3478,6 +3523,7 @@ TEST(EditWorkspaceAdapter, UnknownSegmentDurationIsResolvedBeforeOrderedPosition
     session.setEditContext(MakeContext(1));
     const auto original = session.workspace().clips();
     EditContext split = MakeContext(0);
+    split.offline = false;
     split.segments = {{unknown, 0, true}, {known, 2, true}};
     QEventLoop loop;
     QObject::connect(&session, &EditSessionAdapter::workspaceChanged, &loop, [&]() {
@@ -7476,6 +7522,7 @@ TEST(EditThumbnailProduction, ContextAndKeyframePublicationDoNotStartAnIndepende
     QObject::connect(source, &TimelineThumbnailSource::tileReady, &session,
                      [&](qint64, const QImage&, quint64) { ++legacy_tiles; });
     auto context = MakeContext(metadata.duration_us / 1000000.0);
+    context.offline = false;
     context.mkv_master_path = path;
     session.setEditContext(context);
     QElapsedTimer context_timeout;

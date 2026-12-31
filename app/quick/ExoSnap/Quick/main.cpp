@@ -723,6 +723,7 @@ QObject* navTabAt(QObject* repeater, int index) {
 // Missing media exercises resident workspace navigation without opening a decoder.
 exosnap::EditContext navigationTestEditContext() {
     exosnap::EditContext context;
+    context.offline = true;
     context.output_path = QFileInfo(QStringLiteral("navigation-missing-media.mkv")).absoluteFilePath();
     context.duration = QStringLiteral("2:34");
     context.duration_seconds = 154.0;
