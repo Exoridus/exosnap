@@ -131,6 +131,7 @@ ColumnLayout {
 
     ExoScrollView {
         id: body
+        focusRevealContent: exportContent
         Layout.fillWidth: true
         Layout.fillHeight: true
         contentWidth: availableWidth
@@ -139,6 +140,7 @@ ColumnLayout {
         ScrollBar.horizontal.policy: ScrollBar.AlwaysOff
 
         ColumnLayout {
+            id: exportContent
             width: body.availableWidth
             spacing: ExoTheme.spacingMd
 

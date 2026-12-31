@@ -10,6 +10,7 @@ import QtQuick.Layouts
 ExoScrollView {
     id: root
     objectName: "editMixPanel"
+    focusRevealContent: mixContent
     required property EditSessionAdapter session
     required property Item canvasFocusItem
     readonly property var audioTracks: session.tracks.filter(track => !track.video)
@@ -25,6 +26,7 @@ ExoScrollView {
     }
 
     ColumnLayout {
+        id: mixContent
         width: root.availableWidth
         spacing: ExoTheme.spacingMd
         Label {
@@ -101,6 +103,7 @@ ExoScrollView {
                         stepSize: 0.1
                         value: row.modelData.gainDb
                         enabled: !row.modelData.locked
+                        Accessible.role: Accessible.Slider
                         Accessible.name: qsTr("%1 gain").arg(row.modelData.name)
                         // One gesture, one edit: the document changes on release,
                         // and Escape during the drag restores the stored value.

@@ -175,10 +175,12 @@ FocusScope {
             root.mediaInvoker = root.Window.window ? root.Window.window.activeFocusItem : clips;
         root.mediaOpen = !root.mediaOpen;
         if (!root.mediaOpen) {
-            if (keyboardActivation === true)
-                (root.mediaInvoker || clips).forceActiveFocus(Qt.TabFocusReason);
+            const invoker = root.mediaInvoker;
+            if (keyboardActivation === true && invoker && invoker.visible && invoker.enabled
+                    && invoker.Window.window === root.Window.window)
+                invoker.forceActiveFocus(Qt.TabFocusReason);
             else
-                clips.forceActiveFocus(Qt.MouseFocusReason);
+                clips.forceActiveFocus(keyboardActivation === true ? Qt.TabFocusReason : Qt.MouseFocusReason);
         }
         if (root.mediaOpen && root.width < 1200 && !root.detailsPinned) root.detailsOpen = false;
     }

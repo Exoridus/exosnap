@@ -21,6 +21,27 @@ ScrollView {
     // visible as a result -- ExoScrollBar hides its handle at size >= 1.0, so
     // this reserves space, it does not draw anything.
     property bool reserveScrollBarGutters: false
+    property Item focusRevealContent: null
+
+    function revealFocusedControl(item: Item): void {
+        if (!item || !control.focusRevealContent || !control.flickable)
+            return;
+        let ancestor = item;
+        while (ancestor && ancestor !== control.focusRevealContent)
+            ancestor = ancestor.parent;
+        if (!ancestor)
+            return;
+        control.focusRevealContent.ensurePolished();
+        const point = item.mapToItem(control.flickable, 0, 0);
+        if (point.y < 0 || point.y + item.height > control.flickable.height)
+            control.revealItem(item);
+    }
+    Connections {
+        target: control.focusRevealContent ? control.Window.window : null
+        function onActiveFocusItemChanged(): void {
+            control.revealFocusedControl(control.Window.window?.activeFocusItem ?? null);
+        }
+    }
 
     // Same rule as the style this replaces: the reserved strip is exactly the
     // bar's own width and collapses to zero when no bar is drawn. Surfaces that

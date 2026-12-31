@@ -87,23 +87,7 @@ ExoScrollView {
     clip: true
     rightPadding: ExoTheme.spacingMd
     ScrollBar.horizontal.policy: ScrollBar.AlwaysOff
-    function revealFocusedControl(item: Item): void {
-        if (!item || !root.flickable)
-            return;
-        let ancestor = item;
-        while (ancestor && ancestor !== root)
-            ancestor = ancestor.parent;
-        if (ancestor !== root)
-            return;
-        inspectorContent.ensurePolished();
-        const point = item.mapToItem(root.flickable, 0, 0);
-        if (point.y < 0 || point.y + item.height > root.flickable.height)
-            root.revealItem(item);
-    }
-    Connections {
-        target: root.Window.window
-        function onActiveFocusItemChanged(): void { root.revealFocusedControl(root.Window.window?.activeFocusItem ?? null); }
-    }
+    focusRevealContent: inspectorContent
     Keys.onEscapePressed: event => {
         if (!session.rangeScopeReviewActive)
             return;
