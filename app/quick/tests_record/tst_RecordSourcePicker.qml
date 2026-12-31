@@ -237,6 +237,7 @@ TestCase {
         const heightBefore = page.picker.height;
 
         page.picker.windowQuery = "task";
+        compare(pick(page, "windowSearch").text, "task");
         waitForRendering(page);
         tryCompare(page.picker, "windowSearchMatchCount", 1);
         compare(page.picker.windowRows.length, 1);
@@ -244,6 +245,7 @@ TestCase {
         compare(page.picker.height, heightBefore);
 
         page.picker.windowQuery = "brave";
+        compare(pick(page, "windowSearch").text, "brave");
         waitForRendering(page);
         tryCompare(page.picker, "windowSearchMatchCount", 1);
         compare(page.picker.windowRows.length, 1);
@@ -932,6 +934,20 @@ TestCase {
         waitForRendering(page);
         compare(list.contentY, scroll);
         bar.pressed = false;
+    }
+
+    function test_escape_dismisses_only_the_active_rule_dialog() {
+        const page = makePage();
+        for (const name of ["titleRuleDialog", "applicationRuleDialog"]) {
+            const dialog = findChild(page.picker, name);
+            verify(!!dialog);
+            dialog.open();
+            tryCompare(dialog, "opened", true);
+            keyClick(Qt.Key_Escape);
+            tryCompare(dialog, "visible", false);
+            verify(page.picker.opened);
+            compare(page.picker.hiddenWindowRules.length, 0);
+        }
     }
 
     function test_saved_hidden_rules_remain_visible() {

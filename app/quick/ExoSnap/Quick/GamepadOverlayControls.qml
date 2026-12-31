@@ -6,7 +6,7 @@ import QtQuick.Layouts
 
 Item {
     id: root
-    required property GamepadOverlay overlay
+    required property string overlayStatus
     required property SettingsAdapter settings
     property bool showButton: true
     property bool recordScope: false
@@ -25,6 +25,7 @@ Item {
     Popup {
         id: optionsPopup
         objectName: "gamepadOverlayPopup"
+        focus: true
         width: 340
         x: root.width - width
         y: -height - ExoTheme.spacingSm
@@ -78,7 +79,7 @@ Item {
             }
             Label {
                 Layout.fillWidth: true
-                text: root.overlay ? root.overlay.status : ""
+                text: root.overlayStatus
                 color: ExoTheme.textMuted
                 wrapMode: Text.WordWrap
             }

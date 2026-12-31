@@ -69,7 +69,11 @@ Popup {
     readonly property int windowTotalCount: recordViewModel.windowTargetOptions.length
     readonly property int hiddenWindowCount: recordViewModel.hiddenWindowCount
     readonly property int windowSearchMatchCount: recordViewModel.pickerSearchMatchCount
-    onWindowQueryChanged: root.recordViewModel.setWindowSearchQuery(root.windowQuery)
+    onWindowQueryChanged: {
+        if (windowSearchField.text !== root.windowQuery)
+            windowSearchField.text = root.windowQuery;
+        root.recordViewModel.setWindowSearchQuery(root.windowQuery);
+    }
     readonly property var hiddenWindowRules: recordViewModel.hiddenWindowRules
 
     property var pickerRows: []
@@ -1018,6 +1022,7 @@ Popup {
 
     Dialog {
         id: titleRuleDialog
+        objectName: "titleRuleDialog"
         parent: Overlay.overlay
         modal: true
         anchors.centerIn: parent
@@ -1068,6 +1073,7 @@ Popup {
 
     Dialog {
         id: applicationRuleDialog
+        objectName: "applicationRuleDialog"
         parent: Overlay.overlay
         modal: true
         anchors.centerIn: parent
