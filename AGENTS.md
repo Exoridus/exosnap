@@ -13,8 +13,8 @@ Keep capture, encoding, muxing, diagnostics, and UI responsibilities separate. U
 ## Documentation and source
 
 - `main` documents the current system; PRs/Git preserve development history. Durable docs explain current decisions and non-obvious safety/ownership contracts, not private work logs. Accepted unimplemented designs must say so. Keep audits, plans, agent notes, and evidence untracked, never referenced in committed files. Do not create decision/plan archives or duplicate canonical documents.
-- Prefer self-explanatory code. Comments/JSDoc explain non-obvious invariants, ownership, compatibility, or caller-facing constraints. Do not embed task IDs, PR/commit history, agent narratives, private paths, or machine-specific paths in source/API docs. Shipped diagnostic/scenario identifiers are real data contracts, not development provenance.
-- Developer prose and comments are English with ASCII punctuation; write prose in long lines, breaking only at paragraph or meaningful boundaries, as required by CONTRIBUTING. Wrap user-facing Qt strings for translation. English is the fallback; German localization uses proper ä/ö/ü/ß.
+- Prefer self-explanatory code. C++, QML, and Rust comments explain non-obvious invariants, units, defaults, ownership, thread affinity, failure outcomes, or caller-facing constraints. Do not restate obvious signatures or embed task IDs, PR or commit history, agent narratives, private paths, or machine-specific paths in source or header docs. Shipped diagnostic and scenario identifiers are real data contracts, not development provenance.
+- Follow the [editorial and comment standards](docs/README.md#editorial-and-comment-standards) for README, product, architecture, design, and developer documentation. Developer prose and comments are English with ASCII punctuation; write prose in long lines, breaking only at paragraph or meaningful boundaries, as required by [CONTRIBUTING](CONTRIBUTING.md#prose-is-written-in-long-lines). Wrap user-facing Qt strings for translation. English is the fallback; German localization uses proper ä/ö/ü/ß.
 
 ## Development environment and diagnostics
 
