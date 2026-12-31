@@ -106,28 +106,28 @@ TestCase {
         const group = findGroup(inspector);
         verify(!!group);
         verify(!group.open);
-        inspector.prepareProfileVisual(true);
+        inspector.prepareProfileVisual(true, "microphone");
         tryCompare(group, "open", true);
         tryVerify(() => !!findControl(inspector, qsTr("Microphone high-pass filter")));
         tryVerify(() => inspector.revealAutomationTarget("microphone") === 1);
         group.forceActiveFocus();
         keyClick(Qt.Key_Space);
         tryCompare(group, "open", false);
-        inspector.prepareProfileVisual(true);
+        inspector.prepareProfileVisual(true, "microphone");
         tryCompare(group, "open", true);
-        inspector.prepareProfileVisual(false);
+        inspector.prepareProfileVisual(false, "microphone");
         tryCompare(group, "open", false);
         tryVerify(() => !findControl(inspector, qsTr("Microphone high-pass filter")));
-        inspector.prepareProfileVisual(true);
+        inspector.prepareProfileVisual(true, "microphone");
         tryCompare(group, "open", true);
-        inspector.prepareProfileVisual(false);
+        inspector.prepareProfileVisual(false, "microphone");
         tryCompare(group, "open", false);
     }
 
     function test_each_profile_section_reaches_the_viewport_data() {
         const rows = [];
         for (const expert of [false, true]) {
-            for (const section of ["preset", "format", "quality", "audio", "microphone", "audio-encoding", "output", "webcam"])
+            for (const section of ["preset", "format", "quality", "audio", "microphone", "audio-encoding", "output", "webcam", "hotkeys"])
                 rows.push({
                     tag: (expert ? "expert-" : "simple-") + section,
                     expert: expert,
@@ -170,11 +170,13 @@ TestCase {
         waitForRendering(inspector);
         const name = qsTr("Channel mode for %1").arg("Desktop 0");
         verify(!findControl(inspector, name));
-        inspector.prepareProfileVisual(true);
+        inspector.prepareProfileVisual(true, "quality");
         const popup = findChild(inspector, "audioSourceDetails");
+        verify(!popup.opened);
+        inspector.prepareProfileVisual(true, "audio");
         tryCompare(popup, "opened", true);
         tryVerify(() => !!findControl(popup.contentItem, name));
-        inspector.prepareProfileVisual(false);
+        inspector.prepareProfileVisual(false, "audio");
         tryCompare(popup, "opened", false);
         compare(recordDriver.settings.audioRouting.sources.length, 1);
     }
@@ -184,9 +186,9 @@ TestCase {
         const inspector = createTemporaryObject(inspectorComponent, testCase);
         verify(!!inspector);
         waitForRendering(inspector);
-        inspector.prepareProfileVisual(true);
+        inspector.prepareProfileVisual(true, "audio");
         compare(recordDriver.settings.audioRouting.sources.length, 0);
-        inspector.prepareProfileVisual(false);
+        inspector.prepareProfileVisual(false, "audio");
         compare(recordDriver.settings.audioRouting.sources.length, 0);
     }
 }

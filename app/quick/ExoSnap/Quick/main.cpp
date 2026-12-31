@@ -1395,7 +1395,7 @@ int main(int argc, char* argv[]) {
     if (!visualOutputPath(arguments).isEmpty() && !profile_section.isEmpty() &&
         !QStringList{QStringLiteral("preset"), QStringLiteral("format"), QStringLiteral("quality"),
                      QStringLiteral("audio"), QStringLiteral("microphone"), QStringLiteral("audio-encoding"),
-                     QStringLiteral("output"), QStringLiteral("webcam")}
+                     QStringLiteral("output"), QStringLiteral("webcam"), QStringLiteral("hotkeys")}
              .contains(profile_section)) {
         reportStartupError(QStringLiteral("--visual-test: unknown recording profile section %1").arg(profile_section));
         return 2;
@@ -3144,7 +3144,7 @@ int main(int argc, char* argv[]) {
                             return false;
                         bool prepared = false;
                         if (!QMetaObject::invokeMethod(page, "prepareProfileVisual", Q_RETURN_ARG(bool, prepared),
-                                                       Q_ARG(bool, expand_all))) {
+                                                       Q_ARG(bool, expand_all), Q_ARG(QString, profile_section))) {
                             error = QStringLiteral("recording profile preparation is unavailable");
                             return false;
                         }
@@ -3183,7 +3183,11 @@ int main(int argc, char* argv[]) {
                     QTimer::singleShot(kHarnessTransitionMs, &app, grab);
                 });
         };
-        const auto act_on_page = [&app, root_window, expand_all, collapse_all, prepare]() {
+        const auto act_on_page = [&app, root_window, expand_all, collapse_all, prepare, profile_section]() {
+            if (!profile_section.isEmpty()) {
+                QTimer::singleShot(kHarnessPageSettleMs, &app, prepare);
+                return;
+            }
             QTimer::singleShot(kHarnessPageSettleMs, &app, [&app, root_window, expand_all, collapse_all, prepare]() {
                 if ((!expand_all && !collapse_all) || root_window == nullptr) {
                     prepare();
