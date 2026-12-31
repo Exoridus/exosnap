@@ -124,7 +124,8 @@ void shutdown() noexcept {
     reset_state_locked(s);
 }
 
-void log(LogLevel level, std::string_view component, std::string_view message, std::span<const LogField> fields) {
+void log(LogLevel level, std::string_view component, std::string_view message, std::span<const LogField> fields,
+         std::string_view recording_session_id) {
     auto& s = state();
 
     LogRecord record;
@@ -142,7 +143,10 @@ void log(LogLevel level, std::string_view component, std::string_view message, s
         record.level = level;
         record.component = component;
         record.message = message;
+        record.fields.reserve(fields.size() + (recording_session_id.empty() ? 0u : 1u));
         record.fields.assign(fields.begin(), fields.end());
+        if (!recording_session_id.empty())
+            record.fields.push_back({"recordingSessionId", std::string(recording_session_id)});
 
         if (s.ringCapacity > 0) {
             s.ringBuffer.push_back(record);

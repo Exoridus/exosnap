@@ -553,6 +553,9 @@ struct RecorderConfig {
 
     // Automatic/manual segment splitting. Default Off == single-file recording.
     RecordingSplitSettings split;
+
+    // Stable across segment changes and retained by workers that outlive the caller.
+    std::string recording_session_id;
 };
 
 // In-process identity for explicit configuration values. Not a persistent file or codec fingerprint.

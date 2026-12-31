@@ -1292,6 +1292,7 @@ void RecordingCoordinator::PrepareAndRecordThreadProc(const PrepareContext& ctx)
     frozen_ledger_sink_->Clear();
 
     auto config = exosnap::capability::ToRecorderCoreConfig(ctx.resolved_user_config, ctx.caps);
+    config.recording_session_id = recording_session_id_.toStdString();
     config.cq = ctx.video_settings.cq;
     config.rate_control_mode = ctx.video_settings.rate_control;
     config.target_bitrate_kbps = ctx.video_settings.bitrate_kbps;

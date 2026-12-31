@@ -112,6 +112,7 @@ SyntheticSessionResult SyntheticSession::Run() {
     }
 
     state.config.output_path = cfg.output_path;
+    state.config.recording_session_id = cfg.recording_session_id;
     state.config.container = Container::Matroska;
     state.config.video_codec = cfg.video_codec;
     state.config.audio_codec = cfg.audio_codec;

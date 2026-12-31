@@ -60,7 +60,8 @@ void initialize(const LoggerConfig& config);
 
 void shutdown() noexcept;
 
-void log(LogLevel level, std::string_view component, std::string_view message, std::span<const LogField> fields = {});
+void log(LogLevel level, std::string_view component, std::string_view message, std::span<const LogField> fields = {},
+         std::string_view recording_session_id = {});
 
 std::vector<LogRecord> snapshot_ring_buffer();
 

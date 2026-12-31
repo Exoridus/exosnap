@@ -37,6 +37,7 @@
 #include <ratio>
 #include <span>
 #include <string>
+#include <string_view>
 #include <type_traits>
 #include <utility>
 #include <variant>
@@ -107,13 +108,16 @@ uint64_t QueryFileSizeBytes(const std::filesystem::path& path) {
 } // namespace
 
 void MuxThread::Run() {
+    const auto log_event = [this](logging::LogLevel level, std::string_view message,
+                                  std::span<const logging::LogField> fields) {
+        logging::log(level, "mux_thread", message, fields, m_state.config.recording_session_id);
+    };
     // --- Step 1: Wait for codec private data to be ready ---
     if (!m_state.premux.WaitReady(m_state.config.video_codec, m_state.audio_track_count,
                                   [&] { return m_state.stop_requested.load(); })) {
         // Only stop releases a waiter before codec readiness. The session owns
         // the outcome for a capture that produced no headers or stopped early.
-        logging::log(logging::LogLevel::Info, "mux_thread",
-                     "stopped before any codec private data arrived; no file written", {});
+        log_event(logging::LogLevel::Info, "stopped before any codec private data arrived; no file written", {});
         return;
     }
     const uint32_t track_count = m_state.audio_track_count;
@@ -385,8 +389,7 @@ void MuxThread::Run() {
         diag_prev_bytes = 0;
         diag_prev_flush = 0;
         logging::LogField fields[] = {{"segment_index", std::to_string(index)}, {"path", seg.path.string()}};
-        logging::log(logging::LogLevel::Info, "mux_thread", "segment started",
-                     std::span<const logging::LogField>(fields, std::size(fields)));
+        log_event(logging::LogLevel::Info, "segment started", fields);
         return true;
     };
 
@@ -416,8 +419,7 @@ void MuxThread::Run() {
                                                {"durability_flush_ms", std::to_string(io.durability_flush_ms)},
                                                {"durability_failures", std::to_string(io.durability_failures)},
                                                {"finalize_ms", std::to_string(finalize_ms)}};
-        logging::log(logging::LogLevel::Info, "mux_thread", "output I/O timing",
-                     std::span<const logging::LogField>(io_fields, std::size(io_fields)));
+        log_event(logging::LogLevel::Info, "output I/O timing", io_fields);
         release_writer();
         m_state.diagnostics.OnSegmentFinalized(finalize_ms, ok);
 
@@ -459,14 +461,12 @@ void MuxThread::Run() {
             // still valid Matroska data on disk.
             logging::LogField fields[] = {
                 {"segment_index", std::to_string(seg.index)}, {"path", seg.path.string()}, {"error", err}};
-            logging::log(logging::LogLevel::Error, "mux_thread", "segment finalize failed; left on disk for recovery",
-                         std::span<const logging::LogField>(fields, std::size(fields)));
+            log_event(logging::LogLevel::Error, "segment finalize failed; left on disk for recovery", fields);
         } else {
             logging::LogField fields[] = {{"segment_index", std::to_string(seg.index)},
                                           {"duration_ms", std::to_string(info.duration_ms)},
                                           {"bytes", std::to_string(info.file_size_bytes)}};
-            logging::log(logging::LogLevel::Info, "mux_thread", "segment finalized",
-                         std::span<const logging::LogField>(fields, std::size(fields)));
+            log_event(logging::LogLevel::Info, "segment finalized", fields);
         }
 
         return info;
@@ -524,10 +524,10 @@ void MuxThread::Run() {
                 logging::LogField warn[] = {{"track", std::to_string(track)},
                                             {"audio_epoch_100ns", std::to_string(measured)},
                                             {"video_epoch_100ns", std::to_string(video_epoch_100ns)}};
-                logging::log(logging::LogLevel::Warn, "mux_thread",
-                             "measured audio epoch is implausibly far from the video epoch; "
-                             "aligning this track from the session start instead",
-                             std::span<const logging::LogField>(warn, std::size(warn)));
+                log_event(logging::LogLevel::Warn,
+                          "measured audio epoch is implausibly far from the video epoch; "
+                          "aligning this track from the session start instead",
+                          warn);
             }
             const uint64_t audio_epoch = usable ? measured : m_state.session_start_qpc_100ns;
             audio_shift_ns[track] = AudioTimelineShiftNs(audio_epoch, video_epoch_100ns);
@@ -535,8 +535,7 @@ void MuxThread::Run() {
             logging::LogField fields[] = {{"track", std::to_string(track)},
                                           {"measured", usable ? "1" : "0"},
                                           {"shift_ms", std::to_string(audio_shift_ns[track] / 1000000LL)}};
-            logging::log(logging::LogLevel::Debug, "mux_thread", "audio track aligned to the video epoch",
-                         std::span<const logging::LogField>(fields, std::size(fields)));
+            log_event(logging::LogLevel::Debug, "audio track aligned to the video epoch", fields);
         }
         return audio_shift_ns[track];
     };
@@ -960,8 +959,7 @@ void MuxThread::Run() {
                 logging::LogField fields[] = {{"segment_index", std::to_string(seg.index)},
                                               {"bytes", std::to_string(bytes)},
                                               {"threshold", std::to_string(size_split_threshold)}};
-                logging::log(logging::LogLevel::Info, "mux_thread", "size threshold reached; size split requested",
-                             std::span<const logging::LogField>(fields, std::size(fields)));
+                log_event(logging::LogLevel::Info, "size threshold reached; size split requested", fields);
             }
         }
     };
@@ -1050,9 +1048,8 @@ void MuxThread::Run() {
             m_state.stats.audio_packets_trimmed_at_split = trimmed_audio_packets;
         }
         const logging::LogField fields[] = {{"packets", std::to_string(trimmed_audio_packets)}};
-        logging::log(logging::LogLevel::Warn, "mux_thread",
-                     "audio packets arrived for a segment that was already closed and were trimmed",
-                     std::span<const logging::LogField>(fields, std::size(fields)));
+        log_event(logging::LogLevel::Warn,
+                  "audio packets arrived for a segment that was already closed and were trimmed", fields);
     }
 
     // --- Step 3: Finalize the final segment ---
