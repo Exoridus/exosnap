@@ -275,6 +275,10 @@ int RunClapper(const exosnap::soak::ClapperSchedule& schedule, int flash_ms) {
     std::fflush(stdout);
 
     const auto epoch = std::chrono::steady_clock::now();
+    if (!exosnap::soak::SoakStopControl::ValidDuration(std::chrono::seconds(schedule.marker_seconds.back()))) {
+        std::fprintf(stderr, "[soak] last marker exceeds the clock range\n");
+        return 64;
+    }
     for (std::size_t i = 0; i < schedule.marker_seconds.size(); ++i) {
         std::this_thread::sleep_until(epoch + std::chrono::seconds(schedule.marker_seconds[i]));
         std::fprintf(stdout, "[soak] clapper: marker %zu/%zu at +%llds\n", i + 1, schedule.marker_seconds.size(),
