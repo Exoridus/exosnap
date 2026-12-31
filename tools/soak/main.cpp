@@ -442,6 +442,14 @@ int main(int argc, char* argv[]) {
         return 64;
     }
 
+    exosnap::engine::testutil::SyntheticSessionConfig synthetic_config;
+    synthetic_config.target_seconds = duration_s;
+    if ((synthetic && !synthetic_config.validTiming()) ||
+        (!synthetic && !exosnap::soak::SoakStopControl::ValidDuration(std::chrono::duration<double>(duration_s)))) {
+        std::fprintf(stderr, "[soak] duration exceeds the recording time range\n");
+        return 64;
+    }
+
     Container container{};
     VideoCodec vcodec{};
     AudioCodec acodec{};
@@ -548,11 +556,10 @@ int main(int argc, char* argv[]) {
         logger.filePath = out_s + ".engine.jsonl";
         logging::initialize(logger);
         if (synthetic) {
-            exosnap::engine::testutil::SyntheticSessionConfig cfg;
+            auto& cfg = synthetic_config;
             cfg.video_codec = vcodec;
             cfg.audio_codec = acodec;
             cfg.output_path = out_s;
-            cfg.target_seconds = duration_s;
             cfg.realtime_pace = realtime;
             cfg.drive_stats_collector = true;
             if (output_fault)

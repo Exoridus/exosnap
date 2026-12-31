@@ -44,6 +44,7 @@ extern "C" {
 
 #include <cstdint>
 #include <filesystem>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -188,6 +189,26 @@ class SessionE2ETest : public ::testing::Test {
     }
     std::vector<std::string> cleanup_;
 };
+
+TEST_F(SessionE2ETest, RejectsUnrepresentableSyntheticCountsBeforeStartingWorkers) {
+    using namespace exosnap::engine::testutil;
+    SyntheticSessionConfig cfg;
+    cfg.output_path = TempPath("overflow.mkv");
+    cfg.target_seconds = 71'582'788;
+    EXPECT_TRUE(cfg.validTiming());
+    ++cfg.target_seconds;
+    EXPECT_FALSE(cfg.validTiming());
+    const auto result = SyntheticSession(cfg).Run();
+    EXPECT_FALSE(result.success);
+    EXPECT_FALSE(std::filesystem::exists(cfg.output_path));
+    cfg.target_seconds = std::numeric_limits<double>::infinity();
+    EXPECT_FALSE(cfg.validTiming());
+    cfg.target_seconds = std::numeric_limits<double>::quiet_NaN();
+    EXPECT_FALSE(cfg.validTiming());
+    cfg.target_seconds = 1;
+    cfg.fps = 0;
+    EXPECT_FALSE(cfg.validTiming());
+}
 
 // ---------------------------------------------------------------------------
 // The flagship E2E: real pipeline -> H.264 + AAC MKV, validated by libavformat,

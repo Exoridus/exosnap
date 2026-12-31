@@ -47,6 +47,8 @@ struct SyntheticSessionConfig {
 
     // Test-tool-only injection into the real mux writer's output operations.
     std::optional<SyntheticOutputFaultSpec> output_fault;
+
+    [[nodiscard]] bool validTiming() const noexcept;
 };
 
 struct SyntheticSessionResult {
