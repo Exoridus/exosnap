@@ -705,9 +705,11 @@ void MuxThread::Run() {
             push_audio(std::move(*packet));
         }
     };
+    std::array<uint64_t, CodecPrivateData::kMaxAudioTracks> latest_audio_pts_ns{};
     auto hold_audio = [&](EncodedAudioPacket&& payload) {
         if (!align_audio(payload))
             return;
+        latest_audio_pts_ns[payload.track_id] = payload.pts_ns;
         if (!audio_hold.Push(std::move(payload))) {
             write_error = true;
             m_state.diagnostics.OnMuxFailure();
@@ -748,9 +750,37 @@ void MuxThread::Run() {
         }
     };
 
+    // Audio encoders run independently of video. A track can still supply packets
+    // for the closing file until its aligned timestamps reach the keyframe or EOS.
+    const auto collect_split_audio = [&](uint64_t boundary_ns, const auto& audio_eos) {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::nanoseconds(kAudioHoldHorizonNs);
+        std::array<bool, CodecPrivateData::kMaxAudioTracks> needed{};
+        for (uint32_t track = 0; track < track_count; ++track)
+            needed[track] = !audio_eos[track] && latest_audio_pts_ns[track] < boundary_ns;
+        while (!write_error && std::chrono::steady_clock::now() < deadline &&
+               std::find(needed.begin(), needed.end(), true) != needed.end()) {
+            const auto next = m_state.mux_queue.FindAudioUntil(needed, deadline, [&] { return m_state.HasFailure(); });
+            if (!next)
+                return;
+            // Leave EOS and new-segment audio behind their original video progress records.
+            uint64_t aligned_ns = 0;
+            const bool audible = next->pts_ns && ShiftAudioPts(*next->pts_ns, audio_shift_for(next->track), aligned_ns);
+            if (!next->pts_ns || aligned_ns >= boundary_ns) {
+                needed[next->track] = false;
+                continue;
+            }
+            auto packet = m_state.mux_queue.TakeAudio(*next);
+            m_state.diagnostics.OnMuxPacket(packet.bytes.size());
+            if (audible) {
+                packet.pts_ns = aligned_ns;
+                push_audio(std::move(packet));
+            }
+        }
+    };
+
     // The adjacent keyframe provides the actual split boundary. Audio may have
     // arrived ahead of this delayed video output and still belongs to either file.
-    auto begin_new_segment = [&](const SplitSentinel& s, uint64_t boundary_ns) {
+    auto begin_new_segment = [&](const SplitSentinel& s, uint64_t boundary_ns, auto& audio_eos) {
         if (write_error)
             return;
         // Flush any buffered pre-epoch audio into the OLD segment first -- both
@@ -765,6 +795,7 @@ void MuxThread::Run() {
             push_audio(std::move(*packet));
         }
         drain_segment_pending_audio();
+        collect_split_audio(boundary_ns, audio_eos);
         auto completed = finalize_segment(/*session_end=*/false);
         // finalize_segment() sets write_error on a finalize/I-O failure (failure
         // isolation: quarantine the incomplete current file, keep prior segments).
@@ -843,7 +874,7 @@ void MuxThread::Run() {
                         m_state.RecordFailure(E_FAIL, ErrorPhase::Mux, "Split boundary video is not a keyframe");
                         return;
                     }
-                    begin_new_segment(*pending_split, payload.pts_ns);
+                    begin_new_segment(*pending_split, payload.pts_ns, audio_eos);
                     pending_split.reset();
                 }
                 push_video(std::move(payload));
