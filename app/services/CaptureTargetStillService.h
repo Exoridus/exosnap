@@ -54,6 +54,7 @@ class CaptureTargetStillService final : public QObject {
     // Called on the owning Qt thread. stop() synchronously releases the worker and its resources.
     void start();
     void stop();
+    void invalidateWindow(std::uintptr_t native_id);
 
     // Called on the owning Qt thread. An empty set suspends capture and releases the D3D
     // device. Validated window identities may retain an item for the next opening.

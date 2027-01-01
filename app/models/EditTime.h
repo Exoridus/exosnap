@@ -34,7 +34,7 @@ inline std::optional<Time> Unsigned(std::string_view value) {
     for (const char digit : value) {
         if (digit < '0' || digit > '9' || result > ((std::numeric_limits<Time>::max)() - (digit - '0')) / 10)
             return std::nullopt;
-        result = result * 10 + digit - '0';
+        result = result * 10 + (digit - '0');
     }
     return result;
 }

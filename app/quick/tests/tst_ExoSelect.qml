@@ -28,6 +28,27 @@ TestCase {
         }
     }
 
+    function test_model_refresh_preserves_the_adapter_value_and_placeholder() {
+        const select = createTemporaryObject(selectComponent, testCase, { options: [], value: 2 });
+        const first = { value: 1, label: "First", selectable: true };
+        const second = { value: 2, label: "Second", selectable: true };
+        select.options = [first];
+        compare(select.currentIndex, -1);
+        compare(select.contentItem.text, select.placeholderText);
+        select.options = [first, second];
+        compare(select.currentIndex, 1);
+        select.options = [second, first];
+        compare(select.currentIndex, 0);
+        select.value = 1;
+        compare(select.currentIndex, 1);
+        select.options = [];
+        compare(select.currentIndex, -1);
+        select.options = [second, first];
+        compare(select.currentIndex, 1);
+        compare(select.contentItem.text, "First");
+        compare(select.activations, 0);
+    }
+
     function test_closed_keyboard_traverses_available_options_data() {
         return [
             {tag: "forward", initial: 1, key: Qt.Key_Down, expected: 3, activations: 1},

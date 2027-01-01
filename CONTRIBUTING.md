@@ -90,7 +90,7 @@ GitHub's update endpoint atomically checks the expected head but has no expected
 
 ## Stacked pull requests
 
-Use [GitHub stacked pull requests](https://docs.github.com/en/pull-requests/get-started/about-stacked-prs) for changes that depend on one another. The bottom PR targets `next`, and each higher PR targets the head branch directly below it. This keeps reviews and diffs focused; unrelated workstreams use independent PRs and worktrees against `next`. Stack membership does not replace per-layer verification, review or approval.
+Use [GitHub stacked pull requests](https://docs.github.com/en/pull-requests/get-started/about-stacked-prs) for changes that depend on one another. The bottom PR targets `next`, and each higher PR targets the head branch directly below it. This keeps reviews and diffs focused; unrelated workstreams use independent PRs against `next` and [reuse the primary checkout](docs/dev/build-and-test.md#environment-and-configuration) in sequence. Stack membership does not replace per-layer verification, review or approval.
 
 GitHub's official CLI extension supports stacks and existing branches. Install it once, then inspect the available commands:
 

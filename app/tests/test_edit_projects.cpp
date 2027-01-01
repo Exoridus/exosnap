@@ -93,6 +93,53 @@ TEST(EditProject, RejectsInvalidReferencesAndTimesWithoutChangingLiveState) {
     EXPECT_TRUE(workspace.canUndo());
 }
 
+TEST(EditProject, RestoredMixMustStillIdentifyDistinctAudioStreamsOfTheSameSource) {
+    engine::EditMediaMetadata metadata;
+    metadata.content_identity_valid = true;
+    metadata.content_sha256[0] = 4;
+    metadata.duration_us = 1'000'000;
+    auto& video = metadata.streams.emplace_back();
+    video.kind = engine::TimelineStreamKind::Video;
+    auto& audio = metadata.streams.emplace_back();
+    audio.kind = engine::TimelineStreamKind::Audio;
+    audio.container_index = 1;
+    audio.codec.channels = 2;
+    const auto imported = DescribeSourceImport(metadata);
+    ASSERT_TRUE(imported.descriptor && imported.input_mix);
+    Workspace workspace;
+    Asset source;
+    source.duration = metadata.duration_us;
+    source.path = L"source.mkv";
+    source.source_descriptor = imported.descriptor;
+    source.input_mix_selection = imported.input_mix;
+    ASSERT_TRUE(workspace.insert(workspace.addAsset(source)));
+    Workspace live;
+    ASSERT_TRUE(live.restoreProject(*workspace.snapshot()));
+    const auto before = live.snapshot();
+    const auto reject = [&](auto change) {
+        auto candidate = *before;
+        auto asset = std::make_shared<Asset>(*candidate.assets.front());
+        change(*asset);
+        candidate.assets.front() = asset;
+        EXPECT_FALSE(live.restoreProject(candidate));
+        EXPECT_EQ(live.snapshot(), before);
+    };
+    reject([](Asset& asset) { asset.input_mix_selection->asset_identity_fingerprint[0]++; });
+    reject([](Asset& asset) {
+        auto& selected = asset.input_mix_selection->selected_stream_identities;
+        selected.push_back(selected.front());
+    });
+    reject([](Asset& asset) {
+        asset.input_mix_selection->selected_stream_identities = {
+            asset.source_descriptor->streams[0].ref.stream_identity};
+    });
+    reject([](Asset& asset) {
+        auto descriptor = std::make_shared<ValidatedSourceDescriptor>(*asset.source_descriptor);
+        descriptor->streams.back().codec.channels = 0;
+        asset.source_descriptor = descriptor;
+    });
+}
+
 TEST(EditProject, RejectsTruncationTrailingBytesNewerVersionsAndUnboundedCounts) {
     Workspace workspace;
     const auto bytes = project::Encode(*workspace.snapshot());

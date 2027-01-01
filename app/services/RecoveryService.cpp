@@ -9,6 +9,7 @@
 #include <QFileInfo>
 
 #include <string>
+#include <utility>
 
 #include "diagnostics/AppLog.h"
 
@@ -38,6 +39,19 @@ std::wstring DeriveStemFromEntry(const RecoveryManifestEntry& entry) {
     return artefact.stem().wstring();
 }
 
+// Once the media action has succeeded a retry could act on a different file.
+// A later scan can retire a remaining entry when the source is missing.
+void RetireEntry(RecoveryManifestStore& store, const QString& id) {
+    if (!store.Remove(id))
+        diagnostics::AppLog::warning(QStringLiteral("recovery"), QStringLiteral("Could not retire recovery entry."));
+}
+
+bool ConfirmedMissing(const std::filesystem::path& path, const std::filesystem::file_status& status) {
+    std::error_code error;
+    return status.type() == std::filesystem::file_type::not_found &&
+           std::filesystem::is_directory(path.parent_path(), error);
+}
+
 } // namespace
 
 RecoveryService::RecoveryService(RecoveryManifestStore& store) : store_(store) {
@@ -52,18 +66,19 @@ void RecoveryService::SetFallbackOutputFolder(const QString& folder) {
 //   2. Fall back to fallback_output_folder_ if set and the directory exists.
 //   3. Last resort: artefact parent directory.
 std::filesystem::path RecoveryService::ResolveDestinationFolder(const RecoveryManifestEntry& entry) const {
+    std::error_code error;
     // (1) Prefer the folder recorded in the manifest.
     if (!entry.final_output_path.isEmpty()) {
         const std::filesystem::path stored_dir =
             std::filesystem::path(entry.final_output_path.toStdWString()).parent_path();
-        if (!stored_dir.empty() && std::filesystem::exists(stored_dir))
+        if (!stored_dir.empty() && std::filesystem::is_directory(stored_dir, error))
             return stored_dir;
     }
 
     // (2) Configured fallback (current output directory from settings).
     if (!fallback_output_folder_.isEmpty()) {
         const std::filesystem::path fallback(fallback_output_folder_.toStdWString());
-        if (!fallback.empty() && std::filesystem::exists(fallback))
+        if (!fallback.empty() && std::filesystem::is_directory(fallback, error))
             return fallback;
     }
 
@@ -74,65 +89,66 @@ std::filesystem::path RecoveryService::ResolveDestinationFolder(const RecoveryMa
 QVector<RecoveryCandidate> RecoveryService::Scan() {
     if (const auto error = RecoverInterruptedMediaPublications(); !error.empty())
         diagnostics::AppLog::warning(QStringLiteral("recovery.publication"), QString::fromStdString(error));
-    auto entries = store_.Load();
-    QVector<RecoveryManifestEntry> surviving;
-    surviving.reserve(entries.size());
-
-    for (const auto& e : entries) {
-        const QFileInfo artefact(e.artefact_path);
-        if (e.artefact_path.isEmpty() || !artefact.exists()) {
-            // Orphaned entry — artefact is gone; remove silently.
-            diagnostics::AppLog::info(
-                QStringLiteral("recovery"),
-                QStringLiteral("Removing orphaned manifest entry id=%1 path=%2").arg(e.id, e.artefact_path));
-            store_.Remove(e.id);
-            continue;
-        }
-        // An empty artefact is as orphaned as a missing one, and it used to
-        // survive this filter purely because the file existed: a recording
-        // killed before the muxer wrote its first byte then offered itself for
-        // recovery on every single launch, promising to restore nothing. Size
-        // is checked here rather than hidden in the UI, so the manifest stops
-        // carrying the entry instead of the prompt learning to ignore it.
-        if (artefact.size() <= 0) {
-            diagnostics::AppLog::info(
-                QStringLiteral("recovery"),
-                QStringLiteral("Removing empty manifest entry id=%1 path=%2").arg(e.id, e.artefact_path));
-            store_.Remove(e.id);
-            continue;
-        }
-        surviving.append(e);
-    }
-
+    const auto entries = store_.Load();
     QVector<RecoveryCandidate> candidates;
-    candidates.reserve(surviving.size());
-    for (const auto& e : surviving) {
-        RecoveryCandidate c;
-        c.entry = e;
-        const QFileInfo fi(e.artefact_path);
-        c.artefact_size_bytes = fi.exists() ? fi.size() : 0;
-        candidates.append(c);
+    candidates.reserve(entries.size());
+    for (const auto& entry : entries) {
+        const auto path = QFileInfo(entry.artefact_path).filesystemAbsoluteFilePath();
+        std::error_code error;
+        const auto status = std::filesystem::symlink_status(path, error);
+        // Missing volumes, inaccessible folders and failed size queries do
+        // not establish that the valuable source is gone.
+        if (ConfirmedMissing(path, status)) {
+            RetireEntry(store_, entry.id);
+            continue;
+        }
+        if (error || !std::filesystem::is_regular_file(status))
+            continue;
+        const auto bytes = std::filesystem::file_size(path, error);
+        if (error)
+            continue;
+        if (!bytes) {
+            RetireEntry(store_, entry.id);
+            continue;
+        }
+        candidates.append(RecoveryCandidate{entry, static_cast<qint64>(bytes)});
     }
-
     return candidates;
 }
 
 RecoveryActionResult RecoveryService::Finish(const RecoveryManifestEntry& entry,
                                              std::function<bool(float)> progress_cb) {
     const std::filesystem::path artefact(entry.artefact_path.toStdWString());
+    std::error_code source_error;
+    if (!std::filesystem::is_regular_file(std::filesystem::symlink_status(artefact, source_error)))
+        return {false, "Recovery source is unavailable or not a regular file."};
+    const auto identity = RecoverySourceIdentity(artefact);
+    const auto retire_source = [&](const std::filesystem::path& remux_target = {}) {
+        std::error_code error;
+        if ((!remux_target.empty() && (std::filesystem::equivalent(artefact, remux_target, error) || error)) ||
+            !RetireRecoverySource(artefact, identity))
+            diagnostics::AppLog::warning(QStringLiteral("recovery"),
+                                         QStringLiteral("Could not retire recovery source."));
+    };
     const std::filesystem::path dest_folder = ResolveDestinationFolder(entry);
     const std::wstring stem = DeriveStemFromEntry(entry);
 
     const bool is_mp4 = (entry.intended_container.toLower() == QStringLiteral("mp4"));
 
-    // A generated segment name is a preference, so recovery must choose an unused path.
-    auto resolve_remux_target = [&](const std::filesystem::path& preferred) -> std::filesystem::path {
-        if (!entry.final_output_is_preferred && !entry.final_output_path.isEmpty()) {
-            const std::filesystem::path own(entry.final_output_path.toStdWString());
-            if (PathsEqual(preferred, own))
-                return preferred;
-        }
-        return ResolveUniqueOutputPath(preferred, entry.final_output_is_preferred);
+    // Only the exact recorded destination can own a stale remux output.
+    // A name chosen from free space can be taken before publication.
+    const auto resolve_remux_target = [&](const std::filesystem::path& preferred) {
+        // Never publish over the recovery source. If manifest cleanup fails,
+        // a later scan would offer the finished recording itself for deletion.
+        std::error_code error;
+        const auto status = std::filesystem::symlink_status(preferred, error);
+        const bool distinct = status.type() == std::filesystem::file_type::not_found ||
+                              (std::filesystem::is_regular_file(status) &&
+                               !std::filesystem::equivalent(preferred, artefact, error) && !error);
+        const bool owned = distinct && !PathsEqual(preferred, artefact) && !entry.final_output_is_preferred &&
+                           !entry.final_output_path.isEmpty() &&
+                           PathsEqual(preferred, std::filesystem::path(entry.final_output_path.toStdWString()));
+        return std::pair{owned ? preferred : ResolveUniqueOutputPath(preferred), owned};
     };
 
     if (!is_mp4) {
@@ -140,24 +156,34 @@ RecoveryActionResult RecoveryService::Finish(const RecoveryManifestEntry& entry,
         const std::filesystem::path preferred = dest_folder / (stem + L".mkv");
 
         if (entry.finalized) {
+            if (identity.isEmpty())
+                return {false, "Cannot identify completed recovery media."};
             const auto target = ResolveUniqueOutputPath(preferred);
+            if (target.empty())
+                return {false, "Cannot select an unused recovery destination."};
             const auto staging = MakeSiblingTempPath(target);
             if (const auto error = StageCompletedMediaForPublication(artefact, staging))
                 return {false, "Cannot stage completed recovery media (Win32 error " + std::to_string(error) + ")"};
             std::string metadata_error;
-            if (!StageMarkerSidecarForPublication(staging, target, ReadMarkerSidecar(DeriveMarkerSidecarPath(artefact)),
-                                                  metadata_error, std::nullopt,
-                                                  [&] { return !progress_cb || progress_cb(0.99f); })) {
+            const bool staged = StageMarkerSidecarForPublication(
+                staging, target, ReadMarkerSidecar(DeriveMarkerSidecarPath(artefact)), metadata_error, std::nullopt,
+                [&] { return !progress_cb || progress_cb(0.99f); });
+            // Metadata callbacks can replace the link. Neither publish nor clean up a different file.
+            if (RecoverySourceIdentity(staging) != identity)
+                return {false, "Completed recovery staging file changed."};
+            if (!staged) {
                 (void)DescribeFailedStagingRemoval(staging);
                 return {false, metadata_error};
             }
             if (const auto error = PublishMediaAndIdentitySidecar(staging, target, false)) {
-                (void)DescribeFailedStagingRemoval(staging);
+                if (RecoverySourceIdentity(staging) == identity)
+                    (void)DescribeFailedStagingRemoval(staging);
                 return {false, "Cannot publish completed recovery media (Win32 error " + std::to_string(error) + ")"};
             }
-            std::error_code ec;
-            std::filesystem::remove(artefact, ec);
-            store_.Remove(entry.id);
+            if (RecoverySourceIdentity(target) != identity)
+                return {false, "Published recovery media does not match the source."};
+            retire_source();
+            RetireEntry(store_, entry.id);
             diagnostics::AppLog::info(QStringLiteral("recovery"),
                                       QStringLiteral("Finish(mkv/rename) id=%1 → %2")
                                           .arg(entry.id, QString::fromStdWString(target.wstring())));
@@ -168,7 +194,9 @@ RecoveryActionResult RecoveryService::Finish(const RecoveryManifestEntry& entry,
         // sibling temp and only atomically publish it at the target on success, so a
         // crash during the repair leaves the target path untouched rather than a
         // half-written MKV.
-        const std::filesystem::path repair_target = resolve_remux_target(preferred);
+        const auto [repair_target, replace] = resolve_remux_target(preferred);
+        if (repair_target.empty())
+            return {false, "Cannot select an unused recovery destination."};
         const std::filesystem::path temp = MakeSiblingTempPath(repair_target);
         const auto result = exosnap::engine::RemuxToMkv(artefact, temp, WrapProgress(progress_cb));
         MetadataCompanionPublicationGuard companion_guard(result.created_metadata_companions);
@@ -189,7 +217,8 @@ RecoveryActionResult RecoveryService::Finish(const RecoveryManifestEntry& entry,
             (void)DescribeFailedStagingRemoval(temp);
             return {false, metadata_error};
         }
-        if (const unsigned long move_err = PublishMediaAndIdentitySidecar(temp, repair_target); move_err != 0) {
+        if (const unsigned long move_err = PublishMediaAndIdentitySidecar(temp, repair_target, replace);
+            move_err != 0) {
             if (const std::string left = DescribeFailedStagingRemoval(temp); !left.empty())
                 diagnostics::AppLog::warning(QStringLiteral("recovery"), QString::fromStdString(left));
             const std::string msg = "Atomic move to final output failed (Win32 error " + std::to_string(move_err) + ")";
@@ -198,14 +227,8 @@ RecoveryActionResult RecoveryService::Finish(const RecoveryManifestEntry& entry,
         }
 
         companion_guard.Commit();
-        std::error_code rm_ec;
-        std::filesystem::remove(artefact, rm_ec);
-        if (rm_ec) {
-            diagnostics::AppLog::warning(
-                QStringLiteral("recovery"),
-                QStringLiteral("Could not remove artefact after repair: %1").arg(entry.artefact_path));
-        }
-        store_.Remove(entry.id);
+        retire_source(repair_target);
+        RetireEntry(store_, entry.id);
         diagnostics::AppLog::info(QStringLiteral("recovery"),
                                   QStringLiteral("Finish(mkv/remux) id=%1 → %2")
                                       .arg(entry.id, QString::fromStdWString(repair_target.wstring())));
@@ -218,7 +241,9 @@ RecoveryActionResult RecoveryService::Finish(const RecoveryManifestEntry& entry,
     // onto the target. A kill/powerloss mid-remux leaves only the ".tmp" staging file - the
     // user-visible target path never holds a half-written MP4.
     const std::filesystem::path preferred = dest_folder / (stem + L".mp4");
-    const std::filesystem::path target = resolve_remux_target(preferred);
+    const auto [target, replace] = resolve_remux_target(preferred);
+    if (target.empty())
+        return {false, "Cannot select an unused recovery destination."};
     const std::filesystem::path temp = MakeSiblingTempPath(target);
 
     const auto result = exosnap::engine::RemuxToProgressiveMp4(artefact, temp, WrapProgress(progress_cb));
@@ -239,8 +264,7 @@ RecoveryActionResult RecoveryService::Finish(const RecoveryManifestEntry& entry,
         (void)DescribeFailedStagingRemoval(temp);
         return {false, metadata_error};
     }
-    if (const unsigned long move_err = PublishMediaAndIdentitySidecar(temp, target, !entry.final_output_is_preferred);
-        move_err != 0) {
+    if (const unsigned long move_err = PublishMediaAndIdentitySidecar(temp, target, replace); move_err != 0) {
         if (const std::string left = DescribeFailedStagingRemoval(temp); !left.empty())
             diagnostics::AppLog::warning(QStringLiteral("recovery"), QString::fromStdString(left));
         const std::string msg = "Atomic move to final output failed (Win32 error " + std::to_string(move_err) + ")";
@@ -249,14 +273,8 @@ RecoveryActionResult RecoveryService::Finish(const RecoveryManifestEntry& entry,
     }
 
     companion_guard.Commit();
-    std::error_code rm_ec;
-    std::filesystem::remove(artefact, rm_ec);
-    if (rm_ec) {
-        diagnostics::AppLog::warning(
-            QStringLiteral("recovery"),
-            QStringLiteral("Could not remove artefact after MP4 finish: %1").arg(entry.artefact_path));
-    }
-    store_.Remove(entry.id);
+    retire_source(target);
+    RetireEntry(store_, entry.id);
     diagnostics::AppLog::info(
         QStringLiteral("recovery"),
         QStringLiteral("Finish(mp4) id=%1 → %2").arg(entry.id, QString::fromStdWString(target.wstring())));
@@ -284,46 +302,36 @@ RecoveryActionResult RecoveryService::ExportAsMp4(const RecoveryManifestEntry& e
 RecoveryActionResult RecoveryService::Discard(const RecoveryManifestEntry& entry) {
     const std::filesystem::path artefact(entry.artefact_path.toStdWString());
 
-    if (QFileInfo::exists(entry.artefact_path)) {
-        std::error_code ec;
-        std::filesystem::remove(artefact, ec);
-        if (ec) {
-            const std::string msg = "Delete failed: " + ec.message();
-            diagnostics::AppLog::warning(QStringLiteral("recovery"), QString::fromStdString(msg));
-            return {false, msg};
-        }
+    std::error_code error;
+    const auto status = std::filesystem::symlink_status(artefact, error);
+    if (!ConfirmedMissing(artefact, status)) {
+        if (error || !std::filesystem::is_regular_file(status))
+            return {false, "Recovery source is unavailable or not a regular file."};
+        std::filesystem::remove(artefact, error);
+        if (error)
+            return {false, "Delete failed: " + error.message()};
     }
-
-    store_.Remove(entry.id);
+    RetireEntry(store_, entry.id);
     diagnostics::AppLog::info(QStringLiteral("recovery"),
                               QStringLiteral("Discard id=%1 path=%2").arg(entry.id, entry.artefact_path));
     return {true, {}};
 }
 
 // static
-std::filesystem::path RecoveryService::ResolveUniqueOutputPath(const std::filesystem::path& preferred,
-                                                               bool include_companions) {
-    const auto occupied = [include_companions](const std::filesystem::path& path) {
-        if (!include_companions)
-            return std::filesystem::exists(path);
-        std::error_code error;
-        return MediaPublicationPathOccupied(path, error) || error;
-    };
-    if (!occupied(preferred))
+std::filesystem::path RecoveryService::ResolveUniqueOutputPath(const std::filesystem::path& preferred) {
+    std::error_code error;
+    if (!MediaPublicationPathOccupied(preferred, error) && !error)
         return preferred;
 
     const auto parent = preferred.parent_path();
     const auto stem = preferred.stem().wstring();
     const auto ext = preferred.extension().wstring();
-
-    for (int n = 2; n < 1000; ++n) {
+    for (int n = 2; !error && n < 1000; ++n) {
         const auto candidate = parent / (stem + L" (" + std::to_wstring(n) + L")" + ext);
-        if (!occupied(candidate))
+        if (!MediaPublicationPathOccupied(candidate, error) && !error)
             return candidate;
     }
-
-    // Absolute fallback — should never be reached in practice.
-    return preferred;
+    return {};
 }
 
 } // namespace exosnap

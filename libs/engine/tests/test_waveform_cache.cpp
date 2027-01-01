@@ -25,6 +25,7 @@
 #include <fstream>
 #include <functional>
 #include <iostream>
+#include <limits>
 #include <numbers>
 #include <optional>
 #include <span>
@@ -291,6 +292,10 @@ TEST(WaveformStreaming, PayloadIsByteEquivalentAcrossOddTailsAndChunkSizes) {
         std::vector<float> samples(count * 2);
         for (std::size_t i = 0; i < samples.size(); ++i)
             samples[i] = std::sin(static_cast<float>(i) * 0.071f) * (i % 11 == 0 ? 1.4f : 0.73f);
+        if (count > kWaveformBaseBucketSamples) {
+            samples[2 * kWaveformBaseBucketSamples - 1] = std::numeric_limits<float>::quiet_NaN();
+            samples[2 * kWaveformBaseBucketSamples] = std::numeric_limits<float>::infinity();
+        }
         WaveformPyramidBuilder reference(count);
         reference.Append(samples.data(), count);
         reference.Finish();

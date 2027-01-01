@@ -40,8 +40,8 @@ Keep capture, encoding, muxing, diagnostics, and UI responsibilities separate. U
 
 ## Worktrees and storage
 
-- Use `.worktrees/<short-name>/` for linked checkouts and `.workspace` for untracked notes/evidence. Document justified exceptions for Windows path limits, isolated/cloud filesystems, or incompatible tooling in private notes. Independently managed clones retain their own ownership. Each checkout owns its writable CMake/Ninja `build/` and Cargo `tools/target/`; share compatible artifact caches, not mutable build graphs or generated QML.
-- Retain active and open-PR worktrees and useful warm builds. After merge, retire the worktree once remote commits, clean state, inactivity, locks, and evidence retention are verified. If cleanup is blocked, report the exact blocker. Remove through Git, never forced removal, branch deletion, or broad recursive cleaning; never silently relocate the primary checkout. Do not delete an unmerged worktree without an explicit preserve/discard decision.
+- Use the existing primary checkout and one temporary branch from current `origin/next` for local work. Coordinate one writer before switching branches or building. Preserve unrelated edits and paused work. Do not create a checkout or full build per task. Follow [the incremental workflow](docs/dev/build-and-test.md#environment-and-configuration) for configuration, cache safety, targeted checks and retirement.
+- Keep the primary checkout, its compatible `build/` and `tools/target/`, and active or open-PR work. Keep evidence private. Retire only released, verified integrated work. Independently managed clones and isolated CI environments retain their own ownership. Report specific cleanup blockers.
 
 ## Visual evidence for Qt Quick PRs
 

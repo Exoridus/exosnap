@@ -516,12 +516,10 @@ struct TestArgs {
     /// targets. Pass `auto` to build the executables of the selected tests.
     #[arg(long = "build-target")]
     build_targets: Vec<String>,
-    /// CMake build tree to test, relative to the repository root. The tree
-    /// `exo-dev verify` configures and builds by default, so the inner loop
-    /// and the gate judge the same binaries.
+    /// Existing CMake build tree configured in this checkout, relative to its root.
     #[arg(long, default_value = "build/windows-x64-ninja-debug")]
     build_dir: PathBuf,
-    /// Multi-config configuration to run (ctest -C).
+    /// Configuration to test (ctest -C). Must match a single-config build.
     #[arg(long, default_value = "Debug")]
     config: String,
     /// Regex passed to ctest -R to select test binaries by name, e.g.

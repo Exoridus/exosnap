@@ -49,6 +49,10 @@ Rectangle {
     border.color: ExoTheme.line
     radius: ExoTheme.radiusMd
 
+    function focusPrimary(): void {
+        list.forceActiveFocus();
+    }
+
     function selectRow(sequence: real, extend: bool): void {
         if (extend && root.selectionAnchorSequence >= 0) {
             root.selectionEndSequence = sequence;
@@ -98,7 +102,7 @@ Rectangle {
     }
 
     Rectangle {
-        id: header
+        id: columnHeader
 
         anchors {
             top: parent.top
@@ -127,8 +131,8 @@ Rectangle {
 
                 Label {
                     required property var modelData
-                    width: modelData.width > 0 ? modelData.width : Math.max(0, header.width - x)
-                    height: header.height
+                    width: modelData.width > 0 ? modelData.width : Math.max(0, columnHeader.width - x)
+                    height: columnHeader.height
                     text: modelData.label
                     color: ExoTheme.textMuted
                     verticalAlignment: Text.AlignVCenter
@@ -158,7 +162,7 @@ Rectangle {
         objectName: "logList"
 
         anchors {
-            top: header.bottom
+            top: columnHeader.bottom
             left: parent.left
             right: parent.right
             bottom: parent.bottom
@@ -193,7 +197,15 @@ Rectangle {
             }
         }
 
+        // The resident page can be hidden without a focus transfer.
+        onVisibleChanged: {
+            if (!list.visible && list.activeFocus)
+                list.focus = false;
+        }
+
         Keys.onPressed: function (event) {
+            if (!list.visible)
+                return;
             if (event.modifiers & Qt.ControlModifier) {
                 if (event.key === Qt.Key_A) {
                     root.selectionAnchorSequence = -1;
