@@ -37,7 +37,8 @@ enum class CaptureFrameCheck { Ok, Skip, Fatal };
 
 // CFR output cadence comes from the configured target, never from source
 // timestamps or transport cadence.
-[[nodiscard]] inline constexpr uint64_t CfrFrameInterval100ns(int32_t frame_rate_num, int32_t frame_rate_den) noexcept {
+[[nodiscard]] inline constexpr uint64_t CfrFrameInterval100ns(uint32_t frame_rate_num,
+                                                              uint32_t frame_rate_den) noexcept {
     return (frame_rate_den > 0 && frame_rate_num > 0)
                ? (10'000'000ULL * static_cast<uint64_t>(frame_rate_den) / static_cast<uint64_t>(frame_rate_num))
                : 166'667ULL; // 60 fps fallback

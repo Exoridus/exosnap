@@ -78,6 +78,11 @@ template <typename Frame> std::optional<Frame> Pop(std::deque<Frame>& queue) {
     return frame;
 }
 
+TEST(VideoCaptureCadence, CfrPreservesUnsignedRecorderRates) {
+    EXPECT_EQ(CfrFrameInterval100ns(3'000'000'000U, 100'000'000U), 333'333ULL);
+    EXPECT_EQ(CfrFrameInterval100ns(0, 1), 166'667ULL);
+}
+
 TEST(VideoCaptureCadence, MonitorBackendAndSourceShapeStayDistinct) {
     const RecorderConfig dxgi = MonitorConfig(CaptureBackend::Default);
     const RecorderConfig wgc = MonitorConfig(CaptureBackend::WindowsGraphicsCapture);
@@ -103,21 +108,23 @@ TEST(VideoCaptureCadence, WgcMonitorDrainsFramesWithoutPresentCadenceForCfrAndVf
         std::optional<int> delivered;
         int dropped = 0;
         std::atomic<bool> stop{false};
-        const WgcPoolDrainResult result = DrainWgcPool<FakeWgcFrame>(
-            stop, kTestDrainBudget, diagnostics, /*has_unconsumed_frame=*/false, [] { return true; },
-            [&]() {
-                auto next = Pop(queue);
-                if (next)
-                    acquired.push_back(next->id);
-                return next;
-            },
-            [&](FakeWgcFrame& frame) {
-                delivered = frame.id;
-                return true;
-            },
-            [](const FakeWgcFrame& frame) { return frame.system_relative_time_100ns; }, [&] { ++dropped; },
-            [](const char*, DrainContinuation, uint32_t) {});
-
+        const auto drain = [&] {
+            return DrainWgcPool<FakeWgcFrame>(
+                stop, kTestDrainBudget, diagnostics, /*has_unconsumed_frame=*/false, [] { return true; },
+                [&]() {
+                    auto next = Pop(queue);
+                    if (next)
+                        acquired.push_back(next->id);
+                    return next;
+                },
+                [&](FakeWgcFrame& frame) {
+                    delivered = frame.id;
+                    return true;
+                },
+                [](const FakeWgcFrame& frame) { return frame.system_relative_time_100ns; }, [&] { ++dropped; },
+                [](const char*, DrainContinuation, uint32_t) {});
+        };
+        const auto result = drain();
         ASSERT_TRUE(result.accepted);
         EXPECT_EQ(result.drained, static_cast<uint32_t>(kMonitorFrameCount));
         EXPECT_EQ(result.coalesced, static_cast<uint32_t>(kMonitorFrameCount - 1));
@@ -130,10 +137,15 @@ TEST(VideoCaptureCadence, WgcMonitorDrainsFramesWithoutPresentCadenceForCfrAndVf
         EXPECT_EQ(result.source_ticks_100ns,
                   kSessionStart100ns + 1'000'000 + (kMonitorFrameCount - 1) * kFrameStep100ns);
 
+        // A delivery-time tap needs multiple accepted drains to cross the cadence threshold.
+        for (int i = 1; i < kMonitorFrameCount; ++i) {
+            queue.push_back({kMonitorFrameCount - 1 + i, result.source_ticks_100ns + i * kFrameStep100ns});
+            ASSERT_TRUE(drain().accepted);
+        }
         const auto snapshot = diagnostics.BuildSnapshot(std::chrono::steady_clock::now(), MakeStats(cfr),
                                                         DiagnosticsLifecycle::Recording, 2.0);
         EXPECT_EQ(snapshot.capture.source_type, CaptureSourceType::Display);
-        EXPECT_EQ(snapshot.capture.frames_captured, static_cast<uint64_t>(kMonitorFrameCount));
+        EXPECT_EQ(snapshot.capture.frames_captured, static_cast<uint64_t>(2 * kMonitorFrameCount - 1));
         EXPECT_EQ(snapshot.capture.frames_dropped_coalesced, static_cast<uint64_t>(kMonitorFrameCount - 1));
         // Enough frames and elapsed time have accumulated for cadence to be
         // Available if WGC delivery timestamps had been reported as presents.
