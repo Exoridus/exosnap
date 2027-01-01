@@ -274,6 +274,29 @@ TEST(RecoveryServiceTest, CompletedDiscardDoesNotInviteRetryAfterMetadataFailure
     EXPECT_TRUE(QFileInfo::exists(path));
 }
 
+TEST(RecoveryServiceTest, FinishingDoesNotDeleteAReplacementAtTheSourcePath) {
+    QTemporaryDir tmp;
+    ASSERT_TRUE(tmp.isValid());
+    RecoveryManifestStore store(tmp.filePath(QStringLiteral("manifest.json")));
+    RecoveryService service(store);
+    const auto source = tmp.filePath(QStringLiteral("recording.mkv.partial"));
+    ASSERT_TRUE(BuildPcmMkvFixture(source, 1.0));
+    auto entry = MakeEntry(QStringLiteral("replacement"), source);
+    entry.finalized = true;
+    ASSERT_TRUE(store.Add(entry));
+    bool replaced = false;
+    const auto result = service.Finish(entry, [&](float) {
+        if (!replaced && QFile::rename(source, tmp.filePath(QStringLiteral("moved.mkv"))))
+            replaced = CreateDummyFile(source, "unrelated");
+        return true;
+    });
+    ASSERT_TRUE(result.success) << result.message;
+    ASSERT_TRUE(replaced);
+    QFile file(source);
+    ASSERT_TRUE(file.open(QIODevice::ReadOnly));
+    EXPECT_EQ(file.readAll(), QByteArray("unrelated"));
+}
+
 TEST(RecoveryServiceTest, GeneratedRepairNeverReplacesAFileCreatedDuringRemux) {
     QTemporaryDir tmp;
     ASSERT_TRUE(tmp.isValid());

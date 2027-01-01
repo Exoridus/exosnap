@@ -39,15 +39,6 @@ std::wstring DeriveStemFromEntry(const RecoveryManifestEntry& entry) {
     return artefact.stem().wstring();
 }
 
-// Check again after publication in case an alias changed during the remux.
-void RetireRemuxSource(const std::filesystem::path& source, const std::filesystem::path& published) {
-    std::error_code error;
-    if (!std::filesystem::equivalent(source, published, error) && !error)
-        std::filesystem::remove(source, error);
-    if (error)
-        diagnostics::AppLog::warning(QStringLiteral("recovery"), QStringLiteral("Could not retire recovery source."));
-}
-
 // Once the media action has succeeded a retry could act on a different file.
 // A later scan can retire a remaining entry when the source is missing.
 void RetireEntry(RecoveryManifestStore& store, const QString& id) {
@@ -131,6 +122,14 @@ RecoveryActionResult RecoveryService::Finish(const RecoveryManifestEntry& entry,
     std::error_code source_error;
     if (!std::filesystem::is_regular_file(std::filesystem::symlink_status(artefact, source_error)))
         return {false, "Recovery source is unavailable or not a regular file."};
+    const auto identity = RecoverySourceIdentity(artefact);
+    const auto retire_source = [&](const std::filesystem::path& remux_target = {}) {
+        std::error_code error;
+        if ((!remux_target.empty() && (std::filesystem::equivalent(artefact, remux_target, error) || error)) ||
+            !RetireRecoverySource(artefact, identity))
+            diagnostics::AppLog::warning(QStringLiteral("recovery"),
+                                         QStringLiteral("Could not retire recovery source."));
+    };
     const std::filesystem::path dest_folder = ResolveDestinationFolder(entry);
     const std::wstring stem = DeriveStemFromEntry(entry);
 
@@ -174,8 +173,7 @@ RecoveryActionResult RecoveryService::Finish(const RecoveryManifestEntry& entry,
                 (void)DescribeFailedStagingRemoval(staging);
                 return {false, "Cannot publish completed recovery media (Win32 error " + std::to_string(error) + ")"};
             }
-            std::error_code ec;
-            std::filesystem::remove(artefact, ec);
+            retire_source();
             RetireEntry(store_, entry.id);
             diagnostics::AppLog::info(QStringLiteral("recovery"),
                                       QStringLiteral("Finish(mkv/rename) id=%1 → %2")
@@ -220,7 +218,7 @@ RecoveryActionResult RecoveryService::Finish(const RecoveryManifestEntry& entry,
         }
 
         companion_guard.Commit();
-        RetireRemuxSource(artefact, repair_target);
+        retire_source(repair_target);
         RetireEntry(store_, entry.id);
         diagnostics::AppLog::info(QStringLiteral("recovery"),
                                   QStringLiteral("Finish(mkv/remux) id=%1 → %2")
@@ -266,7 +264,7 @@ RecoveryActionResult RecoveryService::Finish(const RecoveryManifestEntry& entry,
     }
 
     companion_guard.Commit();
-    RetireRemuxSource(artefact, target);
+    retire_source(target);
     RetireEntry(store_, entry.id);
     diagnostics::AppLog::info(
         QStringLiteral("recovery"),
