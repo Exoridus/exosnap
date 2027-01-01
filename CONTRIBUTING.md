@@ -125,7 +125,7 @@ Preserve native Windows contracts verbatim: extended/device and named-pipe paths
 
 Prose — pull request descriptions, `docs/`, READMEs, release notes, commit bodies where there is one — is written in long lines. Break a line where a paragraph ends or where the break carries meaning, never at a column. Text wrapped at column 80 reads as a wall everywhere it is rendered at another width, and an edit to one sentence reflows every line after it, so a one-line change arrives as a whole-paragraph diff.
 
-Code comments follow the formatter and are not covered by this; `exo-dev check source-hygiene` owns those. This is a writing convention, not an automated gate: AGENTS.md's "do not build brittle prose-style linters" rule retired the hard-wrapped-prose checker rather than sweeping the pre-existing backlog into a check.
+Code comments follow the formatter and are not covered by this; `exo-dev check source-hygiene` owns those. This is a writing convention, not an automated gate: [Build and test](docs/dev/build-and-test.md#documentation-gate) keeps prose-style checks out of automated gates rather than sweeping the pre-existing backlog into a brittle linter.
 
 ## License
 
