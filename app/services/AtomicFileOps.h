@@ -4,6 +4,8 @@
 #include <functional>
 #include <string>
 
+class QString;
+
 // Shared atomic-publish primitives for remux output.
 //
 // A remux writes to a sibling ".tmp" staging file on the target's own volume and then
@@ -40,6 +42,10 @@ unsigned long AtomicReplaceInPlace(const std::filesystem::path& from, const std:
 // hard link and copies an existing identity envelope into the private staging name.
 unsigned long StageCompletedMediaForPublication(const std::filesystem::path& source,
                                                 const std::filesystem::path& staging);
+
+// Only retire the file observed before publication. An empty identity disables removal.
+[[nodiscard]] QString RecoverySourceIdentity(const std::filesystem::path& path);
+[[nodiscard]] bool RetireRecoverySource(const std::filesystem::path& path, const QString& expected);
 
 // Probe the media target and its companion names. This does not reserve them.
 [[nodiscard]] bool MediaPublicationPathOccupied(const std::filesystem::path& target, std::error_code& error);

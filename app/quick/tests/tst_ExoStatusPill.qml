@@ -44,9 +44,9 @@ TestCase {
         verify(label);
 
         // Left to its own devices the pill is as wide as it asked to be, and the
-        // label gets its full implicit width.
+        // label gets its full width rounded up to a whole logical pixel.
         compare(pill.width, pill.implicitWidth);
-        compare(label.width, label.implicitWidth);
+        compare(label.width, Math.ceil(label.implicitWidth));
         compare(label.truncated, false);
     }
 

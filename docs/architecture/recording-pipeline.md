@@ -84,7 +84,7 @@ The recovery entry captures the intended final format and output snapshot, not w
 
 Recovery commits each entry separately. A stalled split commit cannot hold the lock for another recording's entry or an earlier segment's remux cleanup. The original single-file manifest remains readable. Finalization and removal of its entries are recorded separately, so an interrupted update leaves the previous recovery record intact.
 
-Scanning discards missing or empty artifacts rather than offering an impossible recovery repeatedly. Recovery offers only real candidates:
+Scanning retires empty files and missing artifacts whose parent directory is accessible. An unavailable directory, a failed size query or a non-regular entry defers recovery until a later scan. Only regular files of known positive size are offered.
 
 | Operation | Contract |
 |---|---|
@@ -95,7 +95,7 @@ Scanning discards missing or empty artifacts rather than offering an impossible 
 
 Only one continuation can be armed. Choosing another resolves the previously armed continuation rather than leaving two hidden sessions. Continued slices are independent files, not concatenated streams. Already-finalized segments remain useful even if the active tail cannot be repaired.
 
-Repair publishes to a sibling temporary and atomically replaces the candidate's intended output only after success. An interrupted remux must not leave a corrupt file at the public final path and a successful repair under an unrelated name.
+Repair writes a sibling temporary. A successful remux can replace a stale file at the recorded destination, including an initially generated recording name. Split names marked as preferences and new fallback or alternative names refuse collisions through publication. If the intended output aliases the recovery source, repair chooses an unused sibling so an unretired manifest cannot offer the finished recording for deletion. After a successful media action, manifest cleanup failures are logged separately and do not invite a second action on that path.
 
 ## Durability boundary
 

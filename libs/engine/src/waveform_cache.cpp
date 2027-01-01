@@ -387,22 +387,34 @@ std::shared_ptr<WaveformStreamWriter> WaveformStreamWriter::Open(MediaCacheStore
 }
 
 bool WaveformStreamWriter::Append(const float* samples, std::size_t frames) {
-    if (impl_->finished || !impl_->ok || frames > impl_->layout.sample_count - impl_->consumed)
+    auto& state = *impl_;
+    if (state.finished || !state.ok || frames > state.layout.sample_count - state.consumed)
         return false;
-    for (std::size_t frame = 0; frame < frames; ++frame) {
+    for (std::size_t first = 0; first < frames;) {
+        const auto count = std::min<std::size_t>(frames - first, kWaveformBaseBucketSamples - state.fill);
         for (std::size_t channel = 0; channel < kWaveformChannels; ++channel) {
-            float value = samples[frame * kWaveformChannels + channel];
-            if (!std::isfinite(value))
-                value = 0;
-            impl_->min[channel] = std::min(impl_->min[channel], value);
-            impl_->max[channel] = std::max(impl_->max[channel], value);
-            impl_->squares[channel] += static_cast<double>(value) * value;
+            float low = state.min[channel];
+            float high = state.max[channel];
+            double squares = state.squares[channel];
+            for (std::size_t frame = first; frame < first + count; ++frame) {
+                float value = samples[frame * kWaveformChannels + channel];
+                if (!std::isfinite(value))
+                    value = 0;
+                low = std::min(low, value);
+                high = std::max(high, value);
+                squares += static_cast<double>(value) * value;
+            }
+            state.min[channel] = low;
+            state.max[channel] = high;
+            state.squares[channel] = squares;
         }
-        if (++impl_->fill == kWaveformBaseBucketSamples && !impl_->CloseBucket())
+        first += count;
+        state.fill += static_cast<std::uint32_t>(count);
+        if (state.fill == kWaveformBaseBucketSamples && !state.CloseBucket())
             return false;
     }
-    impl_->consumed += frames;
-    return impl_->ok;
+    state.consumed += frames;
+    return state.ok;
 }
 
 bool WaveformStreamWriter::Finish() {

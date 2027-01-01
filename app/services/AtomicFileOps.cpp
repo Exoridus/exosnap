@@ -22,6 +22,7 @@
 #include <QJsonObject>
 #include <QLockFile>
 #include <QSaveFile>
+#include <QScopeGuard>
 #include <QString>
 #include <QUuid>
 #include <mutex>
@@ -41,21 +42,10 @@ QString PublicationDirectory() {
     return root.isEmpty() ? QString{} : QDir(root).filePath(QStringLiteral("publications"));
 }
 
-DWORD FileIdentity(const std::filesystem::path& path, QString& identity) {
-    identity.clear();
-    HANDLE file =
-        CreateFileW(path.c_str(), FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
-                    OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
-    if (file == INVALID_HANDLE_VALUE) {
-        const auto error = GetLastError();
-        return error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND ? ERROR_SUCCESS : error;
-    }
+DWORD FileIdentity(HANDLE file, QString& identity) {
     BY_HANDLE_FILE_INFORMATION info{};
-    const bool read = GetFileInformationByHandle(file, &info) != 0;
-    const auto error = read ? ERROR_SUCCESS : GetLastError();
-    CloseHandle(file);
-    if (error)
-        return error;
+    if (!GetFileInformationByHandle(file, &info))
+        return GetLastError();
     if (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)
         return ERROR_ACCESS_DENIED;
     identity = QStringLiteral("%1:%2:%3:%4:%5:%6:%7")
@@ -67,6 +57,19 @@ DWORD FileIdentity(const std::filesystem::path& path, QString& identity) {
                    .arg(info.ftLastWriteTime.dwHighDateTime)
                    .arg(info.ftLastWriteTime.dwLowDateTime);
     return ERROR_SUCCESS;
+}
+
+DWORD FileIdentity(const std::filesystem::path& path, QString& identity, DWORD flags = FILE_FLAG_BACKUP_SEMANTICS) {
+    identity.clear();
+    HANDLE file =
+        CreateFileW(path.c_str(), FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                    OPEN_EXISTING, flags, nullptr);
+    if (file == INVALID_HANDLE_VALUE) {
+        const auto error = GetLastError();
+        return error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND ? ERROR_SUCCESS : error;
+    }
+    const auto close = qScopeGuard([&] { CloseHandle(file); });
+    return FileIdentity(file, identity);
 }
 
 struct PublicationFile {
@@ -212,6 +215,27 @@ bool LoadPublication(const QString& journal, std::vector<PublicationFile>& files
 } // namespace
 
 namespace exosnap {
+
+QString RecoverySourceIdentity(const std::filesystem::path& path) {
+    QString identity;
+    return FileIdentity(path, identity, FILE_FLAG_OPEN_REPARSE_POINT) == ERROR_SUCCESS ? identity : QString{};
+}
+
+bool RetireRecoverySource(const std::filesystem::path& path, const QString& expected) {
+    if (expected.isEmpty())
+        return false;
+    // Check and delete through the same handle. A second path lookup could delete a replacement.
+    HANDLE file = CreateFileW(path.c_str(), DELETE | FILE_READ_ATTRIBUTES, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+                              FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    if (file == INVALID_HANDLE_VALUE)
+        return false;
+    const auto close = qScopeGuard([&] { CloseHandle(file); });
+    QString actual;
+    if (FileIdentity(file, actual) != ERROR_SUCCESS || actual != expected)
+        return false;
+    FILE_DISPOSITION_INFO disposition{TRUE};
+    return SetFileInformationByHandle(file, FileDispositionInfo, &disposition, sizeof(disposition)) != 0;
+}
 
 bool PathsEqual(const std::filesystem::path& a, const std::filesystem::path& b) {
     auto norm = [](std::filesystem::path p) {

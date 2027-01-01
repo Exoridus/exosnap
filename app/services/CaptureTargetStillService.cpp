@@ -192,6 +192,26 @@ void CaptureTargetStillService::stop() {
     ++targets_revision_;
 }
 
+void CaptureTargetStillService::invalidateWindow(std::uintptr_t native_id) {
+    std::vector<Request> remaining;
+    {
+        std::lock_guard lock(mutex_);
+        const auto removed = std::erase_if(visible_, [native_id](const Request& request) {
+            return request.target.kind == engine::CaptureTarget::Kind::Window && request.target.native_id == native_id;
+        });
+        if (!removed)
+            return;
+        ++targets_revision_;
+        remaining.swap(visible_);
+    }
+    // Retire the invalid capture synchronously. An unchanged viewport will not resubmit its other cards.
+    const bool resume = worker_.joinable() && !remaining.empty();
+    stop();
+    setVisibleTargets(std::move(remaining));
+    if (resume)
+        start();
+}
+
 void CaptureTargetStillService::setVisibleTargets(std::vector<Request> targets) {
     {
         std::lock_guard lock(mutex_);

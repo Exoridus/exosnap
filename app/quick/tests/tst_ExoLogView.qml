@@ -34,16 +34,6 @@ TestCase {
         }
     }
 
-    function focusList(view) {
-        for (let i = 0; i < view.children.length; ++i) {
-            if (view.children[i].objectName === "logList") {
-                view.children[i].forceActiveFocus();
-                return view.children[i];
-            }
-        }
-        return null;
-    }
-
     function appendEntry(view, sequence, message) {
         view.entries.append({
             "sequence": sequence,
@@ -61,6 +51,34 @@ TestCase {
         for (let i = 0; i < sequences.length; ++i)
             appendEntry(view, sequences[i], "entry " + sequences[i]);
         return view;
+    }
+
+    function test_keyboard_entry_focuses_the_copy_target() {
+        const view = makeView([10, 11]);
+        let copies = 0;
+        view.copyAllRequested.connect(() => ++copies);
+        view.focusPrimary();
+        keyClick(Qt.Key_A, Qt.ControlModifier);
+        verify(view.selectionIsAll);
+        keyClick(Qt.Key_C, Qt.ControlModifier);
+        compare(copies, 1);
+    }
+
+    function test_hidden_log_cannot_copy_from_another_page() {
+        const view = makeView([10, 11]);
+        let copies = 0;
+        view.copyAllRequested.connect(() => ++copies);
+        view.focusPrimary();
+        const list = findChild(view, "logList");
+        verify(list.activeFocus);
+        view.visible = false;
+        keyClick(Qt.Key_C, Qt.ControlModifier);
+        compare(copies, 0);
+        verify(!list.activeFocus);
+        view.visible = true;
+        view.focusPrimary();
+        keyClick(Qt.Key_C, Qt.ControlModifier);
+        compare(copies, 1);
     }
 
     function test_clicking_a_row_selects_that_entry() {
@@ -121,7 +139,7 @@ TestCase {
     // never observes the rows that were just added, let alone their removal.
     function test_emptying_the_model_drops_a_select_all() {
         let view = makeView([10, 11, 12]);
-        verify(focusList(view));
+        view.focusPrimary();
         waitForRendering(view);
         keyClick(Qt.Key_A, Qt.ControlModifier);
         compare(view.selectionIsAll, true);
@@ -155,7 +173,7 @@ TestCase {
     function test_select_all_survives_a_filter_change() {
         let view = makeView([10, 11, 12]);
 
-        verify(focusList(view));
+        view.focusPrimary();
         keyClick(Qt.Key_A, Qt.ControlModifier);
         compare(view.selectionIsAll, true);
 
@@ -169,7 +187,7 @@ TestCase {
 
     function test_select_all_is_dropped_when_a_row_is_clicked() {
         let view = makeView([10, 11, 12]);
-        verify(focusList(view));
+        view.focusPrimary();
         keyClick(Qt.Key_A, Qt.ControlModifier);
 
         view.selectRow(11, false);
@@ -187,7 +205,7 @@ TestCase {
 
         view.selectRow(11, false);
         view.selectRow(13, true);
-        verify(focusList(view));
+        view.focusPrimary();
         keyClick(Qt.Key_C, Qt.ControlModifier);
 
         verify(copied !== null);
@@ -202,7 +220,7 @@ TestCase {
             ++all;
         });
 
-        verify(focusList(view));
+        view.focusPrimary();
         keyClick(Qt.Key_C, Qt.ControlModifier);
         compare(all, 1);
 

@@ -184,6 +184,40 @@ TEST(RecoveryManifestStoreTest, LegacyEntryCanBeFinalizedAndRemovedWithoutResurr
 // 6. Corrupt JSON resets to empty (no crash)
 // =============================================================================
 
+TEST(RecoveryManifestStoreTest, RejectedEntriesDoNotClaimRecoveryProtection) {
+    RecoveryManifestStore store(UniqueTempStorePath());
+    auto entry = MakeEntry();
+    entry.intended_container = QStringLiteral("unknown");
+    EXPECT_FALSE(store.Add(entry));
+    entry = MakeEntry();
+    entry.artefact_path.append(QChar::Null);
+    EXPECT_FALSE(store.Add(entry));
+    entry = MakeEntry();
+    entry.id = QStringLiteral(" ");
+    EXPECT_FALSE(store.Add(entry));
+    EXPECT_TRUE(store.Load().isEmpty());
+}
+
+TEST(RecoveryManifestStoreTest, MutationsPreserveUnrecognizedAndDamagedRecords) {
+    for (const auto& contents : {QByteArrayLiteral("{"), QByteArrayLiteral(R"({"id":"other","finalized":false})")}) {
+        const auto path = UniqueTempStorePath();
+        RecoveryManifestStore store(path);
+        const auto entry = MakeEntry();
+        ASSERT_TRUE(store.Add(entry));
+        const auto files = QDir(path + QStringLiteral(".entries")).entryInfoList(QDir::Files);
+        ASSERT_EQ(files.size(), 1);
+        QFile record(files.front().absoluteFilePath());
+        ASSERT_TRUE(record.open(QIODevice::WriteOnly));
+        ASSERT_EQ(record.write(contents), contents.size());
+        record.close();
+        EXPECT_FALSE(store.UpdateFinalized(entry.id, true));
+        EXPECT_FALSE(store.UpdateFinalizedIfPresent(entry.id, true));
+        EXPECT_FALSE(store.Remove(entry.id));
+        ASSERT_TRUE(record.open(QIODevice::ReadOnly));
+        EXPECT_EQ(record.readAll(), contents);
+    }
+}
+
 TEST(RecoveryManifestStoreTest, CorruptJsonResetsToEmpty) {
     const QString path = UniqueTempStorePath();
     {

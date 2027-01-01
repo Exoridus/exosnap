@@ -82,6 +82,7 @@
 #include <cstdio>
 #include <functional>
 #include <memory>
+#include <utility>
 
 namespace {
 
@@ -1493,7 +1494,7 @@ int main(int argc, char* argv[]) {
     // directory it overwrites their settings with the scenario's synthetic ones,
     // so isolation is unconditional rather than an opt-in variable — forgetting
     // the variable is exactly the mistake that destroys data. Must happen before
-    // QuickApplication is constructed: its stores read on construction.
+    // loading startup settings or constructing QuickApplication.
     if (diagnostic_mode)
         (void)exosnap::bootstrap::IsolateHarnessConfigDir(harnessConfigId(arguments));
 
@@ -1548,15 +1549,18 @@ int main(int argc, char* argv[]) {
     // pass (QCR-511). Installed BEFORE the engine loads, so every qsTr() in QML
     // resolves through it on its first evaluation and no retranslate() call is
     // needed. argv-only by design — see PseudoLocalization.h.
+    // QSettings can share parsed values across readers without repeating an
+    // earlier format error. Language and consent must use the same snapshot.
+    auto startup_settings = exosnap::AppSettingsStore().Load();
     const int language_argument = arguments.indexOf(QStringLiteral("--ui-language"));
     const QString language = language_argument >= 0 && language_argument + 1 < arguments.size()
                                  ? arguments.at(language_argument + 1)
-                                 : exosnap::AppSettingsStore().Load().ui_language;
+                                 : startup_settings.ui_language;
     exosnap::i18n::InstallLanguage(app, language);
     if (arguments.contains(QStringLiteral("--pseudo-localize")))
         installPseudoLocalization(app);
 
-    exosnap::quick::QuickApplication quick_application;
+    exosnap::quick::QuickApplication quick_application(std::move(startup_settings));
     quick_application.applyVerifyUpdateReinstallMode(exosnap::services::HasVerifyUpdateReinstallRequest(arguments));
     quick_application.applyUpdateFeedOverride(update_feed_override.base_url);
     // The child updater gets an automation endpoint ONLY when this process has

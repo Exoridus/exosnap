@@ -180,7 +180,7 @@ TEST(RecoveryServiceTest, ScanRemovesOrphanedEntries) {
     store.Add(MakeEntry(QStringLiteral("id-real"), real_artefact));
 
     // Entry whose artefact is gone.
-    store.Add(MakeEntry(QStringLiteral("id-orphan"), QStringLiteral("/nonexistent/path.mkv")));
+    store.Add(MakeEntry(QStringLiteral("id-orphan"), tmp.filePath(QStringLiteral("missing.mkv"))));
 
     const auto candidates = service.Scan();
     ASSERT_EQ(candidates.size(), 1);
@@ -188,6 +188,169 @@ TEST(RecoveryServiceTest, ScanRemovesOrphanedEntries) {
 
     // Orphan must be removed from the manifest.
     EXPECT_EQ(store.Entries().size(), 1);
+}
+
+TEST(RecoveryServiceTest, ScanDefersUnavailableFoldersUntilTheyReturn) {
+    QTemporaryDir tmp;
+    ASSERT_TRUE(tmp.isValid());
+    RecoveryManifestStore store(tmp.filePath(QStringLiteral("manifest.json")));
+    RecoveryService service(store);
+    const auto folder = tmp.filePath(QStringLiteral("storage"));
+    const auto path = QDir(folder).filePath(QStringLiteral("session.mkv.partial"));
+    ASSERT_TRUE(store.Add(MakeEntry(QStringLiteral("deferred"), path)));
+    EXPECT_TRUE(service.Scan().isEmpty());
+    EXPECT_EQ(store.Entries().size(), 1);
+    ASSERT_TRUE(QDir().mkpath(folder));
+    ASSERT_TRUE(CreateDummyFile(path));
+    const auto candidates = service.Scan();
+    ASSERT_EQ(candidates.size(), 1);
+    EXPECT_EQ(candidates.front().entry.artefact_path, path);
+}
+
+TEST(RecoveryServiceTest, ReplacedDirectoryIsNeitherOfferedNorDeleted) {
+    QTemporaryDir tmp;
+    ASSERT_TRUE(tmp.isValid());
+    RecoveryManifestStore store(tmp.filePath(QStringLiteral("manifest.json")));
+    RecoveryService service(store);
+    const auto path = tmp.filePath(QStringLiteral("replaced.mkv.partial"));
+    ASSERT_TRUE(QDir().mkpath(path));
+    const auto entry = MakeEntry(QStringLiteral("replaced"), path);
+    ASSERT_TRUE(store.Add(entry));
+    EXPECT_TRUE(service.Scan().isEmpty());
+    EXPECT_FALSE(service.Discard(entry).success);
+    EXPECT_TRUE(QFileInfo(path).isDir());
+    EXPECT_EQ(store.Entries().size(), 1);
+}
+
+TEST(RecoveryServiceTest, MatchingRepairAndSourcePathsStaySafeAfterFailedManifestCleanup) {
+    QTemporaryDir tmp;
+    ASSERT_TRUE(tmp.isValid());
+    RecoveryManifestStore store(tmp.filePath(QStringLiteral("manifest.json")));
+    RecoveryService service(store);
+    const auto path = tmp.filePath(QStringLiteral("interrupted.mkv"));
+    ASSERT_TRUE(BuildPcmMkvFixture(path, 1.0));
+    const auto entry = MakeEntry(QStringLiteral("repair"), path);
+    ASSERT_TRUE(store.Add(entry));
+    const QDir records(store.StorePath() + QStringLiteral(".entries"));
+    const auto files = records.entryList(QDir::Files);
+    ASSERT_EQ(files.size(), 1);
+    const auto record = records.filePath(files.front());
+    const auto parked = tmp.filePath(QStringLiteral("parked"));
+    ASSERT_TRUE(QFile::rename(record, parked));
+    ASSERT_TRUE(QDir().mkdir(record));
+    const auto result = service.Finish(entry);
+    ASSERT_TRUE(result.success) << result.message;
+    ASSERT_TRUE(QDir().rmdir(record));
+    ASSERT_TRUE(QFile::rename(parked, record));
+    RecoveryManifestStore reopened(store.StorePath());
+    ASSERT_EQ(reopened.Entries().size(), 1);
+    EXPECT_TRUE(RecoveryService(reopened).Scan().isEmpty());
+    EXPECT_TRUE(reopened.Entries().isEmpty());
+    EXPECT_FALSE(QFileInfo::exists(path));
+    EXPECT_GT(QFileInfo(tmp.filePath(QStringLiteral("interrupted (2).mkv"))).size(), 0);
+}
+
+TEST(RecoveryServiceTest, CompletedDiscardDoesNotInviteRetryAfterMetadataFailure) {
+    QTemporaryDir tmp;
+    ASSERT_TRUE(tmp.isValid());
+    RecoveryManifestStore store(tmp.filePath(QStringLiteral("manifest.json")));
+    RecoveryService service(store);
+    const auto path = tmp.filePath(QStringLiteral("discard.mkv.partial"));
+    ASSERT_TRUE(CreateDummyFile(path));
+    const auto entry = MakeEntry(QStringLiteral("discard"), path);
+    ASSERT_TRUE(store.Add(entry));
+    ASSERT_EQ(service.Scan().size(), 1);
+    const QDir records(store.StorePath() + QStringLiteral(".entries"));
+    const auto files = records.entryList(QDir::Files);
+    ASSERT_EQ(files.size(), 1);
+    const auto record = records.filePath(files.front());
+    ASSERT_TRUE(CreateDummyFile(record, "{"));
+    const auto result = service.Discard(entry);
+    EXPECT_TRUE(result.success) << result.message;
+    EXPECT_FALSE(QFileInfo::exists(path));
+    EXPECT_TRUE(QFileInfo::exists(record));
+    ASSERT_TRUE(CreateDummyFile(path, "replacement"));
+    EXPECT_TRUE(service.Scan().isEmpty());
+    EXPECT_TRUE(QFileInfo::exists(path));
+}
+
+TEST(RecoveryServiceTest, FinishingDoesNotDeleteAReplacementAtTheSourcePath) {
+    QTemporaryDir tmp;
+    ASSERT_TRUE(tmp.isValid());
+    RecoveryManifestStore store(tmp.filePath(QStringLiteral("manifest.json")));
+    RecoveryService service(store);
+    const auto source = tmp.filePath(QStringLiteral("recording.mkv.partial"));
+    ASSERT_TRUE(BuildPcmMkvFixture(source, 1.0));
+    auto entry = MakeEntry(QStringLiteral("replacement"), source);
+    entry.finalized = true;
+    ASSERT_TRUE(store.Add(entry));
+    bool replaced = false;
+    const auto result = service.Finish(entry, [&](float) {
+        if (!replaced && QFile::rename(source, tmp.filePath(QStringLiteral("moved.mkv"))))
+            replaced = CreateDummyFile(source, "unrelated");
+        return true;
+    });
+    ASSERT_TRUE(result.success) << result.message;
+    ASSERT_TRUE(replaced);
+    QFile file(source);
+    ASSERT_TRUE(file.open(QIODevice::ReadOnly));
+    EXPECT_EQ(file.readAll(), QByteArray("unrelated"));
+}
+
+TEST(RecoveryServiceTest, ReplacedStagingLinkCannotRetireFinalizedRecording) {
+    QTemporaryDir tmp;
+    ASSERT_TRUE(tmp.isValid());
+    RecoveryManifestStore store(tmp.filePath(QStringLiteral("manifest.json")));
+    RecoveryService service(store);
+    const auto source = tmp.filePath(QStringLiteral("session.mkv.partial"));
+    ASSERT_TRUE(CreateDummyFile(source, "original"));
+    auto entry = MakeEntry(QStringLiteral("staging"), source, QStringLiteral("mkv"), true);
+    entry.final_output_path = tmp.filePath(QStringLiteral("session.mkv"));
+    ASSERT_TRUE(store.Add(entry));
+    const auto staging = entry.final_output_path + QStringLiteral(".tmp");
+    bool replaced = false;
+    const auto result = service.Finish(entry, [&](float) {
+        if (!replaced && QFile::remove(staging))
+            replaced = CreateDummyFile(staging, "unrelated");
+        return true;
+    });
+    ASSERT_TRUE(replaced);
+    EXPECT_FALSE(result.success);
+    EXPECT_FALSE(QFileInfo::exists(entry.final_output_path));
+    EXPECT_EQ(store.Entries().size(), 1);
+    QFile original(source);
+    ASSERT_TRUE(original.open(QIODevice::ReadOnly));
+    EXPECT_EQ(original.readAll(), QByteArray("original"));
+    QFile replacement(staging);
+    ASSERT_TRUE(replacement.open(QIODevice::ReadOnly));
+    EXPECT_EQ(replacement.readAll(), QByteArray("unrelated"));
+}
+
+TEST(RecoveryServiceTest, GeneratedRepairNeverReplacesAFileCreatedDuringRemux) {
+    QTemporaryDir tmp;
+    ASSERT_TRUE(tmp.isValid());
+    RecoveryManifestStore store(tmp.filePath(QStringLiteral("manifest.json")));
+    RecoveryService service(store);
+    const auto source = tmp.filePath(QStringLiteral("recording.mkv.partial"));
+    const auto target = tmp.filePath(QStringLiteral("recording.mkv"));
+    ASSERT_TRUE(BuildPcmMkvFixture(source, 1.0));
+    auto entry = MakeEntry(QStringLiteral("generated"), source);
+    entry.final_output_path = target;
+    entry.final_output_is_preferred = true;
+    ASSERT_TRUE(store.Add(entry));
+    bool created = false;
+    const auto result = service.Finish(entry, [&](float) {
+        if (!created)
+            created = CreateDummyFile(target, "other");
+        return true;
+    });
+    ASSERT_TRUE(created);
+    EXPECT_FALSE(result.success);
+    EXPECT_TRUE(QFileInfo::exists(source));
+    EXPECT_EQ(store.Entries().size(), 1);
+    QFile file(target);
+    ASSERT_TRUE(file.open(QIODevice::ReadOnly));
+    EXPECT_EQ(file.readAll(), QByteArray("other"));
 }
 
 // An artefact that exists but holds nothing is orphaned too. It shipped as a

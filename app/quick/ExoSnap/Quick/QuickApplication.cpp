@@ -423,14 +423,14 @@ std::optional<std::vector<exosnap::engine::CaptureTarget>> HarnessCaptureTargets
 
 } // namespace
 
-QuickApplication::QuickApplication()
-    : settings_(settings_store_.Load()), distribution_(exosnap::update::DetectDistributionContext()),
+QuickApplication::QuickApplication(PersistedAppSettings startup_settings)
+    : settings_(std::move(startup_settings)), distribution_(exosnap::update::DetectDistributionContext()),
       recovery_service_(recovery_manifest_store_), about_view_model_(buildAboutInfo(settings_, distribution_)),
       record_view_model_adapter_(&record_view_model_), overlay_adapter_(&record_view_model_),
       recording_coordinator_(std::make_unique<RecordingCoordinator>()),
       target_still_provider_(new CaptureTargetStillProvider), edit_tile_provider_(new EditTimelineTileProvider) {
     // QCR-201. Latched here for the same reason preset_store_repaired_ is: the
-    // load runs in the constructor, long before initializeNotifications() exists
+    // load runs before construction, long before initializeNotifications() exists
     // to report it. The write block itself needs no latch — it follows from
     // settings_.load_outcome and takes effect immediately, which matters because
     // the first incidental write (a startup reconciliation, window geometry) can
@@ -1353,10 +1353,7 @@ void QuickApplication::initializeRecordWorkflow() {
         return false;
     });
     QObject::connect(&capture_target_notifier_, &CaptureTargetNotifier::windowLifetimeInvalidated,
-                     &record_view_model_adapter_, [this](qulonglong) {
-                         target_still_service_.setVisibleTargets({});
-                         target_still_service_.stop();
-                     });
+                     &target_still_service_, &CaptureTargetStillService::invalidateWindow);
     capture_target_notifier_.start();
     synchronizeWindowIdentities(capture_target_notifier_.currentSnapshot());
     record_view_model_.targets = capture_target_notifier_.currentSnapshot().targets;
@@ -3351,7 +3348,7 @@ bool QuickApplication::persistAppSettings(SettingsWriteIntent intent) {
     // every move and on close, so simply launching and quitting the app used to
     // be enough. The decision itself is the pure ResolveSettingsWrite; this
     // function only carries it out.
-    switch (ResolveSettingsWrite(settings_.load_outcome, settings_load_failure_superseded_, intent)) {
+    switch (settings_store_.WriteDecision(settings_.load_outcome, intent)) {
     case SettingsWriteDecision::Refuse:
         if (!settings_block_logged_) {
             settings_block_logged_ = true;
@@ -3372,7 +3369,6 @@ bool QuickApplication::persistAppSettings(SettingsWriteIntent intent) {
                 QStringLiteral("settings"),
                 QStringLiteral("Unreadable settings file kept as %1; writing a fresh one.").arg(backup_path));
         }
-        settings_load_failure_superseded_ = true;
         break;
     }
     case SettingsWriteDecision::Write:

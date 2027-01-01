@@ -94,6 +94,8 @@ ScrollView {
             return false;
         const page = view.height * 0.9;
         const line = view.height * 0.1;
+        const maximum = Math.max(0, view.contentHeight - view.height);
+        const before = view.contentY;
         let delta = 0;
         if (key === Qt.Key_Down)
             delta = line;
@@ -104,13 +106,11 @@ ScrollView {
         else if (key === Qt.Key_PageUp)
             delta = -page;
         else if (key === Qt.Key_Home)
-            return control.scrollToHome();
+            delta = -before;
         else if (key === Qt.Key_End)
-            return control.scrollToEnd();
+            delta = maximum - before;
         if (delta === 0)
             return false;
-        const maximum = Math.max(0, view.contentHeight - view.height);
-        const before = view.contentY;
         view.contentY = Math.max(0, Math.min(maximum, before + delta));
         return view.contentY !== before;
     }

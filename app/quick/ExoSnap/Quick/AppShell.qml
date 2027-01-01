@@ -20,9 +20,19 @@ Item {
         }
     }
     function openRecordingSettings(target: int): void {
+        if (!root.navigationAllowed)
+            return;
         root.pendingSettingsFocus = target;
         root.navigateTo(ShellAdapter.SettingsPage);
-        if (settingsLoader.status === Loader.Ready)
+        root.applySettingsFocus();
+    }
+
+    function applySettingsFocus(): void {
+        if (root.pendingSettingsFocus < 0 || settingsLoader.status !== Loader.Ready)
+            return;
+        const target = root.pendingSettingsFocus;
+        root.pendingSettingsFocus = -1;
+        if (root.currentPage === ShellAdapter.SettingsPage && root.navigationAllowed)
             settingsLoader.item.focusTarget(target);
     }
 
@@ -140,7 +150,7 @@ Item {
         case ShellAdapter.SettingsPage:
             if (settingsLoader.status === Loader.Null)
                 settingsLoader.setSource(Qt.resolvedUrl("SettingsPage.qml"), {
-                    settings: root.settingsAdapter, pendingFocusTarget: root.pendingSettingsFocus
+                    settings: root.settingsAdapter
                 });
             break;
         case ShellAdapter.DiagnosticsPage:
@@ -164,6 +174,8 @@ Item {
     }
 
     onCurrentPageChanged: {
+        if (root.currentPage !== ShellAdapter.SettingsPage)
+            root.pendingSettingsFocus = -1;
         if (root.currentPage === ShellAdapter.LogsPage) {
             root.diagnosticsSection = ShellAdapter.DiagnosticsLogs;
             root.currentPage = ShellAdapter.DiagnosticsPage;
@@ -751,6 +763,14 @@ Item {
             }
             Loader {
                 id: settingsLoader
+
+                // Navigation can precede the focus request, or a second request
+                // can supersede the first while this page is incubating.
+                onLoaded: {
+                    if (root.pendingSettingsFocus < 0 && root.settingsAdapter.folderValidation.length > 0)
+                        root.pendingSettingsFocus = SettingsAdapter.OutputDestination;
+                    root.applySettingsFocus();
+                }
 
                 asynchronous: true
                 Layout.fillWidth: true

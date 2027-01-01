@@ -6,12 +6,24 @@ Item {
     id: root
 
     required property SettingsAdapter settings
-    property int pendingFocusTarget: -1
 
     function focusTarget(target: int): void {
         const section = root.sectionForFocusTarget(target);
-        const control = section && typeof section.focusControl === "function" ? section.focusControl(target) : section;
-        root.focusControl(section, control);
+        if (!section)
+            return;
+        const control = typeof section.focusControl === "function" ? section.focusControl(target) : section;
+        root.landOnSection(section);
+        const focusItem = control && control.enabled && control.visible ? control : section;
+        focusItem.forceActiveFocus(Qt.OtherFocusReason);
+        // The loader and an expanded row can both change the layout this turn.
+        // Settle the active column before reading its target's position.
+        Qt.callLater(() => {
+            if (focusItem && focusItem.visible && focusItem.activeFocus) {
+                pageLayout.ensurePolished();
+                (root.cardColumns === 1 ? oneColumn : twoColumn).ensurePolished();
+                scroll.revealItem(control && control.visible ? control : section);
+            }
+        });
     }
 
     function prepareProfileVisual(expanded: bool, name: string): bool {
@@ -85,18 +97,6 @@ Item {
         return scroll.scrollToEnd();
     }
 
-    function focusOutputDestination(): void {
-        focusControl(outputSection, outputSection.focusControl(SettingsAdapter.OutputDestination));
-    }
-
-    function focusControl(section: var, control: var): void {
-        root.landOnSection(section);
-        settingsFocusTimer.section = section;
-        settingsFocusTimer.control = control;
-        settingsFocusTimer.remainingAttempts = 8;
-        settingsFocusTimer.restart();
-    }
-
     function sectionForFocusTarget(target: int): var {
         switch (target) {
         case SettingsAdapter.OutputDestination:
@@ -137,28 +137,6 @@ Item {
             section.land();
     }
 
-    Timer {
-        id: settingsFocusTimer
-
-        property int remainingAttempts: 0
-        property var section: null
-        property var control: null
-
-        interval: 150
-        repeat: true
-        onTriggered: {
-            if (control) {
-                scroll.revealItem(control);
-                control.forceActiveFocus(Qt.OtherFocusReason);
-            } else if (section) {
-                scroll.revealItem(section);
-            }
-            remainingAttempts -= 1;
-            if (remainingAttempts <= 0)
-                stop();
-        }
-    }
-
     function openHarnessDialog(name: string): bool {
         return presetSection.openHarnessDialog(name);
     }
@@ -168,24 +146,7 @@ Item {
 
         interval: 250
         repeat: true
-        onTriggered: scroll.contentItem.contentY = Math.max(0, scroll.contentHeight - scroll.height)
-    }
-
-    Connections {
-        target: root.settings
-
-        function onSettingsFocusRequested(target: int): void {
-            const section = root.sectionForFocusTarget(target);
-            const control = section && typeof section.focusControl === "function" ? section.focusControl(target) : null;
-            root.focusControl(section, control);
-        }
-    }
-
-    Component.onCompleted: {
-        if (root.pendingFocusTarget >= 0)
-            root.focusTarget(root.pendingFocusTarget);
-        else if (root.settings.folderValidation.length > 0)
-            root.focusOutputDestination();
+        onTriggered: scroll.scrollToEnd()
     }
 
     SettingsPresetBar {
@@ -315,6 +276,8 @@ Item {
     }
 
     ColumnLayout {
+        id: pageLayout
+
         spacing: ExoTheme.spacingMd
         anchors {
             fill: parent

@@ -18,7 +18,7 @@ Unknown or invalid field values follow the store's explicit repair policy. Suppo
 
 Atomic save uses a temporary sibling and commit/rename. A failed save is a reported outcome, not an ignored boolean. Imports and exports use the same serialization/validation rules instead of a second partial format. Import name collisions receive a suffix; built-in names remain reserved.
 
-`settings.ini` load distinguishes absence, successful read and an existing unreadable file. Automatic housekeeping must not overwrite an unreadable file with defaults. The first explicit user change may move the unreadable file aside to `settings.ini.corrupt` and write a fresh state. Window geometry or a one-time startup flag is not such consent.
+`settings.ini` load distinguishes absence, successful read and an existing unreadable file. Language selection and application startup use one snapshot. A failed read discards partial preferences, including network consent. Automatic housekeeping must not overwrite an unreadable file with defaults. The first explicit user change may move the unreadable file aside to `settings.ini.corrupt` and write a fresh state. If preservation fails, incidental writes stay blocked and the next explicit edit can retry. Window geometry or a one-time startup flag is not such consent.
 
 ## Editable projects
 

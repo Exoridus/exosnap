@@ -13,8 +13,8 @@ Keep capture, encoding, muxing, diagnostics, and UI responsibilities separate. U
 ## Documentation and source
 
 - `main` documents the current system; PRs/Git preserve development history. Durable docs explain current decisions and non-obvious safety/ownership contracts, not private work logs. Accepted unimplemented designs must say so. Keep audits, plans, agent notes, and evidence untracked, never referenced in committed files. Do not create decision/plan archives or duplicate canonical documents.
-- Prefer self-explanatory code. Comments/JSDoc explain non-obvious invariants, ownership, compatibility, or caller-facing constraints. Do not embed task IDs, PR/commit history, agent narratives, private paths, or machine-specific paths in source/API docs. Shipped diagnostic/scenario identifiers are real data contracts, not development provenance.
-- Developer prose and comments are English with ASCII punctuation; write prose in long lines, breaking only at paragraph or meaningful boundaries, as required by CONTRIBUTING. Wrap user-facing Qt strings for translation. English is the fallback; German localization uses proper ä/ö/ü/ß.
+- Prefer self-explanatory code. C++, QML, and Rust comments explain non-obvious invariants, units, defaults, ownership, thread affinity, failure outcomes, or caller-facing constraints. Do not restate obvious signatures or embed task IDs, PR or commit history, agent narratives, private paths, or machine-specific paths in source or header docs. Shipped diagnostic and scenario identifiers are real data contracts, not development provenance.
+- Follow the [editorial and comment standards](docs/README.md#editorial-and-comment-standards) for README, product, architecture, design, and developer documentation. Developer prose and comments are English with ASCII punctuation; write prose in long lines, breaking only at paragraph or meaningful boundaries, as required by [CONTRIBUTING](CONTRIBUTING.md#prose-is-written-in-long-lines). Wrap user-facing Qt strings for translation. English is the fallback; German localization uses proper ä/ö/ü/ß.
 
 ## Development environment and diagnostics
 
@@ -40,8 +40,8 @@ Keep capture, encoding, muxing, diagnostics, and UI responsibilities separate. U
 
 ## Worktrees and storage
 
-- Use `.worktrees/<short-name>/` for linked checkouts and `.workspace` for untracked notes/evidence. Document justified exceptions for Windows path limits, isolated/cloud filesystems, or incompatible tooling in private notes. Independently managed clones retain their own ownership. Each checkout owns its writable CMake/Ninja `build/` and Cargo `tools/target/`; share compatible artifact caches, not mutable build graphs or generated QML.
-- Retain active and open-PR worktrees and useful warm builds. After merge, retire the worktree once remote commits, clean state, inactivity, locks, and evidence retention are verified. If cleanup is blocked, report the exact blocker. Remove through Git, never forced removal, branch deletion, or broad recursive cleaning; never silently relocate the primary checkout. Do not delete an unmerged worktree without an explicit preserve/discard decision.
+- Use the existing primary checkout and one temporary branch from current `origin/next` for local work. Coordinate one writer before switching branches or building. Preserve unrelated edits and paused work. Do not create a checkout or full build per task. Follow [the incremental workflow](docs/dev/build-and-test.md#environment-and-configuration) for configuration, cache safety, targeted checks and retirement.
+- Keep the primary checkout, its compatible `build/` and `tools/target/`, and active or open-PR work. Keep evidence private. Retire only released, verified integrated work. Independently managed clones and isolated CI environments retain their own ownership. Report specific cleanup blockers.
 
 ## Visual evidence for Qt Quick PRs
 

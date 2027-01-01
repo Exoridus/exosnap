@@ -134,18 +134,30 @@ class Workspace {
             if (asset->source_descriptor) {
                 std::set<uint32_t> indices;
                 std::set<engine::AudioTrackId> identities;
+                std::set<engine::AudioTrackId> audio;
                 for (const auto& stream : asset->source_descriptor->streams) {
                     if (!time(stream.source_span.in_us) || !time(stream.source_span.out_us) ||
                         stream.source_span.out_us <= stream.source_span.in_us ||
                         stream.source_span.out_us > asset->duration || !time(stream.timeline_offset_us) ||
+                        stream.ref.stream_identity == engine::AudioTrackId{} ||
                         !indices.insert(stream.ref.container_index).second ||
                         !identities.insert(stream.ref.stream_identity).second)
                         return false;
-                }
-                if (asset->input_mix_selection)
-                    for (const auto& id : asset->input_mix_selection->selected_stream_identities)
-                        if (!identities.contains(id))
+                    if (stream.ref.kind == engine::TimelineStreamKind::Audio) {
+                        if (stream.codec.channels == 0 || stream.codec.channels > 2)
                             return false;
+                        audio.insert(stream.ref.stream_identity);
+                    }
+                }
+                if (const auto& mix = asset->input_mix_selection) {
+                    if (mix->asset_identity_fingerprint != asset->source_descriptor->asset_identity_fingerprint)
+                        return false;
+                    for (const auto& id : mix->selected_stream_identities)
+                        if (!audio.erase(id))
+                            return false;
+                }
+            } else if (asset->input_mix_selection || asset->mix_decision_required) {
+                return false;
             }
             candidate.assets_.push_back(*asset);
         }
