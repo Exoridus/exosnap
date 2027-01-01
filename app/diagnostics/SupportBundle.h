@@ -24,6 +24,7 @@ struct BundleCapability {
     QString gpu_adapter_name;
     bool nvenc_dll_present = false;
     QString nvenc_api_version;
+    bool nvenc_codec_probed = false;
     bool nvenc_av1 = false;
     bool nvenc_hevc = false;
     bool nvenc_h264 = false;

@@ -16,6 +16,8 @@
 
 #include <QCoreApplication>
 #include <QEventLoop>
+#include <QJsonDocument>
+#include <QJsonObject>
 #include <QTimer>
 #include <QUrl>
 #include <QUuid>
@@ -669,6 +671,40 @@ TEST(DiagnosticsAdapterTest, TheInDepthSwitchAsksAndDoesNotDecide) {
     EXPECT_EQ(adapter.inDepthStateText(), QStringLiteral("On · core measurements active"));
 }
 
+TEST(DiagnosticsAdapterTest, GpuAvailabilityRequiresCurrentReadingsFromTheRecordingAdapter) {
+    EnsureApplication();
+    const auto now = std::chrono::steady_clock::now();
+    auto probe = MakeProbe();
+    probe.session_generation = 3;
+    probe.gpu.metadata.adapter_luid = 41;
+    probe.gpu.metadata.observed_at = now;
+    probe.video_memory.metadata = probe.gpu.metadata;
+    probe.video_memory.local.emplace();
+    const auto tone = [&] {
+        DiagnosticsAdapter adapter([probe](const diagnostics::DiagnosticsProbeRequest&) { return probe; });
+        exosnap::engine::RecordingDiagnosticsSnapshot snapshot;
+        snapshot.valid = true;
+        snapshot.lifecycle = exosnap::engine::DiagnosticsLifecycle::Recording;
+        snapshot.session_generation = 3;
+        snapshot.encoder_adapter_luid = 41;
+        adapter.applyLiveDiagnostics(snapshot);
+        adapter.setDiagnosticConfig(MakeConfig());
+        EXPECT_TRUE(WaitForProbe(adapter));
+        return adapter.measurementSources().at(1).toMap().value(QStringLiteral("tone")).toString();
+    };
+    EXPECT_EQ(tone(), QStringLiteral("partial"));
+    probe.gpu.utilization_percent = 0.0;
+    EXPECT_EQ(tone(), QStringLiteral("measuring"));
+    probe.gpu.metadata.adapter_luid = 42;
+    EXPECT_EQ(tone(), QStringLiteral("partial"));
+    probe.video_memory.metadata.observed_at -= std::chrono::seconds(60);
+    EXPECT_EQ(tone(), QStringLiteral("unavailable"));
+    probe.gpu.metadata.adapter_luid = 41;
+    EXPECT_EQ(tone(), QStringLiteral("partial"));
+    --probe.session_generation;
+    EXPECT_EQ(tone(), QStringLiteral("unavailable"));
+}
+
 TEST(DiagnosticsAdapterTest, MeasurementSourcesSeparateTheOptionalProviders) {
     EnsureApplication();
     DiagnosticsAdapter adapter;
@@ -1140,6 +1176,37 @@ TEST(LogsAdapterTest, LogFolderPathFallsBackToTheCanonicalLocation) {
 }
 
 // ── SupportBundleService mapping ────────────────────────────────────────────────
+
+TEST(SupportBundleInputsTest, PreservesUnprobedCodecsAndMatchesDriversByAdapterIdentity) {
+    capability::CapabilitySet caps;
+    caps.runtime.adapter.adapter_luid = 17;
+    caps.runtime.adapter.driver_version = "32.0.16.2147";
+    capability::AdapterInfo other;
+    other.luid = 18;
+    capability::AdapterInfo encoder;
+    encoder.luid = 17;
+    const auto inputs = BuildSupportBundleInputs({}, caps, {other, encoder});
+    ASSERT_EQ(inputs.adapters.size(), 2u);
+    EXPECT_TRUE(inputs.adapters[0].driver_version.isEmpty());
+    EXPECT_EQ(inputs.adapters[1].driver_version, QStringLiteral("32.0.16.2147"));
+    const auto gpu = [](const diagnostics::BundleInputs& bundle) {
+        for (const auto& entry : diagnostics::CollectBundleEntries(bundle)) {
+            if (entry.name == QStringLiteral("capability.json"))
+                return QJsonDocument::fromJson(entry.bytes).object().value(QStringLiteral("gpu")).toObject();
+        }
+        return QJsonObject{};
+    };
+    const auto unknown = gpu(inputs);
+    EXPECT_TRUE(unknown.value(QStringLiteral("nvenc_av1")).isNull());
+    EXPECT_TRUE(unknown.value(QStringLiteral("nvenc_h264")).isNull());
+    EXPECT_TRUE(unknown.value(QStringLiteral("nvenc_hevc")).isNull());
+    EXPECT_TRUE(unknown.value(QStringLiteral("nvenc_444")).isNull());
+    caps.runtime.nvidia.nvenc_codec_probed = true;
+    caps.runtime.nvidia.nvenc_h264 = true;
+    const auto measured = gpu(BuildSupportBundleInputs({}, caps, {}));
+    EXPECT_EQ(measured.value(QStringLiteral("nvenc_h264")), QJsonValue(true));
+    EXPECT_EQ(measured.value(QStringLiteral("nvenc_av1")), QJsonValue(false));
+}
 
 TEST(SupportBundleInputsTest, MapsContextAndAdaptersOntoPlainBundleData) {
     SupportBundleContext context;

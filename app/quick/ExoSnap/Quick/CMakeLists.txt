@@ -1680,6 +1680,7 @@ qt_add_qml_module(record_source_picker_qml_tests
         ExoSearchField.qml
         ExoSegmentedControl.qml
         ExoTheme.qml
+        GamepadOverlayControls.qml
         RecordActionButton.qml
         RecordSourcePicker.qml
         RecordSourceToggle.qml

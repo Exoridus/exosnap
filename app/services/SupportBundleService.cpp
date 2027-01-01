@@ -65,6 +65,7 @@ diagnostics::BundleInputs BuildSupportBundleInputs(const SupportBundleContext& c
     inputs.capability.nvenc_dll_present = rt.nvidia.nvenc_dll_present;
     inputs.capability.nvenc_api_version =
         rt.nvidia.nvenc_api_version_valid ? QString::number(rt.nvidia.nvenc_api_version) : QString();
+    inputs.capability.nvenc_codec_probed = rt.nvidia.nvenc_codec_probed;
     inputs.capability.nvenc_av1 = rt.nvidia.nvenc_av1;
     inputs.capability.nvenc_hevc = rt.nvidia.nvenc_hevc;
     inputs.capability.nvenc_h264 = rt.nvidia.nvenc_h264;
@@ -80,6 +81,8 @@ diagnostics::BundleInputs BuildSupportBundleInputs(const SupportBundleContext& c
         entry.kind = KindName(adapter.kind);
         entry.vendor_id = adapter.vendor_id;
         entry.device_id = adapter.device_id;
+        if (adapter.luid != 0 && adapter.luid == rt.adapter.adapter_luid)
+            entry.driver_version = QString::fromStdString(rt.adapter.driver_version);
         entry.dedicated_vram_bytes = adapter.dedicated_video_memory_bytes;
         inputs.adapters.push_back(std::move(entry));
     }

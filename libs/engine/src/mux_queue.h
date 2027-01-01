@@ -11,6 +11,7 @@
 #include <deque>
 #include <mutex>
 #include <optional>
+#include <span>
 #include <utility>
 #include <variant>
 
@@ -122,11 +123,42 @@ class MuxQueue {
         if (queue_.empty()) {
             return std::nullopt;
         }
-        MuxItem item = std::move(queue_.front());
-        queue_.pop_front();
-        bytes_ -= PayloadBytes(item);
-        space_cv_.notify_all();
-        return item;
+        return TakeLocked(queue_.begin());
+    }
+
+    struct AudioPosition {
+        size_t index;
+        uint32_t track;
+        std::optional<uint64_t> pts_ns;
+    };
+
+    // The single consumer can inspect timing outside the lock. Producers only append,
+    // so the position stays valid until the consumer removes an item.
+    // A full queue must drain before the audio producer can make further progress.
+    template <typename Failed>
+    [[nodiscard]] std::optional<AudioPosition>
+    FindAudioUntil(std::span<const bool> needed, std::chrono::steady_clock::time_point deadline, Failed failed) {
+        std::unique_lock lock(mutex_);
+        for (;;) {
+            for (size_t i = 0; i < queue_.size(); ++i) {
+                const auto& payload = queue_[i].payload;
+                if (const auto* packet = std::get_if<EncodedAudioPacket>(&payload)) {
+                    if (packet->track_id < needed.size() && needed[packet->track_id] && !packet->bytes.empty())
+                        return AudioPosition{i, packet->track_id, packet->pts_ns};
+                } else if (const auto* eos = std::get_if<AudioEosSentinel>(&payload)) {
+                    if (eos->track_id < needed.size() && needed[eos->track_id])
+                        return AudioPosition{i, eos->track_id, std::nullopt};
+                }
+            }
+            if (Full() || failed() || items_cv_.wait_until(lock, deadline) == std::cv_status::timeout)
+                return std::nullopt;
+        }
+    }
+
+    [[nodiscard]] EncodedAudioPacket TakeAudio(AudioPosition position) {
+        std::lock_guard lock(mutex_);
+        auto item = TakeLocked(queue_.begin() + static_cast<std::ptrdiff_t>(position.index));
+        return std::get<EncodedAudioPacket>(std::move(item.payload));
     }
 
     template <typename Stopping> size_t WaitForItems(Stopping stopping) {
@@ -175,6 +207,14 @@ class MuxQueue {
     }
 
   private:
+    MuxItem TakeLocked(std::deque<MuxItem>::iterator position) {
+        MuxItem item = std::move(*position);
+        queue_.erase(position);
+        bytes_ -= PayloadBytes(item);
+        space_cv_.notify_all();
+        return item;
+    }
+
     [[nodiscard]] bool Full() const {
         return queue_.size() >= limits_.packets || bytes_ >= limits_.bytes;
     }

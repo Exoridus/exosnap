@@ -391,9 +391,18 @@ QVariantList DiagnosticsAdapter::measurementSources() const {
 
     // GPU telemetry and video memory, field-wise: one usable source keeps the row
     // partially available rather than collapsing to unavailable.
-    const bool gpu_fresh = probe.gpu.metadata.Fresh(now);
-    const bool memory_fresh = (probe.video_memory.local.has_value() || probe.video_memory.nonlocal.has_value()) &&
-                              probe.video_memory.metadata.Fresh(now);
+    const auto& live = controller_.liveSnapshot();
+    const auto current = [&](const diagnostics::MeasurementMetadata& metadata) {
+        return live.valid && probe.session_generation == live.session_generation &&
+               metadata.FreshForAdapter(live.encoder_adapter_luid, now);
+    };
+    const auto& gpu = probe.gpu;
+    const bool gpu_fresh =
+        current(gpu.metadata) && (gpu.utilization_percent || gpu.encoder_utilization_percent || gpu.encoder_sessions ||
+                                  gpu.encoder_average_fps || gpu.encoder_average_latency_us ||
+                                  gpu.temperature_celsius || gpu.graphics_clock_mhz || gpu.performance_state);
+    const bool memory_fresh =
+        current(probe.video_memory.metadata) && (probe.video_memory.local || probe.video_memory.nonlocal);
     if (gpu_fresh && memory_fresh)
         add(tr("GPU / memory"), tr("Measuring"), QStringLiteral("measuring"));
     else if (gpu_fresh || memory_fresh)

@@ -26,8 +26,11 @@ Item {
         });
     }
 
-    function prepareProfileVisual(expanded: bool): bool {
-        root.setAutomationGroupExpanded(root, expanded);
+    function prepareProfileVisual(expanded: bool, name: string): bool {
+        const section = root.automationTargets[name];
+        if (!section)
+            return false;
+        root.setAutomationGroupExpanded(section, expanded);
         return true;
     }
 

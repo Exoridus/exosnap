@@ -321,7 +321,7 @@ Item {
                             id: gamepadControls
                             recordScope: true
                             visible: root.gamepadOverlay !== null
-                            overlay: root.gamepadOverlay
+                            overlayStatus: root.gamepadOverlay ? root.gamepadOverlay.status : ""
                             settings: root.settings
                             showButton: false
                             anchors.right: parent.right

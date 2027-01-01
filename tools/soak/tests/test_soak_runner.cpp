@@ -73,6 +73,11 @@ TEST(SoakRunner, SamplerFailureIsReportedAndRequestsStop) {
     EXPECT_TRUE(runner.aborted());
 }
 
+TEST(SoakStopControl, RejectsUnrepresentableDeadlinesBeforeStartingTheTimer) {
+    exosnap::soak::SoakStopControl control;
+    EXPECT_THROW(control.Start(std::chrono::duration<double>::max(), [] {}), std::invalid_argument);
+}
+
 TEST(SoakStopControl, FinishingAnEarlySessionCancelsAnHoursLongDeadline) {
     exosnap::soak::SoakStopControl control;
     std::atomic<unsigned> stops{0};

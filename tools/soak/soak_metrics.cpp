@@ -338,6 +338,10 @@ std::string SummaryToMarkdown(const SoakSummary& s, const std::vector<std::pair<
         md += "- " + k + ": " + v + "\n";
     md += "\n## Metrics (advisory budgets)\n\n";
     auto line = [&](const char* name, const MetricStats& m) {
+        if (m.count == 0) {
+            md += "- " + std::string(name) + ": unavailable (n=0)\n";
+            return;
+        }
         md += "- " + std::string(name) + ": min=" + std::to_string(m.min) + " mean=" + std::to_string(m.mean) +
               " p99=" + std::to_string(m.p99) + " max=" + std::to_string(m.max) + " (n=" + std::to_string(m.count) +
               ")\n";

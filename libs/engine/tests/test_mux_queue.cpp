@@ -49,6 +49,33 @@ TEST(MuxQueue, PacketAndByteBoundsPreserveAccounting) {
     EXPECT_EQ(Push(queue), MuxQueueWait::Ready);
 }
 
+TEST(MuxQueue, SplitAudioLookaheadPreservesVideoOrderAndReleasesCapacity) {
+    MuxQueue queue;
+    queue.Configure({3, 128, 1ms});
+    const auto healthy = [] { return false; };
+    const auto deadline = std::chrono::steady_clock::now() + 1s;
+    queue.PushSentinel(VideoProgressSentinel{42});
+    ASSERT_EQ(Push(queue), MuxQueueWait::Ready);
+    queue.PushSentinel(VideoEosSentinel{});
+    constexpr bool second[] = {false, true};
+    constexpr bool both[] = {true, true};
+    EXPECT_FALSE(queue.FindAudioUntil(second, deadline, healthy));
+    const auto audio = queue.FindAudioUntil(both, deadline, healthy);
+    ASSERT_TRUE(audio);
+    ASSERT_TRUE(audio->pts_ns);
+    EXPECT_EQ(queue.TakeAudio(*audio).bytes.size(), 16u);
+    EXPECT_EQ(queue.Bytes(), 0u);
+    queue.PushSentinel(AudioEosSentinel{1});
+    const auto eos = queue.FindAudioUntil(second, deadline, healthy);
+    ASSERT_TRUE(eos);
+    EXPECT_EQ(eos->track, 1u);
+    EXPECT_FALSE(eos->pts_ns);
+    EXPECT_EQ(std::get<VideoProgressSentinel>(queue.Pop()->payload).safe_before_pts_ns, 42u);
+    EXPECT_TRUE(std::holds_alternative<VideoEosSentinel>(queue.Pop()->payload));
+    EXPECT_EQ(std::get<AudioEosSentinel>(queue.Pop()->payload).track_id, 1u);
+    EXPECT_FALSE(queue.FindAudioUntil(both, std::chrono::steady_clock::now(), healthy));
+}
+
 TEST(MuxQueue, ByteBoundAppliesBeforePacketBound) {
     MuxQueue queue;
     queue.Configure({1000, 32, 1ms});

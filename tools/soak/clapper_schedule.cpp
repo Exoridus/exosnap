@@ -1,7 +1,10 @@
 #include "clapper_schedule.h"
 
 #include <charconv>
+#include <cstdint>
 #include <limits>
+#include <utility>
+#include <vector>
 
 namespace exosnap::soak {
 
@@ -57,22 +60,23 @@ bool BuildClapperSchedule(std::int64_t total_seconds, int marker_count, std::int
 
     const std::int64_t first = start_margin_seconds;
     const std::int64_t last = total_seconds - end_margin_seconds;
+    const std::int64_t span = last - first;
+    const int intervals = marker_count - 1;
+    if (span < intervals) {
+        error = "clapper duration and margins do not produce strictly ordered markers";
+        return false;
+    }
+    // Bound the schedule to 8 MiB even for an untrusted marker count.
+    if (marker_count > 1'048'576) {
+        error = "clapper marker count exceeds 1048576";
+        return false;
+    }
+
     std::vector<std::int64_t> markers;
     markers.reserve(static_cast<std::size_t>(marker_count));
-    markers.push_back(first);
-    // Evenly spaced, because the fit's precision comes from the spread of the
-    // markers about their mean: markers bunched at one end carry less than the
-    // same number spread across the run.
-    for (int i = 1; i + 1 < marker_count; ++i)
-        markers.push_back(first + ((last - first) * i) / (marker_count - 1));
-    markers.push_back(last);
-
-    for (std::size_t i = 1; i < markers.size(); ++i) {
-        if (markers[i] <= markers[i - 1]) {
-            error = "clapper duration and margins do not produce strictly ordered markers";
-            return false;
-        }
-    }
+    // Keep floor(span * i / intervals) exact without overflowing the product.
+    for (int i = 0; i < marker_count; ++i)
+        markers.push_back(first + (span / intervals) * i + (span % intervals) * i / intervals);
 
     schedule.total_seconds = total_seconds;
     schedule.marker_seconds = std::move(markers);
