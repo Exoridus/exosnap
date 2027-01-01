@@ -243,24 +243,24 @@ void EditSessionAdapter::setEditContextUs(const EditContext& context, qint64 tim
     if (pending.segments.empty())
         pending.segments.push_back({context.mkv_master_path.isEmpty() ? context.output_path : context.mkv_master_path,
                                     context.duration_seconds, true});
-    // Existing media is probed once off the UI thread: the per-stream import
-    // needs the exact stream inventory and content identity of each segment.
-    const auto needs_probe = [](const auto& segment) { return segment.succeeded && QFileInfo::exists(segment.path); };
-    if (std::any_of(pending.segments.begin(), pending.segments.end(), needs_probe)) {
+    // Even a negative existence check can block on removable or remote storage.
+    const auto needs_probe = [](const auto& segment) { return segment.succeeded && !segment.path.isEmpty(); };
+    if (!pending.offline && std::any_of(pending.segments.begin(), pending.segments.end(), needs_probe)) {
         QPointer<EditSessionAdapter> self(this);
         const auto cancelled = import_cancelled_;
         const auto session = import_session_;
+        const auto revision = workspace_.revision();
         beginImport();
         const auto admission = background_io_;
         metadata_pool_.start([self, pending = std::move(pending), timeline_start_us, initial_position_us, needs_probe,
-                              cancelled, session, admission]() mutable {
+                              cancelled, session, revision, admission]() mutable {
             std::vector<edit::SourceImport> imports(pending.segments.size());
             std::vector<SourcePublication> publications(pending.segments.size());
             for (size_t index = 0; index < pending.segments.size(); ++index) {
                 if (cancelled->load(std::memory_order_relaxed))
                     break;
                 auto& segment = pending.segments[index];
-                if (!needs_probe(segment))
+                if (!needs_probe(segment) || !QFileInfo::exists(segment.path))
                     continue;
                 const auto admitted =
                     engine::AcquireMediaReadCapability(std::filesystem::path(segment.path.toStdWString()));
@@ -283,13 +283,14 @@ void EditSessionAdapter::setEditContextUs(const EditContext& context, qint64 tim
                 QMetaObject::invokeMethod(
                     self,
                     [self, pending = std::move(pending), timeline_start_us, initial_position_us,
-                     imports = std::move(imports), publications = std::move(publications), cancelled,
-                     session]() mutable {
+                     imports = std::move(imports), publications = std::move(publications), cancelled, session,
+                     revision]() mutable {
                         if (!self)
                             return;
                         if (!cancelled->load(std::memory_order_relaxed) && session == self->import_session_)
                             self->applyEditContextUs(pending, timeline_start_us, initial_position_us,
-                                                     std::move(imports), std::move(publications));
+                                                     std::move(imports), std::move(publications),
+                                                     self->workspace_.revision() == revision);
                         self->endImport();
                     },
                     Qt::QueuedConnection);
@@ -302,9 +303,8 @@ void EditSessionAdapter::setEditContextUs(const EditContext& context, qint64 tim
 
 void EditSessionAdapter::applyEditContextUs(const EditContext& context, qint64 timeline_start_us,
                                             qint64 initial_position_us, std::vector<edit::SourceImport> imports,
-                                            std::vector<SourcePublication> publications) {
+                                            std::vector<SourcePublication> publications, bool placement_current) {
     const bool initial_placement = canEstablishInitialWorkspace();
-    context_ = context;
     const auto previous_duration_us = workspace_.duration();
     const qint64 append_start = timeline_start_us < 0 ? workspace_.duration() : timeline_start_us;
     std::vector<edit::Id> assets;
@@ -339,14 +339,15 @@ void EditSessionAdapter::applyEditContextUs(const EditContext& context, qint64 t
             asset.fps_num = static_cast<int>(asset.fps);
             asset.fps_den = 1;
         }
-        asset.state = !segment.succeeded                ? edit::AssetState::Failed
-                      : QFileInfo::exists(segment.path) ? edit::AssetState::Available
-                                                        : edit::AssetState::Missing;
+        const bool admitted = index < publications.size() && publications[index].access;
+        asset.state = !segment.succeeded ? edit::AssetState::Failed
+                      : admitted         ? edit::AssetState::Available
+                                         : edit::AssetState::Missing;
         asset.markers =
             PartitionSegmentMarkers(context.markers, segment_start_ms, static_cast<uint64_t>(asset.duration / 1000));
         segment_start_ms += static_cast<uint64_t>(asset.duration / 1000);
         const auto id = workspace_.addAsset(std::move(asset));
-        if (index < publications.size() && publications[index].access) {
+        if (admitted) {
             auto prior = source_publications_.find(id);
             if (prior == source_publications_.end() || prior->second.access != publications[index].access ||
                 !prior->second.proof)
@@ -356,6 +357,14 @@ void EditSessionAdapter::applyEditContextUs(const EditContext& context, qint64 t
         if (segment.duration_seconds > 0)
             assets.push_back(id);
     }
+    if (!placement_current) {
+        deferImportedPlacement(assets);
+        for (const auto id : assets)
+            if (sourceAccess(id) && !sourceProof(id))
+                retrySourceVerification(id);
+        return;
+    }
+    context_ = context;
     if (!assets.empty()) {
         if (!workspace_.insertAssets(assets, append_start, autoCrossfade))
             workspace_error_ = tr("The recording overlaps existing clips.");
@@ -400,7 +409,8 @@ void EditSessionAdapter::applyEditContextUs(const EditContext& context, qint64 t
 
     if (open_) {
         emit clipOpened(context_.mkv_master_path, static_cast<qint64>(context_.duration_seconds * 1000.0));
-        startKeyframeScan();
+        if (!context_.offline)
+            startKeyframeScan();
     } else {
         emit clipClosed();
     }

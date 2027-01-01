@@ -16,6 +16,7 @@
 
 #include "models/OutputSettingsModel.h"
 #include "models/VideoSettingsModel.h"
+#include "observability/DiagnosticsResultsJson.h"
 
 #include <capability/capability_builder.h>
 #include <capability/capability_set.h>
@@ -2646,11 +2647,14 @@ TEST(RecordingOutcome, SchedulerLatenessEnrichesMeasuredPacingWithoutBlamingSour
     EXPECT_TRUE(it->likely_cause.empty());
 }
 TEST(RecordingOutcome, RealLossIsIndependentOfPresentationTelemetry) {
-    capability::CapabilitySet caps;
+    const auto caps = capability::CapabilityBuilder::BuildStaticValidatedBaseline();
     capability::UserRecorderConfig config;
     exosnap::engine::RecordingDiagnosticsSnapshot live;
     live.valid = true;
     live.lifecycle = exosnap::engine::DiagnosticsLifecycle::Recording;
+    const auto healthy = RecommendationEngine(caps, config, std::nullopt, true, "NTFS", &live).Generate();
+    ASSERT_FALSE(healthy.has_notice);
+    ASSERT_FALSE(healthy.has_blocker);
     live.pacing.recent_frame_loss = 2;
     const auto result = RecommendationEngine(caps, config, std::nullopt, true, "NTFS", &live).Generate();
     const auto it = std::find_if(result.results.begin(), result.results.end(),
@@ -2658,6 +2662,14 @@ TEST(RecordingOutcome, RealLossIsIndependentOfPresentationTelemetry) {
     ASSERT_NE(it, result.results.end());
     EXPECT_EQ(it->measured_value, 2);
     EXPECT_EQ(it->tier, DiagnosticTier::MeasuredProblem);
+    EXPECT_TRUE(result.has_notice);
+    const auto json = observability::DiagnosticsResultsToJson(result, {}, true, false, false);
+    EXPECT_TRUE(json.value(QStringLiteral("hasNotice")).toBool());
+    EXPECT_EQ(json.value(QStringLiteral("worstSeverity")).toString(), QStringLiteral("notice"));
+
+    const auto blocked = RecommendationEngine(caps, config, 0, true, "NTFS", &live).Generate();
+    EXPECT_TRUE(blocked.has_blocker);
+    EXPECT_TRUE(blocked.has_notice);
 }
 TEST(RecordingOutcome, MemoryPressureWithoutOutputImpactAddsNoWarning) {
     capability::CapabilitySet caps;

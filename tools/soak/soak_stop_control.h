@@ -20,8 +20,14 @@ class SoakStopControl {
         Complete();
     }
 
+    [[nodiscard]] static bool ValidDuration(std::chrono::duration<double> duration) noexcept {
+        using Clock = std::chrono::steady_clock;
+        return std::isfinite(duration.count()) && duration.count() > 0 &&
+               duration < Clock::time_point::max() - Clock::now();
+    }
+
     void Start(std::optional<std::chrono::duration<double>> duration, std::function<void()> stop) {
-        if ((duration && (!std::isfinite(duration->count()) || duration->count() <= 0)) || !stop)
+        if ((duration && !ValidDuration(*duration)) || !stop)
             throw std::invalid_argument("A soak deadline requires a positive finite duration and stop callback");
         std::lock_guard lock(mutex_);
         if (started_ || completed_)

@@ -38,13 +38,17 @@ extern "C" {
 
 #include <gtest/gtest.h>
 
+#include "exosnap/engine/logging/logging.h"
 #include "exosnap/engine/mp4_remuxer.h"
 #include "synthetic_session.h"
 #include "test_unique_temp.h"
 
 #include <cstdint>
 #include <filesystem>
+#include <future>
+#include <limits>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace {
@@ -188,6 +192,78 @@ class SessionE2ETest : public ::testing::Test {
     }
     std::vector<std::string> cleanup_;
 };
+
+TEST_F(SessionE2ETest, OverlappingMuxWorkersKeepTheirRecordingIdentity) {
+    namespace logging = exosnap::engine::logging;
+    using namespace exosnap::engine::testutil;
+    logging::LoggerConfig logger;
+    logger.filePath = TempPath("mux-recordings.jsonl");
+    logging::initialize(logger);
+    SyntheticSessionConfig first;
+    first.output_path = TempPath("first.mkv");
+    first.recording_session_id = "first";
+    first.target_seconds = 0.6;
+    first.realtime_pace = true;
+    auto second = first;
+    second.output_path = TempPath("second.mkv");
+    second.recording_session_id = "second";
+    auto other = std::async(std::launch::async, [second] { return SyntheticSession(second).Run(); });
+    const auto result = SyntheticSession(first).Run();
+    const auto parallel = other.get();
+    const auto events = logging::snapshot_ring_buffer();
+    logging::shutdown();
+    ASSERT_TRUE(result.success) << result.error;
+    ASSERT_TRUE(parallel.success) << parallel.error;
+
+    for (const auto& config : {first, second}) {
+        int starts = 0;
+        int timings = 0;
+        int finishes = 0;
+        for (const auto& event : events) {
+            if (event.component != "mux_thread")
+                continue;
+            const auto field = [&](std::string_view key) {
+                for (const auto& item : event.fields)
+                    if (item.key == key)
+                        return item.value;
+                return std::string{};
+            };
+            const auto owner = field("recordingSessionId");
+            EXPECT_FALSE(owner.empty());
+            if (owner != config.recording_session_id)
+                continue;
+            if (event.message == "segment started") {
+                EXPECT_EQ(field("path"), config.output_path);
+                ++starts;
+            }
+            timings += event.message == "output I/O timing";
+            finishes += event.message == "segment finalized";
+        }
+        EXPECT_EQ(starts, 1);
+        EXPECT_EQ(timings, 1);
+        EXPECT_EQ(finishes, 1);
+    }
+}
+
+TEST_F(SessionE2ETest, RejectsUnrepresentableSyntheticCountsBeforeStartingWorkers) {
+    using namespace exosnap::engine::testutil;
+    SyntheticSessionConfig cfg;
+    cfg.output_path = TempPath("overflow.mkv");
+    cfg.target_seconds = 71'582'788;
+    EXPECT_TRUE(cfg.validTiming());
+    ++cfg.target_seconds;
+    EXPECT_FALSE(cfg.validTiming());
+    const auto result = SyntheticSession(cfg).Run();
+    EXPECT_FALSE(result.success);
+    EXPECT_FALSE(std::filesystem::exists(cfg.output_path));
+    cfg.target_seconds = std::numeric_limits<double>::infinity();
+    EXPECT_FALSE(cfg.validTiming());
+    cfg.target_seconds = std::numeric_limits<double>::quiet_NaN();
+    EXPECT_FALSE(cfg.validTiming());
+    cfg.target_seconds = 1;
+    cfg.fps = 0;
+    EXPECT_FALSE(cfg.validTiming());
+}
 
 // ---------------------------------------------------------------------------
 // The flagship E2E: real pipeline -> H.264 + AAC MKV, validated by libavformat,

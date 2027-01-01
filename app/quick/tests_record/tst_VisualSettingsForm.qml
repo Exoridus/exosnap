@@ -63,6 +63,27 @@ TestCase {
         waitForRendering(form);
         return form;
     }
+    Component {
+        id: gamepadControls
+        GamepadOverlayControls {
+            settings: recordDriver.settings
+            overlayStatus: ""
+        }
+    }
+
+    function test_escape_closes_gamepad_options_and_restores_focus() {
+        const controls = createTemporaryObject(gamepadControls, testCase);
+        verify(!!controls);
+        controls.forceActiveFocus(Qt.TabFocusReason);
+        controls.openOptions();
+        const popup = findChild(controls, "gamepadOverlayPopup");
+        tryCompare(popup, "opened", true);
+        verify(popup.activeFocus);
+        keyClick(Qt.Key_Escape);
+        tryCompare(popup, "visible", false);
+        verify(controls.activeFocus);
+    }
+
     function test_cached_choices_render_without_editing_data() {
         return [{tag: "webcam", gamepad: false, rows: 3, label: "Device"},
                 {tag: "gamepad", gamepad: true, rows: 4, label: "Input device"}];

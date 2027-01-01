@@ -267,14 +267,14 @@
       ],
       "nodes": [
         {
-          "id": "part__left_stick",
-          "file": "left_stick.obj",
-          "role": "stick-stem"
-        },
-        {
           "id": "part__left_ring",
           "file": "left_ring.obj",
           "role": "stick-pivot"
+        },
+        {
+          "id": "part__left_stick",
+          "file": "left_stick.obj",
+          "role": "stick-stem"
         },
         {
           "id": "part__left_cap",
@@ -298,14 +298,14 @@
       ],
       "nodes": [
         {
-          "id": "part__right_stick",
-          "file": "right_stick.obj",
-          "role": "stick-stem"
-        },
-        {
           "id": "part__right_ring",
           "file": "right_ring.obj",
           "role": "stick-pivot"
+        },
+        {
+          "id": "part__right_stick",
+          "file": "right_stick.obj",
+          "role": "stick-stem"
         },
         {
           "id": "part__right_cap",

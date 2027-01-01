@@ -320,6 +320,7 @@ exosnap_add_app_test_support(exosnap_diagnostics_test_support
     # into the coordinator test targets that all link this support lib.
     diagnostics/SessionReport.cpp
 )
+add_dependencies(exosnap_diagnostics_test_support exosnap_build_info)
 target_link_libraries(exosnap_diagnostics_test_support PUBLIC
     exosnap_output_model_test_support exosnap_capability exosnap_engine
     exosnap::crash_capture
@@ -923,7 +924,7 @@ exosnap_add_gtest(
     SOURCES
         tests/test_diagnostics.cpp
         tests/test_dpc_trace_sample.cpp
-    LIBRARIES exosnap_diagnostics_test_support exosnap_capability exosnap_engine
+    LIBRARIES exosnap_diagnostics_test_support exosnap_observability exosnap_capability exosnap_engine
 )
 target_include_directories(diagnostics_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 

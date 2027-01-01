@@ -21,6 +21,27 @@ ScrollView {
     // visible as a result -- ExoScrollBar hides its handle at size >= 1.0, so
     // this reserves space, it does not draw anything.
     property bool reserveScrollBarGutters: false
+    property Item focusRevealContent: null
+
+    function revealFocusedControl(item: Item): void {
+        if (!item || !control.focusRevealContent || !control.flickable)
+            return;
+        let ancestor = item;
+        while (ancestor && ancestor !== control.focusRevealContent)
+            ancestor = ancestor.parent;
+        if (!ancestor)
+            return;
+        control.focusRevealContent.ensurePolished();
+        const point = item.mapToItem(control.flickable, 0, 0);
+        if (point.y < 0 || point.y + item.height > control.flickable.height)
+            control.revealItem(item);
+    }
+    Connections {
+        target: control.focusRevealContent ? control.Window.window : null
+        function onActiveFocusItemChanged(): void {
+            control.revealFocusedControl(control.Window.window?.activeFocusItem ?? null);
+        }
+    }
 
     // Same rule as the style this replaces: the reserved strip is exactly the
     // bar's own width and collapses to zero when no bar is drawn. Surfaces that
@@ -73,6 +94,8 @@ ScrollView {
             return false;
         const page = view.height * 0.9;
         const line = view.height * 0.1;
+        const maximum = Math.max(0, view.contentHeight - view.height);
+        const before = view.contentY;
         let delta = 0;
         if (key === Qt.Key_Down)
             delta = line;
@@ -83,13 +106,11 @@ ScrollView {
         else if (key === Qt.Key_PageUp)
             delta = -page;
         else if (key === Qt.Key_Home)
-            return control.scrollToHome();
+            delta = -before;
         else if (key === Qt.Key_End)
-            return control.scrollToEnd();
+            delta = maximum - before;
         if (delta === 0)
             return false;
-        const maximum = Math.max(0, view.contentHeight - view.height);
-        const before = view.contentY;
         view.contentY = Math.max(0, Math.min(maximum, before + delta));
         return view.contentY !== before;
     }

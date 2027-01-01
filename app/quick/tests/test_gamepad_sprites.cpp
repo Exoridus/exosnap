@@ -125,8 +125,8 @@ TEST(GamepadSprites, MappedCatalogProducesVisiblePressedTilesAndCompleteSnapshot
         for (size_t index = 0; index < sprites->parts.size(); ++index) {
             const auto& part = sprites->parts[index];
             if (index != 0)
-                EXPECT_TRUE(part.canonical || part.button || part.auxiliary != PadAuxiliary::None ||
-                            part.motion != PadMotion::None);
+                EXPECT_TRUE(part.player_light || part.canonical || part.button ||
+                            part.auxiliary != PadAuxiliary::None || part.motion != PadMotion::None);
             if (part.canonical || part.button || part.auxiliary != PadAuxiliary::None ||
                 part.motion != PadMotion::None) {
                 EXPECT_EQ(blue_pixels(part.idle), 0);
@@ -142,6 +142,36 @@ TEST(GamepadSprites, MappedCatalogProducesVisiblePressedTilesAndCompleteSnapshot
         const auto pressed = GamepadLayer(*sprites, state, {0, 0, 1, 1}, 1);
         EXPECT_TRUE(pressed->atlas->HasCompletePayload());
         EXPECT_NE(idle->quads, pressed->quads);
+    }
+}
+
+TEST(GamepadSprites, PaddlesAndJoyConRailsRespondIndependentlyToCanonicalSamples) {
+    using namespace exosnap::gamepad;
+    for (const auto* layout :
+         {"steam_deck_full", "steam_deck_compact", "xbox_elite", "dualsense_edge", "joycon_left", "joycon_right"}) {
+        SCOPED_TRACE(layout);
+        QString error;
+        const auto sprites = RasterizeGamepad(QStringLiteral(EXOSNAP_GAMEPAD_ASSET_DIR "/controllers/") +
+                                                  QString::fromLatin1(layout) + QStringLiteral("/mapping.json"),
+                                              480, false, false, error);
+        ASSERT_TRUE(sprites) << error.toStdString();
+        GamepadState state;
+        state.controls_normalized = true;
+        const auto frame = [&] { return GamepadLayer(*sprites, state, {0, 0, 1, 1}, 1)->quads; };
+        const auto idle = frame();
+        for (const auto control :
+             {Control::LeftPaddle1, Control::LeftPaddle2, Control::RightPaddle1, Control::RightPaddle2}) {
+            const bool left = control == Control::LeftPaddle1 || control == Control::LeftPaddle2;
+            if (std::string_view(layout) == (left ? "joycon_right" : "joycon_left"))
+                continue;
+            auto& sample = state.controls[static_cast<size_t>(control)];
+            sample = {ControlStatus::Active, 1, 0};
+            const auto pressed = frame();
+            EXPECT_NE(pressed, idle);
+            EXPECT_EQ(frame(), pressed);
+            sample = {ControlStatus::Released, 0, 0};
+            EXPECT_EQ(frame(), idle);
+        }
     }
 }
 
@@ -207,17 +237,45 @@ TEST(GamepadSprites, MappedResourcesExposeEveryPersistableLayout) {
     }
 }
 
-TEST(GamepadSprites, Steam2026PersistedLayoutUsesGenericResourcesWithoutQualifyingExtraInputs) {
+TEST(GamepadSprites, JoyConWindowsAreIndependentOfButtonInput) {
+    for (auto id : exosnap::kGamepadOverlayArtworkIds) {
+        if (!id.starts_with("joycon_"))
+            continue;
+        QString error;
+        auto sprites = RasterizeGamepad(QStringLiteral(":/gamepad/controllers/") + QString::fromLatin1(id.data()) +
+                                            QStringLiteral("/mapping.json"),
+                                        480, false, false, error);
+        ASSERT_TRUE(sprites) << error.toStdString();
+        for (uint8_t bit : {1, 2, 4, 8}) {
+            auto layer = GamepadLayer(*sprites, {}, {0, 0, 1, 1}, 1, bit);
+            ASSERT_EQ(layer->quads.size(), sprites->parts.size());
+            int lit = 0;
+            for (size_t i = 0; i < sprites->parts.size(); ++i) {
+                const auto& part = sprites->parts[i];
+                if (!part.player_light)
+                    continue;
+                EXPECT_NE(part.pressed, part.idle);
+                EXPECT_EQ(layer->quads[i].source, part.player_light == bit ? part.pressed : part.idle);
+                lit += part.player_light == bit;
+            }
+            EXPECT_EQ(lit, (id == "joycon_grip" || id == "joycon_pair") ? 2 : 1);
+        }
+    }
+}
+
+TEST(GamepadSprites, Steam2026RetainsItsOwnFallbackWithoutQualifyingExtraInputs) {
     using namespace exosnap::gamepad;
-    ASSERT_EQ(exosnap::kGamepadOverlayArtworkIds[15], "steam_controller_2026");
+    ASSERT_EQ(exosnap::kGamepadOverlayArtworkIds[14], "steam_controller_2026");
     const QString root = QStringLiteral(":/gamepad/controllers/");
     QFile generic(root + "generic/source.svg");
     QFile fallback(root + "steam_controller_2026/source.svg");
     ASSERT_TRUE(generic.open(QIODevice::ReadOnly));
     ASSERT_TRUE(fallback.open(QIODevice::ReadOnly));
-    EXPECT_TRUE(fallback.readAll() == generic.readAll());
+    const auto artwork = fallback.readAll();
+    ASSERT_FALSE(artwork.isEmpty());
+    EXPECT_NE(artwork, generic.readAll());
     GamepadOverlay overlay;
-    EXPECT_EQ(overlay.layouts()[16].toMap().value("label").toString(),
+    EXPECT_EQ(overlay.layouts()[15].toMap().value("label").toString(),
               QStringLiteral("Steam Controller (2026, generic artwork)"));
     QString error;
     const auto sprites = RasterizeGamepad(root + "steam_controller_2026/mapping.json", 240, false, false, error);
@@ -284,7 +342,7 @@ TEST(GamepadArtworkSources, ExportedLayersMatchSourceWithoutBakingStickCapsIntoB
     QFile catalog(root.filePath(QStringLiteral("catalog.json")));
     ASSERT_TRUE(catalog.open(QIODevice::ReadOnly));
     const auto controllers = QJsonDocument::fromJson(catalog.readAll()).object().value("controllers").toArray();
-    ASSERT_EQ(controllers.size(), 20);
+    ASSERT_EQ(controllers.size(), exosnap::kGamepadOverlayArtworkIds.size());
     for (const auto& controller : controllers) {
         const auto entry = controller.toObject();
         const QDir directory(root.filePath(entry.value("id").toString()));

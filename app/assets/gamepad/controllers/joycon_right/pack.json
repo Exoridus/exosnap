@@ -107,22 +107,26 @@
     {
       "source": "sl",
       "control": "right_paddle2",
-      "svg": [],
+      "svg": [
+        "btn-sl"
+      ],
       "nodes": [
-        "part__paddle2"
+        "part__paddle4"
       ]
     },
     {
       "source": "sr",
       "control": "right_paddle1",
-      "svg": [],
+      "svg": [
+        "btn-sr"
+      ],
       "nodes": [
-        "part__paddle4"
+        "part__paddle2"
       ]
     }
   ],
   "provenance": {
-    "labCommit": "3deb9535dbcdb37a34d463e537d902a783cc6ef6",
+    "manifestSha256": "19c63790918e7a79c73ee630d7ca7542d87f0a8fff4aee2b94a2bd4ae7571e62",
     "sourceModel": "JoyconRight",
     "artworkLicense": "MIT",
     "artworkCopyright": "Copyright (c) 2024 Al. Lopez",

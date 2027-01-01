@@ -45,6 +45,10 @@ QVariant ControllerPartModel::data(const QModelIndex& index, int role) const {
         return row.active;
     case Housing:
         return row.housing;
+    case Marking:
+        return row.marking;
+    case Movable:
+        return row.movable;
     default:
         return {};
     }
@@ -52,7 +56,8 @@ QVariant ControllerPartModel::data(const QModelIndex& index, int role) const {
 
 QHash<int, QByteArray> ControllerPartModel::roleNames() const {
     return {{Geometry, "mesh"},   {Position, "partPosition"}, {Rotation, "partRotation"}, {Scale, "partScale"},
-            {Color, "baseColor"}, {PressColor, "pressColor"}, {Active, "active"},         {Housing, "housing"}};
+            {Color, "baseColor"}, {PressColor, "pressColor"}, {Active, "active"},         {Housing, "housing"},
+            {Marking, "marking"}, {Movable, "movable"}};
 }
 
 void ControllerPartModel::Reset(std::vector<Row> rows) {
@@ -87,20 +92,32 @@ ControllerState::ControllerState(std::shared_ptr<const ControllerModel> model, c
                 press_colors_[static_cast<size_t>(control)] = entry.press_color;
     }
     std::vector<bool> housing(model_->nodes.size());
+    std::vector<bool> movable(model_->nodes.size());
+    std::vector<bool> marking(model_->nodes.size());
+    std::vector<uint8_t> player_lights(model_->nodes.size());
     std::vector<std::vector<gamepad::Control>> highlights(model_->nodes.size());
     for (size_t index = 0; index < model_->nodes.size(); ++index) {
         const auto& node = model_->nodes[index];
         if (node.parent >= 0) {
-            housing[index] = housing[static_cast<size_t>(node.parent)];
-            highlights[index] = highlights[static_cast<size_t>(node.parent)];
+            const auto parent_index = static_cast<size_t>(node.parent);
+            const auto& motion = model_->nodes[parent_index].motion;
+            housing[index] = housing[parent_index];
+            player_lights[index] = player_lights[parent_index];
+            movable[index] = movable[parent_index];
+            highlights[index] = highlights[parent_index];
+            marking[index] =
+                marking[parent_index] || (node.decoration && motion && motion->kind == RigMotionKind::Press);
         }
+        player_lights[index] |= node.player_light;
         housing[index] = housing[index] || node.housing;
+        movable[index] = movable[index] || node.motion.has_value();
         for (const auto control : node.controls)
             if (!IsStickAxis(control) &&
                 std::find(highlights[index].begin(), highlights[index].end(), control) == highlights[index].end())
                 highlights[index].push_back(control);
         for (const int mesh : node.meshes)
-            draws_.push_back({static_cast<int>(index), mesh, housing[index], highlights[index]});
+            draws_.push_back({static_cast<int>(index), mesh, housing[index], marking[index], movable[index],
+                              highlights[index], player_lights[index]});
     }
     auto rows = PoseRows(std::nullopt);
     QVector3D minimum(std::numeric_limits<float>::max(), std::numeric_limits<float>::max(),
@@ -199,7 +216,13 @@ ControllerState::PoseRows(const std::optional<gamepad::GamepadReading>& reading)
         row.scale = pose.scale;
         row.color = model_->meshes[static_cast<size_t>(draw.mesh)].color;
         row.housing = draw.housing;
+        row.marking = draw.marking;
+        row.movable = draw.movable;
         row.press_color = kDefaultPress;
+        if (draw.player_light && reading && (reading->PlayerLightMask() & draw.player_light)) {
+            row.active = true;
+            row.press_color = QColor(80, 255, 87);
+        }
         for (const auto control : draw.highlights) {
             if (Amount(Read(reading, control)) > 0) {
                 row.active = true;

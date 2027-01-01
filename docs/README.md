@@ -41,3 +41,14 @@ Product changes update the product specification in the same change. Architectur
 Do not add numbered decision archives, completed implementation plans, duplicate product specifications, generated audit histories or links to private working material. A rejected approach earns space only when its rationale prevents a plausible correctness or safety regression. Preserve the lesson, not the sequence of attempts. `CHANGELOG.md` and legal component provenance have different, intentionally historical responsibilities.
 
 Run the documentation checks described in [Build and test](dev/build-and-test.md) after changing navigation, moving documents or adding source references.
+
+## Editorial and comment standards
+
+Apply these rules to the README, product specification, architecture documents, developer runbooks, accepted design records, and developer-facing C++, QML, and Rust comments. They complement the structural gate (`exo-verify docs check`) and source-hygiene checks (`cargo exo-dev check source-hygiene`) without adding a prose linter.
+
+- **Match the document's role.** Keep quick starts, operational runbooks, product behavior reference, and architecture rationale in their owning documents above rather than mixing roles in one file.
+- **Write plain, direct English.** Use active voice, present tense, and the real symbol, type, CMake preset, CLI flag, config key, and diagnostic ID names. Cut AI filler, vague claims, promotional openings, hedging beyond explicit limits, and decorative punctuation; developer docs and comments use ASCII punctuation (no em dashes, curly quotes, or decorative emojis).
+- **Keep commands and references current.** Every documented CMake preset, `cargo exo-dev` command, path, and heading link must match the current tree and pass `exo-verify docs check`.
+- **Ground technical and hardware claims in evidence.** State the exact build configuration, GPU or driver scope, platform boundary, and unverified limits. Never present offscreen or simulated tests as proof of real capture, NVENC encoding, audio sync, or native D3D11 presentation.
+- **Write contractual C++, QML, and Rust comments.** Document non-obvious behavior, units (such as ms, Hz, bytes, or normalized ranges), defaults, ownership and lifetime, thread affinity, nullability, side effects, and `HRESULT` or error-code outcomes. Do not restate names, types, or signatures, do not add empty doc tags or JavaScript/TSDoc syntax, and never embed task IDs, PR or commit history, private paths, or agent narratives.
+- **Review material documentation changes independently.** Check consequential behavior, support-boundary, and diagnostic claims against current source, tests, or recorded receipts outside the drafting pass.

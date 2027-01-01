@@ -9,12 +9,24 @@
 #include <QStandardPaths>
 
 #include "diagnostics/AppLog.h"
+#include "models/MarkerSidecar.h"
 #include "settings/ConfigPaths.h"
+
+#include <algorithm>
+#include <limits>
 
 namespace exosnap {
 namespace {
 
-constexpr int kSchemaVersion = 2;
+// Milliseconds are written as signed JSON integers. Check the actual
+// floating-point conversion, including rounding at the upper boundary.
+bool CanSerializeDuration(double seconds) {
+    return seconds >= 0 && seconds * 1000.0 < static_cast<double>((std::numeric_limits<qint64>::max)());
+}
+
+qint64 OptionalCount(const QJsonValue& value) {
+    return value.isUndefined() ? 0 : value.toInteger(-1);
+}
 
 // ---- Serialization helpers ----
 
@@ -107,7 +119,7 @@ std::optional<RecordingMarkerType> StringToMarkerType(const QString& s) {
 QJsonObject SegmentToJson(const CompletedRecordingSegment& seg) {
     QJsonObject obj;
     obj[QStringLiteral("path")] = seg.file_path;
-    obj[QStringLiteral("index")] = static_cast<int>(seg.index);
+    obj[QStringLiteral("index")] = static_cast<qint64>(seg.index);
     obj[QStringLiteral("sessionStartMs")] = static_cast<qint64>(seg.session_start_ms);
     obj[QStringLiteral("durationMs")] = static_cast<qint64>(seg.duration_seconds * 1000.0);
     obj[QStringLiteral("fileSizeBytes")] = seg.file_size_bytes;
@@ -128,24 +140,17 @@ bool ValidateSegment(const QJsonObject& obj, CompletedRecordingSegment& out) {
     if (out.file_path.isEmpty())
         return false;
 
-    out.index = static_cast<uint32_t>(obj.value(QStringLiteral("index")).toInt(0));
-    {
-        const double v = obj.value(QStringLiteral("sessionStartMs")).toDouble(0.0);
-        out.session_start_ms = v < 0.0 ? 0ull : static_cast<uint64_t>(v);
-    }
-    {
-        const double ms = obj.value(QStringLiteral("durationMs")).toDouble(0.0);
-        if (ms < 0.0)
-            return false;
-        out.duration_seconds = ms / 1000.0;
-    }
-    {
-        const QJsonValue& val = obj.value(QStringLiteral("fileSizeBytes"));
-        const qint64 v = static_cast<qint64>(val.toDouble(0.0));
-        if (v < 0)
-            return false;
-        out.file_size_bytes = v;
-    }
+    const auto index = OptionalCount(obj.value(QStringLiteral("index")));
+    const auto start = OptionalCount(obj.value(QStringLiteral("sessionStartMs")));
+    const auto duration = OptionalCount(obj.value(QStringLiteral("durationMs")));
+    out.file_size_bytes = OptionalCount(obj.value(QStringLiteral("fileSizeBytes")));
+    if (index < 0 || index > UINT32_MAX || start < 0 || duration < 0 || out.file_size_bytes < 0)
+        return false;
+    out.index = static_cast<uint32_t>(index);
+    out.session_start_ms = static_cast<uint64_t>(start);
+    out.duration_seconds = static_cast<double>(duration) / 1000.0;
+    if (!CanSerializeDuration(out.duration_seconds))
+        return false;
     out.succeeded = obj.value(QStringLiteral("succeeded")).toBool(true);
     out.edit_master_path = obj.value(QStringLiteral("editMasterPath")).toString();
     for (const auto& field : {QStringLiteral("sessionStartNs"), QStringLiteral("durationNs")}) {
@@ -221,27 +226,11 @@ bool ValidateCompletedRecording(const QJsonObject& obj, CompletedRecording& out)
     if (obj.contains(QStringLiteral("displayName")))
         out.display_name = obj[QStringLiteral("displayName")].toString();
 
-    // File size (non-negative)
-    if (obj.contains(QStringLiteral("fileSizeBytes"))) {
-        const QJsonValue& val = obj[QStringLiteral("fileSizeBytes")];
-        if (!val.isDouble())
-            return false;
-        qint64 v = static_cast<qint64>(val.toDouble());
-        if (v < 0)
-            return false;
-        out.file_size_bytes = v;
-    }
-
-    // Duration in ms → seconds (non-negative)
-    if (obj.contains(QStringLiteral("durationMs"))) {
-        const QJsonValue& val = obj[QStringLiteral("durationMs")];
-        if (!val.isDouble())
-            return false;
-        double ms = val.toDouble();
-        if (ms < 0.0)
-            return false;
-        out.duration_seconds = ms / 1000.0;
-    }
+    out.file_size_bytes = OptionalCount(obj.value(QStringLiteral("fileSizeBytes")));
+    const auto duration = OptionalCount(obj.value(QStringLiteral("durationMs")));
+    out.duration_seconds = static_cast<double>(duration) / 1000.0;
+    if (out.file_size_bytes < 0 || !CanSerializeDuration(out.duration_seconds))
+        return false;
 
     // Resolution fields
     auto readUint = [&](const char* key, uint32_t& target) -> bool {
@@ -350,14 +339,14 @@ bool ValidateCompletedRecording(const QJsonObject& obj, CompletedRecording& out)
                 continue;
             }
             const QJsonObject mo = mv.toObject();
-            const double time_ms = mo.value(QStringLiteral("timeMs")).toDouble(-1.0);
+            const auto time_ms = ParseMarkerTimeMs(mo.value(QStringLiteral("timeMs")));
             const auto type = StringToMarkerType(mo.value(QStringLiteral("type")).toString());
-            if (time_ms < 0.0 || !type.has_value()) {
+            if (!time_ms || !type) {
                 ++skipped_markers;
                 continue;
             }
             RecordingMarker marker;
-            marker.time_ms = static_cast<uint64_t>(time_ms);
+            marker.time_ms = *time_ms;
             marker.type = *type;
             marker.label = mo.value(QStringLiteral("label")).toString().toStdString();
             out.markers.push_back(std::move(marker));
@@ -414,6 +403,8 @@ QVector<CompletedRecording> RecordingHistoryStore::Load() const {
     }
 
     const QByteArray data = file.readAll();
+    if (file.error() != QFileDevice::NoError)
+        return result;
     file.close();
 
     QJsonParseError parse_error;
@@ -435,7 +426,7 @@ QVector<CompletedRecording> RecordingHistoryStore::Load() const {
 
     // Check schema version
     int version = root.value(QStringLiteral("version")).toInt(0);
-    if (version == 0) {
+    if (version <= 0) {
         diagnostics::AppLog::warning(QStringLiteral("history.store"),
                                      QStringLiteral("Recording history file missing version field"));
         return result;
@@ -493,6 +484,10 @@ bool RecordingHistoryStore::Save(const QVector<CompletedRecording>& recordings) 
 
     QJsonArray recordings_array;
     for (const auto& rec : recordings) {
+        if (!CanSerializeDuration(rec.duration_seconds) ||
+            std::any_of(rec.segments.begin(), rec.segments.end(),
+                        [](const auto& segment) { return !CanSerializeDuration(segment.duration_seconds); }))
+            return false;
         recordings_array.append(RecordingToJson(rec));
     }
 
@@ -510,9 +505,8 @@ bool RecordingHistoryStore::Save(const QVector<CompletedRecording>& recordings) 
         return false;
     }
 
-    file.write(doc.toJson(QJsonDocument::Indented));
-
-    if (!file.commit()) {
+    const auto bytes = doc.toJson(QJsonDocument::Indented);
+    if (file.write(bytes) != bytes.size() || !file.commit()) {
         diagnostics::AppLog::warning(
             QStringLiteral("history.store"),
             QStringLiteral("Atomic save commit failed for recording history: %1").arg(file_path_));

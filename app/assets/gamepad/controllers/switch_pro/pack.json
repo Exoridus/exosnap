@@ -9,7 +9,7 @@
         "btn-b"
       ],
       "nodes": [
-        "part__b_button"
+        "part__a_button"
       ]
     },
     {
@@ -19,7 +19,7 @@
         "btn-a"
       ],
       "nodes": [
-        "part__a_button"
+        "part__b_button"
       ]
     },
     {
@@ -29,7 +29,7 @@
         "btn-y"
       ],
       "nodes": [
-        "part__y_button"
+        "part__x_button"
       ]
     },
     {
@@ -39,7 +39,7 @@
         "btn-x"
       ],
       "nodes": [
-        "part__x_button"
+        "part__y_button"
       ]
     },
     {
@@ -208,7 +208,7 @@
     }
   ],
   "provenance": {
-    "labCommit": "3deb9535dbcdb37a34d463e537d902a783cc6ef6",
+    "manifestSha256": "d39ec1526067da19a464e1f701562876f6b876d7a0657e9ed245b6fee4f45e08",
     "sourceModel": "SwitchPro",
     "artworkLicense": "MIT",
     "artworkCopyright": "Copyright (c) 2024 Al. Lopez",

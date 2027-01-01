@@ -22,7 +22,18 @@ namespace exosnap::quick {
 class ControllerPartModel final : public QAbstractListModel {
     Q_OBJECT
   public:
-    enum Role { Geometry = Qt::UserRole + 1, Position, Rotation, Scale, Color, PressColor, Active, Housing };
+    enum Role {
+        Geometry = Qt::UserRole + 1,
+        Position,
+        Rotation,
+        Scale,
+        Color,
+        PressColor,
+        Active,
+        Housing,
+        Marking,
+        Movable
+    };
     struct Row {
         /// Index into ControllerModel::meshes.
         int mesh = -1;
@@ -35,6 +46,8 @@ class ControllerPartModel final : public QAbstractListModel {
         QColor press_color;
         bool active = false;
         bool housing = false;
+        bool marking = false;
+        bool movable = false;
     };
     using QAbstractListModel::QAbstractListModel;
     [[nodiscard]] int rowCount(const QModelIndex& parent = {}) const override;
@@ -126,7 +139,10 @@ class ControllerState final : public QObject {
         int node = 0;
         int mesh = 0;
         bool housing = false;
+        bool marking = false;
+        bool movable = false;
         std::vector<gamepad::Control> highlights;
+        uint8_t player_light = 0;
     };
     struct Pose {
         QVector3D position;

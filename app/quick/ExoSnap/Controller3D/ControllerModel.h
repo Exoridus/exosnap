@@ -47,6 +47,8 @@ struct ControllerModelNode {
     std::vector<gamepad::Control> controls;
     /// Shell surfaces become transparent in Ghost.
     bool housing = false;
+    bool decoration = false;
+    uint8_t player_light = 0;
 };
 
 /// One glTF primitive: float3 position followed by float3 normal per vertex, uint32 indices.

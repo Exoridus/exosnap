@@ -10,6 +10,7 @@
 #include <gtest/gtest.h>
 
 #include <QCoreApplication>
+#include <QDateTime>
 #include <QDir>
 #include <QFile>
 #include <QJsonArray>
@@ -94,6 +95,37 @@ class SessionReportHandoffTest : public ::testing::Test {
     QTemporaryDir temp_;
     QString reports_dir_;
 };
+
+TEST_F(SessionReportHandoffTest, RejectedPreparationCannotRewriteThePreviousRecording) {
+    int argc = 0;
+    QCoreApplication app(argc, nullptr);
+    RecordingCoordinator coordinator;
+    coordinator.BeginReportSessionForTest(QStringLiteral("rec-complete"));
+    coordinator.PostResultForTest(CompletedResult());
+    auto failure = CompletedResult();
+    failure.succeeded = false;
+    coordinator.PostResultForTest(failure);
+    QCoreApplication::processEvents();
+    EXPECT_TRUE(ReadOnlyReport(reports_dir_).value(QStringLiteral("succeeded")).toBool());
+}
+
+TEST_F(SessionReportHandoffTest, ReportsBuildAndWallBoundariesIndependentlyOfActiveMediaTime) {
+    int argc = 0;
+    QCoreApplication app(argc, nullptr);
+    RecordingCoordinator coordinator;
+    const auto before = QDateTime::currentDateTimeUtc();
+    coordinator.BeginReportSessionForTest(QStringLiteral("rec-paused"));
+    const auto after = QDateTime::currentDateTimeUtc();
+    coordinator.PostResultForTest(CompletedResult());
+    QCoreApplication::processEvents();
+
+    const auto report = ReadOnlyReport(reports_dir_);
+    EXPECT_FALSE(report.value(QStringLiteral("app_version")).toString().isEmpty());
+    const auto start = QDateTime::fromString(report.value(QStringLiteral("started_at")).toString(), Qt::ISODateWithMs);
+    const auto end = QDateTime::fromString(report.value(QStringLiteral("ended_at")).toString(), Qt::ISODateWithMs);
+    EXPECT_TRUE(start >= before && start <= after);
+    EXPECT_GE(end.toMSecsSinceEpoch(), start.toMSecsSinceEpoch());
+}
 
 // The defect this pins: the terminal snapshot is delivered to the main thread
 // through a queued call, so a report written inline on the recording thread is

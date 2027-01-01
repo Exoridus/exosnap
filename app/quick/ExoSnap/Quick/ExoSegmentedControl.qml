@@ -18,7 +18,7 @@ Rectangle {
     // stop and the arrows move within it — five separate tab stops for five
     // severities would be the wrong shape and would bloat the page's tab order.
     // Home/End jump to the ends, which is what a radio group does everywhere.
-    activeFocusOnTab: root.options.length > 0
+    activeFocusOnTab: root.activeFocus || root.options.length > 0
 
     // Named by the caller — every one of them sits under a labelled setting row
     // or beside a labelled control, so a name invented here would be wrong more
@@ -39,6 +39,8 @@ Rectangle {
     Keys.onRightPressed: root.step(1)
     Keys.onDownPressed: root.step(1)
     Keys.onPressed: event => {
+        if (root.options.length === 0)
+            return;
         if (event.key === Qt.Key_Home && root.currentIndex !== 0) {
             root.selected(0);
             event.accepted = true;
@@ -76,12 +78,17 @@ Rectangle {
                 required property string modelData
 
                 implicitWidth: Math.max(56, segmentLabel.implicitWidth + 2 * ExoTheme.spacingMd)
+                focusPolicy: Qt.NoFocus
                 hoverEnabled: true
                 Layout.fillHeight: true
                 Accessible.role: Accessible.RadioButton
                 Accessible.name: segment.modelData
                 Accessible.checked: root.currentIndex === segment.index
-                onClicked: root.selected(segment.index)
+                onClicked: {
+                    // Space must not reactivate the old button after an arrow move.
+                    root.forceActiveFocus(Qt.MouseFocusReason);
+                    root.selected(segment.index);
+                }
 
                 HoverHandler {
                     cursorShape: root.enabled ? Qt.PointingHandCursor : Qt.ArrowCursor

@@ -17,6 +17,8 @@ Video progress advances with accepted picture timestamps and with static VFR hol
 The mux publishes the video and audio positions together during recording and on final drain.
 Audio positions are aligned to the session video timeline before the container's codec-delay offset is applied.
 
+Mux failures include rejected packets and container errors. At writer teardown, `disk.writeFailures` counts each segment with a failed write, seek, CRT flush or close once, including header writes that failed before the segment opened. A failed best-effort OS durability flush has its own counter and does not invalidate a successfully closed stream.
+
 ## Measurement-domain providers
 
 Engine snapshots own capture, selection/pacing, recorder GPU passes, encoder, audio, mux/storage and preview measurements. `IPresentProvider`, `IDpcLatencyProvider`, `IGpuTelemetryProvider` and `IVideoMemoryProvider` are separate domain boundaries. Optional facts carry monotonic receipt time, source and adapter/process identity where meaningful. Missing fields remain unavailable. Background probes poll GPU/memory on the diagnostics probe cadence. Polling targets are the unique physical adapters derived from the pipeline role assignment, each tagged with the roles it serves, so one adapter carrying capture, processing and encoder roles is polled once rather than three times. Consumers reject another session/adapter and samples older than 15 seconds (three polling intervals).

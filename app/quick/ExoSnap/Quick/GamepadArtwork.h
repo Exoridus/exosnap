@@ -23,6 +23,7 @@ struct MappedGamepadArtwork {
     QHash<QString, QPointF> stick_travel;
     QStringList interactive_ids;
     QHash<QString, MappedGamepadControl> controls;
+    QHash<QString, uint8_t> player_lights;
 };
 
 /// Prepares immutable idle/pressed SVG groups in the compositor's logical

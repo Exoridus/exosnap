@@ -1,5 +1,10 @@
 #include <gtest/gtest.h>
 
+#include <cstdint>
+#include <limits>
+#include <string>
+#include <vector>
+
 #include "clapper_schedule.h"
 
 namespace exosnap::soak {
@@ -30,8 +35,17 @@ TEST(ClapperScheduleTest, SpreadsMoreThanThreeMarkersEvenly) {
     ClapperSchedule schedule;
     std::string error;
     ASSERT_TRUE(BuildClapperSchedule(800, 9, 0, 0, schedule, error)) << error;
-    EXPECT_EQ(schedule.marker_seconds,
-              (std::vector<std::int64_t>{0, 100, 200, 300, 400, 500, 600, 700, 800}));
+    EXPECT_EQ(schedule.marker_seconds, (std::vector<std::int64_t>{0, 100, 200, 300, 400, 500, 600, 700, 800}));
+}
+
+TEST(ClapperScheduleTest, BoundsMemoryAndSpacesMarkersAcrossTheFullDurationRange) {
+    ClapperSchedule schedule;
+    std::string error;
+    constexpr auto last = std::numeric_limits<std::int64_t>::max();
+    ASSERT_TRUE(BuildClapperSchedule(last, 4, 0, 0, schedule, error)) << error;
+    EXPECT_EQ(schedule.marker_seconds, (std::vector<std::int64_t>{0, last / 3, 2 * (last / 3), last}));
+    EXPECT_FALSE(BuildClapperSchedule(last, 1'048'577, 0, 0, schedule, error));
+    EXPECT_FALSE(BuildClapperSchedule(10, std::numeric_limits<int>::max(), 0, 0, schedule, error));
 }
 
 TEST(ClapperScheduleTest, RejectsInvalidSchedules) {

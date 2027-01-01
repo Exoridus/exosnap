@@ -5,15 +5,13 @@ Each controller directory contains an editable `source.svg`, separately renderab
 The native widget and HTML viewer use the same SVG sources and JSON mappings.
 Available artwork does not imply qualified support for a physical input device.
 Steam Deck has full and compact views, with compact as the catalog default.
-Steam Controller (2015) and Steam Controller (2026) retain separate layout IDs.
-The 2026 layout uses exact copies of Generic artwork, not the physical controller's
-silhouette. Its Quick Access input remains unqualified and inert, including the
-generic drawing's Share symbol. It has no paddle or touch-surface graphics.
+Steam Controller (2026) retains a separate Xelu/Luna fallback silhouette. Its Quick
+Access input remains unqualified and inert, including the Share symbol. It has no paddle or touch-surface graphics.
 
 Most artwork is adapted from AL2009man's Gamepad Asset Pack, under the MIT
 license in [LICENSE.txt](LICENSE.txt), with ExoSnap contributors' revisions.
-Generic and the Steam Controller 2026 fallback use a CC0 Xelu/Luna body with MIT
-controls. GameCube artwork retains GPL-3.0-only terms.
+Generic uses original MIT artwork, mesh and rig. The Steam Controller 2026
+fallback uses a CC0 Xelu/Luna body with MIT controls. GameCube artwork retains GPL-3.0-only terms.
 Original sources, attribution, changes and license terms for each exception
 are documented in [SOURCE-NOTICE.txt](SOURCE-NOTICE.txt).
 The application source code retains its own license.
@@ -22,8 +20,9 @@ reviewed independent replacement provenance before inclusion.
 
 ## Controller Lab packs
 
-The Controller Lab exports one pack per layout. `controller-packs.lock.json`
-pins the Lab commit and its CI artifact. It also lists the layouts whose 2D
+The Controller Lab exports one pack per layout. In `controller-packs.lock.json`, the Lab commit and CI artifact identify the Steam Controller (2026) fallback metadata. The other layouts use `nativeManifestSha256` to pin their reviewed exports directly. Generic's licensed manifest also identifies its original archive by SHA-256. Import only matching packs. A different manifest blocks replacement of a pinned layout.
+
+The lock also lists the layouts whose 2D
 artwork stays native, the packs that are not imported, and the packs whose Lab
 face-button names follow printed labels. Import and verify with:
 
@@ -59,6 +58,10 @@ the rest-pose world bounds of the model. The import requires the Lab's 4.05
 maximum extent, so a renderer never normalizes a model again. Renderers fit this
 fixed reference into the scene item's rectangle and never derive the fit from an
 input pose.
+
+The 19 layouts share 18 embedded models. The Steam Controller (2026) preview uses Generic's model and rig with Quick Access disabled. Deck Compact uses the controls and grips from Full on two narrow shells. Horizontal Joy-Cons retain local analog axes after rotation, with SL and SR acting as the two shoulders. The separate pair composes the individual assemblies. Xbox Series and Elite use the licensed Xbox One base. Edge uses the DualSense base. Legends are children of their moving controls.
+
+Joy-Con artwork uses `body-led-l1` through `body-led-r4` in the SVG body and `playerLight` (1 to 4) on static rig decorations. Both renderers use the SDL player assignment from the sampled reading. These windows are independent of button capabilities and do not write to hardware.
 
 ## Coordinates and layers
 
@@ -148,8 +151,6 @@ contours that continue past the physical button.
 Touch surfaces use normalized [0, 1] positions with Y increasing downwards. A
 contact marker requires an actual contact state. Their null bindings remain
 unqualified; the HTML review can simulate contact independently of stick values.
-The old Steam Controller's pads show a contact marker only while contact is
-reported or explicitly simulated. Stick output does not imply finger contact.
 Steam Deck retains its two physical sticks and does not infer pad contact from
 their values. Different Steam Input configurations can assign different pad
 functions. Rear controls with null bindings remain unqualified.

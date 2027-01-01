@@ -70,6 +70,9 @@ struct Lock {
     repository: String,
     commit: String,
     artifact: String,
+    /// Native packs use a reviewed manifest in place of the Lab artifact.
+    #[serde(default)]
+    native_manifest_sha256: BTreeMap<String, String>,
     /// Layouts whose 2D artwork stays native, with the reason.
     native2d: BTreeMap<String, String>,
     /// Packs that are not imported at all, with the reason. A pack that fails
@@ -777,7 +780,15 @@ fn plan_pack(
     )?;
     let object = pack.as_object_mut().context("Invalid pack metadata")?;
     let mut provenance = Map::new();
-    provenance.insert("labCommit".into(), Value::from(lock.commit.as_str()));
+    if let Some(pin) = lock.native_manifest_sha256.get(id) {
+        ensure!(
+            &sha256(&std::fs::read(source.join("manifest.json"))?) == pin,
+            "{id}: native pack manifest differs from the lock"
+        );
+        provenance.insert("manifestSha256".into(), Value::from(pin.as_str()));
+    } else {
+        provenance.insert("labCommit".into(), Value::from(lock.commit.as_str()));
+    }
     if let Some(model) = &manifest.source_model_id {
         provenance.insert("sourceModel".into(), Value::from(model.as_str()));
     }
@@ -828,6 +839,14 @@ pub fn run(repo: &Path, from: Option<&Path>, check: bool) -> anyhow::Result<Repo
     let root = repo.join(ASSETS);
     let lock = read_lock(&root)?;
     let native_layouts = catalog_ids(&root)?;
+    for id in lock.native_manifest_sha256.keys() {
+        ensure!(
+            native_layouts.contains(id)
+                && !lock.excluded.contains_key(id)
+                && (from.is_some() || root.join(id).join(LAB).join("manifest.json").is_file()),
+            "Unknown, excluded or missing native controller pack {id}"
+        );
+    }
     for id in lock.native2d.keys() {
         ensure!(
             native_layouts.contains(id),
@@ -949,7 +968,7 @@ mod tests {
         assert_eq!(sdl_control("joycon_right", "sl"), Ok(Some("right_paddle2")));
         assert!(sdl_control("joycon_grip", "sl").is_err());
         assert!(sdl_control("dualshock4", "share").is_err());
-        assert_eq!(sdl_control("steam_controller", "left_pad"), Ok(None));
+        assert_eq!(sdl_control("steam_deck_compact", "left_pad"), Ok(None));
         assert!(sdl_control("dualsense", "mystery").is_err());
     }
 
@@ -1073,7 +1092,7 @@ mod tests {
 
     #[test]
     fn label_face_buttons_resolve_positionally_with_and_without_artwork() {
-        let lab = r#"{"schemaVersion":1,"layoutId":"wavebird","controls":[
+        let lab = r#"{"schemaVersion":1,"layoutId":"test_pad","controls":[
             {"control":"east","svg":[{"id":"btn-b"}],"nodes":[{"id":"part__b_button"}]},
             {"control":"west","svg":[{"id":"btn-x"}],"nodes":[{"id":"part__x_button"}]}
         ]}"#;
@@ -1082,13 +1101,13 @@ mod tests {
             {"id": "btn-x", "control": "east"}
         ]});
         for mapping in [Some(&artwork), None] {
-            let resolved = resolve_bindings("wavebird", &controls(lab), mapping, true).unwrap();
+            let resolved = resolve_bindings("test_pad", &controls(lab), mapping, true).unwrap();
             assert_eq!(resolved["controls"][0]["control"], "west");
             assert_eq!(resolved["controls"][0]["nodes"][0], "part__b_button");
             assert_eq!(resolved["controls"][1]["control"], "east");
         }
         let error =
-            resolve_bindings("wavebird", &controls(lab), Some(&artwork), false).unwrap_err();
+            resolve_bindings("test_pad", &controls(lab), Some(&artwork), false).unwrap_err();
         assert!(error.to_string().contains("SDL3 defines east"), "{error}");
     }
 
@@ -1193,6 +1212,31 @@ mod tests {
         std::fs::write(pack.join("manifest.json"), manifest(&sha256(b"[]"))).unwrap();
         assert!(verify_pack(&pack, "pad").is_err());
         assert!(verify_pack(&pack, "other").is_err());
+    }
+
+    #[test]
+    fn native_generic_rejects_an_unpinned_replacement() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .join(ASSETS);
+        if !root.join(LOCK).exists() {
+            return;
+        }
+        let mut lock = read_lock(&root).unwrap();
+        let source = root.join("generic").join(LAB);
+        lock.native_manifest_sha256
+            .get_mut("generic")
+            .unwrap()
+            .clear();
+        let error = plan_pack(
+            &root,
+            &lock,
+            &catalog_ids(&root).unwrap(),
+            "generic",
+            &source,
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("manifest differs from the lock"));
     }
 
     #[test]

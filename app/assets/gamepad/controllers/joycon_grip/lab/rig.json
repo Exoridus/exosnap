@@ -2,20 +2,20 @@
   "schemaVersion": 1,
   "id": "joycon_grip",
   "modelId": "JoyconGrip",
-  "sourceModelId": "JoyconGrip",
+  "sourceModelId": "JoyconLeft+JoyconRight+JoyconGrip",
   "rootNode": "controller__joycon_grip",
   "sourceUnits": "native OBJ normalized to 4.05 maximum extent",
   "geometry": {
-    "sourceTriangles": 6898,
-    "glbTriangles": 6898,
-    "sourceVertexReferences": 20694,
-    "uniqueVertices": 4307,
-    "indexSavings": 16387,
-    "originalParts": 25,
-    "glbNodeCount": 77,
-    "glbGeometryMeshes": 22,
-    "glbBytes": 190340,
-    "geometryBytes": 164492
+    "sourceTriangles": 7644,
+    "glbTriangles": 7644,
+    "sourceVertexReferences": 22932,
+    "uniqueVertices": 4995,
+    "indexSavings": 17937,
+    "originalParts": 43,
+    "glbNodeCount": 121,
+    "glbGeometryMeshes": 40,
+    "glbBytes": 228896,
+    "geometryBytes": 184968
   },
   "parts": [
     {
@@ -25,8 +25,8 @@
       "control": null,
       "parent": null,
       "pivot": [
-        0,
-        0,
+        -0.445,
+        0.105,
         0
       ],
       "rotation": [
@@ -37,49 +37,7 @@
       ],
       "sourceIndex": 0,
       "motion": null,
-      "physicalSource": "JoyconGrip"
-    },
-    {
-      "file": "bottom_shell.obj",
-      "node": "part__bottom_shell",
-      "role": "housing",
-      "control": null,
-      "parent": null,
-      "pivot": [
-        0,
-        0,
-        0
-      ],
-      "rotation": [
-        0,
-        0,
-        0,
-        1
-      ],
-      "sourceIndex": 1,
-      "motion": null,
-      "physicalSource": "JoyconGrip"
-    },
-    {
-      "file": "extra.obj",
-      "node": "part__extra",
-      "role": "housing",
-      "control": null,
-      "parent": null,
-      "pivot": [
-        0,
-        0,
-        0
-      ],
-      "rotation": [
-        0,
-        0,
-        0,
-        1
-      ],
-      "sourceIndex": 2,
-      "motion": null,
-      "physicalSource": "JoyconGrip"
+      "physicalSource": "JoyconLeft+JoyconRight+JoyconGrip"
     },
     {
       "file": "left_trigger.obj",
@@ -88,8 +46,8 @@
       "control": "l2",
       "parent": null,
       "pivot": [
-        -0.53,
-        0.02,
+        -0.535,
+        0.03499999999999999,
         -0.59
       ],
       "rotation": [
@@ -98,7 +56,7 @@
         0,
         1
       ],
-      "sourceIndex": 3,
+      "sourceIndex": 2,
       "motion": {
         "kind": "trigger",
         "control": "left_trigger",
@@ -109,18 +67,39 @@
           0
         ]
       },
-      "physicalSource": "JoyconGrip"
+      "physicalSource": "JoyconLeft+JoyconRight+JoyconGrip"
     },
     {
-      "file": "right_trigger.obj",
-      "node": "part__right_trigger",
-      "role": "trigger",
-      "control": "r2",
+      "file": "left_stick.obj",
+      "node": "part__left_stick",
+      "role": "stick-stem",
+      "control": "ls",
+      "parent": "left_ring.obj",
+      "pivot": [
+        0,
+        0,
+        0
+      ],
+      "rotation": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "sourceIndex": 3,
+      "motion": null,
+      "physicalSource": "JoyconLeft+JoyconRight+JoyconGrip"
+    },
+    {
+      "file": "left_ring.obj",
+      "node": "part__left_ring",
+      "role": "stick-pivot",
+      "control": "ls",
       "parent": null,
       "pivot": [
-        0.53,
-        0.02,
-        -0.59
+        -0.51,
+        0.175,
+        -0.343
       ],
       "rotation": [
         0,
@@ -130,26 +109,23 @@
       ],
       "sourceIndex": 4,
       "motion": {
-        "kind": "trigger",
-        "control": "right_trigger",
-        "angleXDegrees": -10.886198107485642,
-        "translation": [
-          0,
-          0,
-          0
-        ]
+        "kind": "stick",
+        "axis": "left_stick",
+        "maxTiltDegrees": 16,
+        "clickTravel": 0.008,
+        "frontSign": 1
       },
-      "physicalSource": "JoyconGrip"
+      "physicalSource": "JoyconLeft+JoyconRight+JoyconGrip"
     },
     {
-      "file": "left_stick.obj",
-      "node": "part__left_stick",
-      "role": "stick-stem",
-      "control": "ls",
-      "parent": "left_ring.obj",
+      "file": "back_button.obj",
+      "node": "part__back_button",
+      "role": "button",
+      "control": "select",
+      "parent": null,
       "pivot": [
-        -0.0005,
-        -0.000006,
+        -0.445,
+        0.105,
         0
       ],
       "rotation": [
@@ -159,218 +135,6 @@
         1
       ],
       "sourceIndex": 5,
-      "motion": null,
-      "physicalSource": "JoyconGrip"
-    },
-    {
-      "file": "right_stick.obj",
-      "node": "part__right_stick",
-      "role": "stick-stem",
-      "control": "rs",
-      "parent": "right_ring.obj",
-      "pivot": [
-        0,
-        0,
-        0
-      ],
-      "rotation": [
-        0,
-        0,
-        0,
-        1
-      ],
-      "sourceIndex": 6,
-      "motion": null,
-      "physicalSource": "JoyconGrip"
-    },
-    {
-      "file": "left_ring.obj",
-      "node": "part__left_ring",
-      "role": "stick-pivot",
-      "control": "ls",
-      "parent": null,
-      "pivot": [
-        -0.512,
-        0.175,
-        -0.34
-      ],
-      "rotation": [
-        0,
-        0,
-        0,
-        1
-      ],
-      "sourceIndex": 7,
-      "motion": {
-        "kind": "stick",
-        "axis": "left_stick",
-        "maxTiltDegrees": 16,
-        "clickTravel": 0.008,
-        "frontSign": 1
-      },
-      "physicalSource": "JoyconGrip"
-    },
-    {
-      "file": "right_ring.obj",
-      "node": "part__right_ring",
-      "role": "stick-pivot",
-      "control": "rs",
-      "parent": null,
-      "pivot": [
-        0.512,
-        0.175,
-        0.065
-      ],
-      "rotation": [
-        0,
-        0,
-        0,
-        1
-      ],
-      "sourceIndex": 8,
-      "motion": {
-        "kind": "stick",
-        "axis": "right_stick",
-        "maxTiltDegrees": 16,
-        "clickTravel": 0.008,
-        "frontSign": 1
-      },
-      "physicalSource": "JoyconGrip"
-    },
-    {
-      "file": "a_button.obj",
-      "node": "part__a_button",
-      "role": "button",
-      "control": "b2",
-      "parent": null,
-      "pivot": [
-        0,
-        0,
-        0
-      ],
-      "rotation": [
-        0,
-        0,
-        0,
-        1
-      ],
-      "sourceIndex": 9,
-      "motion": {
-        "kind": "press",
-        "control": "east",
-        "translation": [
-          0,
-          -0.008,
-          0
-        ]
-      },
-      "physicalSource": "JoyconGrip"
-    },
-    {
-      "file": "b_button.obj",
-      "node": "part__b_button",
-      "role": "button",
-      "control": "b1",
-      "parent": null,
-      "pivot": [
-        0,
-        0,
-        0
-      ],
-      "rotation": [
-        0,
-        0,
-        0,
-        1
-      ],
-      "sourceIndex": 10,
-      "motion": {
-        "kind": "press",
-        "control": "south",
-        "translation": [
-          0,
-          -0.008,
-          0
-        ]
-      },
-      "physicalSource": "JoyconGrip"
-    },
-    {
-      "file": "x_button.obj",
-      "node": "part__x_button",
-      "role": "button",
-      "control": "b4",
-      "parent": null,
-      "pivot": [
-        0,
-        0,
-        0
-      ],
-      "rotation": [
-        0,
-        0,
-        0,
-        1
-      ],
-      "sourceIndex": 11,
-      "motion": {
-        "kind": "press",
-        "control": "north",
-        "translation": [
-          0,
-          -0.008,
-          0
-        ]
-      },
-      "physicalSource": "JoyconGrip"
-    },
-    {
-      "file": "y_button.obj",
-      "node": "part__y_button",
-      "role": "button",
-      "control": "b3",
-      "parent": null,
-      "pivot": [
-        0,
-        0,
-        0
-      ],
-      "rotation": [
-        0,
-        0,
-        0,
-        1
-      ],
-      "sourceIndex": 12,
-      "motion": {
-        "kind": "press",
-        "control": "west",
-        "translation": [
-          0,
-          -0.008,
-          0
-        ]
-      },
-      "physicalSource": "JoyconGrip"
-    },
-    {
-      "file": "back_button.obj",
-      "node": "part__back_button",
-      "role": "button",
-      "control": "select",
-      "parent": null,
-      "pivot": [
-        0,
-        0,
-        0
-      ],
-      "rotation": [
-        0,
-        0,
-        0,
-        1
-      ],
-      "sourceIndex": 13,
       "motion": {
         "kind": "press",
         "control": "back",
@@ -380,65 +144,7 @@
           0
         ]
       },
-      "physicalSource": "JoyconGrip"
-    },
-    {
-      "file": "guide_button.obj",
-      "node": "part__guide_button",
-      "role": "button",
-      "control": "home",
-      "parent": null,
-      "pivot": [
-        0,
-        0,
-        0
-      ],
-      "rotation": [
-        0,
-        0,
-        0,
-        1
-      ],
-      "sourceIndex": 14,
-      "motion": {
-        "kind": "press",
-        "control": "home",
-        "translation": [
-          0,
-          -0.008,
-          0
-        ]
-      },
-      "physicalSource": "JoyconGrip"
-    },
-    {
-      "file": "start_button.obj",
-      "node": "part__start_button",
-      "role": "button",
-      "control": "start",
-      "parent": null,
-      "pivot": [
-        0,
-        0,
-        0
-      ],
-      "rotation": [
-        0,
-        0,
-        0,
-        1
-      ],
-      "sourceIndex": 15,
-      "motion": {
-        "kind": "press",
-        "control": "start",
-        "translation": [
-          0,
-          -0.003,
-          0
-        ]
-      },
-      "physicalSource": "JoyconGrip"
+      "physicalSource": "JoyconLeft+JoyconRight+JoyconGrip"
     },
     {
       "file": "left_cap.obj",
@@ -457,16 +163,241 @@
         0,
         1
       ],
-      "sourceIndex": 16,
+      "sourceIndex": 6,
       "motion": null,
-      "physicalSource": "JoyconGrip"
+      "physicalSource": "JoyconLeft+JoyconRight+JoyconGrip"
     },
     {
-      "file": "right_cap.obj",
-      "node": "part__right_cap",
-      "role": "stick-cap",
+      "file": "left_bumper.obj",
+      "node": "part__left_bumper",
+      "role": "button",
+      "control": "l1",
+      "parent": null,
+      "pivot": [
+        -0.545,
+        0.20500000000000002,
+        -0.7
+      ],
+      "rotation": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "sourceIndex": 7,
+      "motion": {
+        "kind": "press",
+        "control": "left_shoulder",
+        "translation": [
+          0,
+          -0.008,
+          0.003
+        ]
+      },
+      "physicalSource": "JoyconLeft+JoyconRight+JoyconGrip"
+    },
+    {
+      "file": "dpad_up.obj",
+      "node": "part__dpad_up",
+      "role": "button",
+      "control": "up",
+      "parent": null,
+      "pivot": [
+        -0.445,
+        0.105,
+        0
+      ],
+      "rotation": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "sourceIndex": 8,
+      "motion": {
+        "kind": "press",
+        "control": "dpad_up",
+        "translation": [
+          0,
+          -0.008,
+          0
+        ]
+      },
+      "physicalSource": "JoyconLeft+JoyconRight+JoyconGrip"
+    },
+    {
+      "file": "dpad_down.obj",
+      "node": "part__dpad_down",
+      "role": "button",
+      "control": "down",
+      "parent": null,
+      "pivot": [
+        -0.445,
+        0.105,
+        0
+      ],
+      "rotation": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "sourceIndex": 9,
+      "motion": {
+        "kind": "press",
+        "control": "dpad_down",
+        "translation": [
+          0,
+          -0.008,
+          0
+        ]
+      },
+      "physicalSource": "JoyconLeft+JoyconRight+JoyconGrip"
+    },
+    {
+      "file": "dpad_left.obj",
+      "node": "part__dpad_left",
+      "role": "button",
+      "control": "left",
+      "parent": null,
+      "pivot": [
+        -0.445,
+        0.105,
+        0
+      ],
+      "rotation": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "sourceIndex": 10,
+      "motion": {
+        "kind": "press",
+        "control": "dpad_left",
+        "translation": [
+          0,
+          -0.008,
+          0
+        ]
+      },
+      "physicalSource": "JoyconLeft+JoyconRight+JoyconGrip"
+    },
+    {
+      "file": "dpad_right.obj",
+      "node": "part__dpad_right",
+      "role": "button",
+      "control": "right",
+      "parent": null,
+      "pivot": [
+        -0.445,
+        0.105,
+        0
+      ],
+      "rotation": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "sourceIndex": 11,
+      "motion": {
+        "kind": "press",
+        "control": "dpad_right",
+        "translation": [
+          0,
+          -0.008,
+          0
+        ]
+      },
+      "physicalSource": "JoyconLeft+JoyconRight+JoyconGrip"
+    },
+    {
+      "file": "misc.obj",
+      "node": "part__misc",
+      "role": "button",
+      "control": "share",
+      "parent": null,
+      "pivot": [
+        -0.445,
+        0.105,
+        0
+      ],
+      "rotation": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "sourceIndex": 12,
+      "motion": {
+        "kind": "press",
+        "control": "share",
+        "translation": [
+          0,
+          -0.003,
+          0
+        ]
+      },
+      "physicalSource": "JoyconLeft+JoyconRight+JoyconGrip"
+    },
+    {
+      "file": "right_top_shell.obj",
+      "node": "part__right_top_shell",
+      "role": "housing",
+      "control": null,
+      "parent": null,
+      "pivot": [
+        0.46,
+        0.105,
+        0
+      ],
+      "rotation": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "sourceIndex": 15,
+      "motion": null,
+      "physicalSource": "JoyconLeft+JoyconRight+JoyconGrip"
+    },
+    {
+      "file": "right_trigger.obj",
+      "node": "part__right_trigger",
+      "role": "trigger",
+      "control": "r2",
+      "parent": null,
+      "pivot": [
+        0.53,
+        0.03499999999999999,
+        -0.59
+      ],
+      "rotation": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "sourceIndex": 17,
+      "motion": {
+        "kind": "trigger",
+        "control": "right_trigger",
+        "angleXDegrees": -10.886198107485642,
+        "translation": [
+          0,
+          0,
+          0
+        ]
+      },
+      "physicalSource": "JoyconLeft+JoyconRight+JoyconGrip"
+    },
+    {
+      "file": "right_stick.obj",
+      "node": "part__right_stick",
+      "role": "stick-stem",
       "control": "rs",
-      "parent": "right_stick.obj",
+      "parent": "right_ring.obj",
       "pivot": [
         0,
         0,
@@ -478,20 +409,20 @@
         0,
         1
       ],
-      "sourceIndex": 17,
+      "sourceIndex": 18,
       "motion": null,
-      "physicalSource": "JoyconGrip"
+      "physicalSource": "JoyconLeft+JoyconRight+JoyconGrip"
     },
     {
-      "file": "left_bumper.obj",
-      "node": "part__left_bumper",
-      "role": "button",
-      "control": "l1",
+      "file": "right_ring.obj",
+      "node": "part__right_ring",
+      "role": "stick-pivot",
+      "control": "rs",
       "parent": null,
       "pivot": [
-        -0.56,
-        0.12,
-        -0.64
+        0.505,
+        0.175,
+        0.055
       ],
       "rotation": [
         0,
@@ -499,17 +430,210 @@
         0,
         1
       ],
-      "sourceIndex": 18,
+      "sourceIndex": 19,
+      "motion": {
+        "kind": "stick",
+        "axis": "right_stick",
+        "maxTiltDegrees": 16,
+        "clickTravel": 0.008,
+        "frontSign": 1
+      },
+      "physicalSource": "JoyconLeft+JoyconRight+JoyconGrip"
+    },
+    {
+      "file": "a_button.obj",
+      "node": "part__a_button",
+      "role": "button",
+      "control": "b2",
+      "parent": null,
+      "pivot": [
+        0.46,
+        0.105,
+        0
+      ],
+      "rotation": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "sourceIndex": 20,
       "motion": {
         "kind": "press",
-        "control": "left_shoulder",
+        "control": "east",
         "translation": [
           0,
           -0.008,
-          0.003
+          0
         ]
       },
-      "physicalSource": "JoyconGrip"
+      "physicalSource": "JoyconLeft+JoyconRight+JoyconGrip"
+    },
+    {
+      "file": "b_button.obj",
+      "node": "part__b_button",
+      "role": "button",
+      "control": "b1",
+      "parent": null,
+      "pivot": [
+        0.46,
+        0.105,
+        0
+      ],
+      "rotation": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "sourceIndex": 21,
+      "motion": {
+        "kind": "press",
+        "control": "south",
+        "translation": [
+          0,
+          -0.008,
+          0
+        ]
+      },
+      "physicalSource": "JoyconLeft+JoyconRight+JoyconGrip"
+    },
+    {
+      "file": "x_button.obj",
+      "node": "part__x_button",
+      "role": "button",
+      "control": "b4",
+      "parent": null,
+      "pivot": [
+        0.46,
+        0.105,
+        0
+      ],
+      "rotation": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "sourceIndex": 22,
+      "motion": {
+        "kind": "press",
+        "control": "north",
+        "translation": [
+          0,
+          -0.008,
+          0
+        ]
+      },
+      "physicalSource": "JoyconLeft+JoyconRight+JoyconGrip"
+    },
+    {
+      "file": "y_button.obj",
+      "node": "part__y_button",
+      "role": "button",
+      "control": "b3",
+      "parent": null,
+      "pivot": [
+        0.46,
+        0.105,
+        0
+      ],
+      "rotation": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "sourceIndex": 23,
+      "motion": {
+        "kind": "press",
+        "control": "west",
+        "translation": [
+          0,
+          -0.008,
+          0
+        ]
+      },
+      "physicalSource": "JoyconLeft+JoyconRight+JoyconGrip"
+    },
+    {
+      "file": "guide_button.obj",
+      "node": "part__guide_button",
+      "role": "button",
+      "control": "home",
+      "parent": null,
+      "pivot": [
+        0.46,
+        0.105,
+        0
+      ],
+      "rotation": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "sourceIndex": 24,
+      "motion": {
+        "kind": "press",
+        "control": "home",
+        "translation": [
+          0,
+          -0.006,
+          0
+        ]
+      },
+      "physicalSource": "JoyconLeft+JoyconRight+JoyconGrip"
+    },
+    {
+      "file": "start_button.obj",
+      "node": "part__start_button",
+      "role": "button",
+      "control": "start",
+      "parent": null,
+      "pivot": [
+        0.46,
+        0.105,
+        0
+      ],
+      "rotation": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "sourceIndex": 25,
+      "motion": {
+        "kind": "press",
+        "control": "start",
+        "translation": [
+          0,
+          -0.003,
+          0
+        ]
+      },
+      "physicalSource": "JoyconLeft+JoyconRight+JoyconGrip"
+    },
+    {
+      "file": "right_cap.obj",
+      "node": "part__right_cap",
+      "role": "stick-cap",
+      "control": "rs",
+      "parent": "right_ring.obj",
+      "pivot": [
+        0,
+        0,
+        0
+      ],
+      "rotation": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "sourceIndex": 26,
+      "motion": null,
+      "physicalSource": "JoyconLeft+JoyconRight+JoyconGrip"
     },
     {
       "file": "right_bumper.obj",
@@ -528,7 +652,7 @@
         0,
         1
       ],
-      "sourceIndex": 19,
+      "sourceIndex": 27,
       "motion": {
         "kind": "press",
         "control": "right_shoulder",
@@ -538,13 +662,13 @@
           0.003
         ]
       },
-      "physicalSource": "JoyconGrip"
+      "physicalSource": "JoyconLeft+JoyconRight+JoyconGrip"
     },
     {
-      "file": "dpad_up.obj",
-      "node": "part__dpad_up",
-      "role": "button",
-      "control": "up",
+      "file": "extra.obj",
+      "node": "part__extra",
+      "role": "housing",
+      "control": null,
       "parent": null,
       "pivot": [
         0,
@@ -557,23 +681,15 @@
         0,
         1
       ],
-      "sourceIndex": 20,
-      "motion": {
-        "kind": "press",
-        "control": "dpad_up",
-        "translation": [
-          0,
-          -0.008,
-          0
-        ]
-      },
-      "physicalSource": "JoyconGrip"
+      "sourceIndex": 30,
+      "motion": null,
+      "physicalSource": "JoyconLeft+JoyconRight+JoyconGrip"
     },
     {
-      "file": "dpad_down.obj",
-      "node": "part__dpad_down",
-      "role": "button",
-      "control": "down",
+      "file": "lamp_l1.obj",
+      "node": "part__lamp_l1",
+      "role": "decoration",
+      "control": null,
       "parent": null,
       "pivot": [
         0,
@@ -586,23 +702,16 @@
         0,
         1
       ],
-      "sourceIndex": 21,
-      "motion": {
-        "kind": "press",
-        "control": "dpad_down",
-        "translation": [
-          0,
-          -0.008,
-          0
-        ]
-      },
-      "physicalSource": "JoyconGrip"
+      "sourceIndex": 31,
+      "motion": null,
+      "playerLight": 1,
+      "physicalSource": "ExoSnap"
     },
     {
-      "file": "dpad_left.obj",
-      "node": "part__dpad_left",
-      "role": "button",
-      "control": "left",
+      "file": "lamp_l2.obj",
+      "node": "part__lamp_l2",
+      "role": "decoration",
+      "control": null,
       "parent": null,
       "pivot": [
         0,
@@ -615,23 +724,16 @@
         0,
         1
       ],
-      "sourceIndex": 22,
-      "motion": {
-        "kind": "press",
-        "control": "dpad_left",
-        "translation": [
-          0,
-          -0.008,
-          0
-        ]
-      },
-      "physicalSource": "JoyconGrip"
+      "sourceIndex": 32,
+      "motion": null,
+      "playerLight": 2,
+      "physicalSource": "ExoSnap"
     },
     {
-      "file": "dpad_right.obj",
-      "node": "part__dpad_right",
-      "role": "button",
-      "control": "right",
+      "file": "lamp_l3.obj",
+      "node": "part__lamp_l3",
+      "role": "decoration",
+      "control": null,
       "parent": null,
       "pivot": [
         0,
@@ -644,23 +746,16 @@
         0,
         1
       ],
-      "sourceIndex": 23,
-      "motion": {
-        "kind": "press",
-        "control": "dpad_right",
-        "translation": [
-          0,
-          -0.008,
-          0
-        ]
-      },
-      "physicalSource": "JoyconGrip"
+      "sourceIndex": 33,
+      "motion": null,
+      "playerLight": 3,
+      "physicalSource": "ExoSnap"
     },
     {
-      "file": "misc.obj",
-      "node": "part__misc",
-      "role": "button",
-      "control": "share",
+      "file": "lamp_l4.obj",
+      "node": "part__lamp_l4",
+      "role": "decoration",
+      "control": null,
       "parent": null,
       "pivot": [
         0,
@@ -673,17 +768,298 @@
         0,
         1
       ],
-      "sourceIndex": 24,
-      "motion": {
-        "kind": "press",
-        "control": "share",
-        "translation": [
-          0,
-          -0.008,
-          0
-        ]
-      },
-      "physicalSource": "JoyconGrip"
+      "sourceIndex": 34,
+      "motion": null,
+      "playerLight": 4,
+      "physicalSource": "ExoSnap"
+    },
+    {
+      "file": "lamp_r1.obj",
+      "node": "part__lamp_r1",
+      "role": "decoration",
+      "control": null,
+      "parent": null,
+      "pivot": [
+        0,
+        0,
+        0
+      ],
+      "rotation": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "sourceIndex": 35,
+      "motion": null,
+      "playerLight": 1,
+      "physicalSource": "ExoSnap"
+    },
+    {
+      "file": "lamp_r2.obj",
+      "node": "part__lamp_r2",
+      "role": "decoration",
+      "control": null,
+      "parent": null,
+      "pivot": [
+        0,
+        0,
+        0
+      ],
+      "rotation": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "sourceIndex": 36,
+      "motion": null,
+      "playerLight": 2,
+      "physicalSource": "ExoSnap"
+    },
+    {
+      "file": "lamp_r3.obj",
+      "node": "part__lamp_r3",
+      "role": "decoration",
+      "control": null,
+      "parent": null,
+      "pivot": [
+        0,
+        0,
+        0
+      ],
+      "rotation": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "sourceIndex": 37,
+      "motion": null,
+      "playerLight": 3,
+      "physicalSource": "ExoSnap"
+    },
+    {
+      "file": "lamp_r4.obj",
+      "node": "part__lamp_r4",
+      "role": "decoration",
+      "control": null,
+      "parent": null,
+      "pivot": [
+        0,
+        0,
+        0
+      ],
+      "rotation": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "sourceIndex": 38,
+      "motion": null,
+      "playerLight": 4,
+      "physicalSource": "ExoSnap"
+    },
+    {
+      "file": "dpad_up_legend.obj",
+      "node": "part__dpad_up_legend",
+      "role": "decoration",
+      "control": null,
+      "parent": "dpad_up.obj",
+      "pivot": [
+        0,
+        0,
+        0
+      ],
+      "rotation": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "motion": null,
+      "physicalSource": "ExoSnap"
+    },
+    {
+      "file": "dpad_down_legend.obj",
+      "node": "part__dpad_down_legend",
+      "role": "decoration",
+      "control": null,
+      "parent": "dpad_down.obj",
+      "pivot": [
+        0,
+        0,
+        0
+      ],
+      "rotation": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "motion": null,
+      "physicalSource": "ExoSnap"
+    },
+    {
+      "file": "dpad_left_legend.obj",
+      "node": "part__dpad_left_legend",
+      "role": "decoration",
+      "control": null,
+      "parent": "dpad_left.obj",
+      "pivot": [
+        0,
+        0,
+        0
+      ],
+      "rotation": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "motion": null,
+      "physicalSource": "ExoSnap"
+    },
+    {
+      "file": "dpad_right_legend.obj",
+      "node": "part__dpad_right_legend",
+      "role": "decoration",
+      "control": null,
+      "parent": "dpad_right.obj",
+      "pivot": [
+        0,
+        0,
+        0
+      ],
+      "rotation": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "motion": null,
+      "physicalSource": "ExoSnap"
+    },
+    {
+      "file": "misc_legend.obj",
+      "node": "part__misc_legend",
+      "role": "decoration",
+      "control": null,
+      "parent": "misc.obj",
+      "pivot": [
+        0,
+        0,
+        0
+      ],
+      "rotation": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "motion": null,
+      "physicalSource": "ExoSnap"
+    },
+    {
+      "file": "a_legend.obj",
+      "node": "part__a_legend",
+      "role": "decoration",
+      "control": null,
+      "parent": "a_button.obj",
+      "pivot": [
+        0,
+        0,
+        0
+      ],
+      "rotation": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "motion": null,
+      "physicalSource": "ExoSnap"
+    },
+    {
+      "file": "b_legend.obj",
+      "node": "part__b_legend",
+      "role": "decoration",
+      "control": null,
+      "parent": "b_button.obj",
+      "pivot": [
+        0,
+        0,
+        0
+      ],
+      "rotation": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "motion": null,
+      "physicalSource": "ExoSnap"
+    },
+    {
+      "file": "x_legend.obj",
+      "node": "part__x_legend",
+      "role": "decoration",
+      "control": null,
+      "parent": "x_button.obj",
+      "pivot": [
+        0,
+        0,
+        0
+      ],
+      "rotation": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "motion": null,
+      "physicalSource": "ExoSnap"
+    },
+    {
+      "file": "y_legend.obj",
+      "node": "part__y_legend",
+      "role": "decoration",
+      "control": null,
+      "parent": "y_button.obj",
+      "pivot": [
+        0,
+        0,
+        0
+      ],
+      "rotation": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "motion": null,
+      "physicalSource": "ExoSnap"
+    },
+    {
+      "file": "guide_legend.obj",
+      "node": "part__guide_legend",
+      "role": "decoration",
+      "control": null,
+      "parent": "guide_button.obj",
+      "pivot": [
+        0,
+        0,
+        0
+      ],
+      "rotation": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "motion": null,
+      "physicalSource": "ExoSnap"
     }
   ],
   "controls": [
@@ -1130,8 +1506,8 @@
   ],
   "motionPolicy": "Source pivots and original mechanics; analog control amounts 0..1; sticks X/Y -1..1",
   "materials": {
-    "sourceColors": true,
-    "markings": "external source SVG mask / Qt CustomMaterial",
+    "sourceColors": false,
+    "markings": "geometry parented to movable controls",
     "ghost": "runtime material shader, not baked into GLB"
   },
   "nativeQtValidated": false

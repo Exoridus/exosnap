@@ -55,6 +55,15 @@ TestCase {
         }
     }
 
+    function test_home_and_end_only_consume_keys_that_move() {
+        const view = createTemporaryObject(viewComponent, testCase);
+        verify(!view.scrollByKey(Qt.Key_Home));
+        verify(view.scrollByKey(Qt.Key_End));
+        verify(!view.scrollByKey(Qt.Key_End));
+        verify(view.scrollByKey(Qt.Key_Home));
+        verify(view.scrollToHome(), "automation still reports arrival at the requested edge");
+    }
+
     function test_wrapped_flickable_stops_at_bounds() {
         const vertical = createTemporaryObject(viewComponent, testCase);
         const horizontal = createTemporaryObject(horizontalViewComponent, testCase);

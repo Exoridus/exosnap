@@ -96,6 +96,43 @@ TestCase {
         verify(!host.field.capturing);
     }
 
+    function test_hiding_the_page_cancels_capture() {
+        const host = createTemporaryObject(fieldComponent, testCase);
+        let cancellations = 0;
+        host.field.captureCancelled.connect(() => ++cancellations);
+        host.field.forceActiveFocus();
+        keyPress(Qt.Key_Control, Qt.ControlModifier);
+        host.visible = false;
+        keyRelease(Qt.Key_Control);
+        compare(cancellations, 1);
+        verify(!host.field.capturing);
+        compare(host.field.heldModifiers, 0);
+        host.visible = true;
+        compare(host.captureStarts, 1);
+        verify(!host.field.capturing);
+    }
+
+    function test_rebinding_an_empty_field_keeps_the_clear_action_reachable() {
+        const host = createTemporaryObject(fieldComponent, testCase);
+        host.field.keys = [];
+        host.field.captured.connect(() => { host.field.keys = ["Ctrl", "K"]; });
+        host.field.forceActiveFocus();
+        keyClick(Qt.Key_K, Qt.ControlModifier);
+        verify(host.field.clearButton.activeFocus);
+        host.field.cleared.connect(() => { host.field.keys = []; });
+        keyClick(Qt.Key_Space);
+        verify(host.field.capturing);
+        verify(!host.field.clearButton.visible);
+    }
+
+    function test_clear_button_does_not_capture_another_combination() {
+        const host = createTemporaryObject(fieldComponent, testCase);
+        host.field.clearButton.forceActiveFocus();
+        keyClick(Qt.Key_K, Qt.ControlModifier);
+        compare(host.lastCapture, null);
+        verify(host.field.clearButton.activeFocus);
+    }
+
     function test_typed_text_never_lands_and_keypad_is_not_a_modifier() {
         let host = createTemporaryObject(fieldComponent, testCase);
         verify(host);

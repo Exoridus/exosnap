@@ -81,7 +81,6 @@ foreach(controller IN ITEMS
     joycon_right
     joycon_left_horizontal
     joycon_right_horizontal
-    steam_controller
     steam_deck_full
     steam_deck_compact
     steam_controller_2026
@@ -1681,6 +1680,7 @@ qt_add_qml_module(record_source_picker_qml_tests
         ExoSearchField.qml
         ExoSegmentedControl.qml
         ExoTheme.qml
+        GamepadOverlayControls.qml
         RecordActionButton.qml
         RecordSourcePicker.qml
         RecordSourceToggle.qml

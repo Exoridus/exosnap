@@ -89,10 +89,14 @@ QJsonObject BuildCapabilityJson(const BundleCapability& c) {
     gpu[QStringLiteral("adapter_name")] = c.gpu_adapter_name;
     gpu[QStringLiteral("nvenc_dll_present")] = c.nvenc_dll_present;
     gpu[QStringLiteral("nvenc_api_version")] = c.nvenc_api_version;
-    gpu[QStringLiteral("nvenc_av1")] = c.nvenc_av1;
-    gpu[QStringLiteral("nvenc_hevc")] = c.nvenc_hevc;
-    gpu[QStringLiteral("nvenc_h264")] = c.nvenc_h264;
-    gpu[QStringLiteral("nvenc_444")] = c.nvenc_444;
+    gpu[QStringLiteral("nvenc_codec_probed")] = c.nvenc_codec_probed;
+    const auto codec = [&c](bool supported) {
+        return c.nvenc_codec_probed ? QJsonValue(supported) : QJsonValue(QJsonValue::Null);
+    };
+    gpu[QStringLiteral("nvenc_av1")] = codec(c.nvenc_av1);
+    gpu[QStringLiteral("nvenc_hevc")] = codec(c.nvenc_hevc);
+    gpu[QStringLiteral("nvenc_h264")] = codec(c.nvenc_h264);
+    gpu[QStringLiteral("nvenc_444")] = codec(c.nvenc_444);
 
     QJsonObject os;
     os[QStringLiteral("version")] = c.os_version_string;

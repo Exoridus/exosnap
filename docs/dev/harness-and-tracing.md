@@ -132,6 +132,11 @@ cargo exo-dev screenshot sweep --set controller3d --exe build/windows-x64-ninja-
 ```
 
 Pilot fixtures require `--exe`; they are excluded from the main application's `all` screenshot set.
+
+The pilot accepts `--controller-pack <layout-id>` for any catalog layout, including `steam_deck_full`. The two Deck views use the same physical assembly. The saved `steam_controller_2026` ID uses the Generic fallback. With `--visual-test <png>`, add `--controller-control south` to activate just one canonical control. Use `EXOSNAP_VISUAL_CONTROLLER3D=normal-half` for a half-axis sample or `normal-rear` / `ghost-rear` with `--controller-control left_paddle1` for a rear view. The isolated control replaces the fixture's input. Omit it for an unmodified fixture. The native render probe accepts the same pack selector for the render target and shared texture checks. Its separate production provider check always uses the qualified DualSense.
+
+Deck travel limits are authored estimates. The two trackpads have no canonical button binding. The fixture can exercise paddle and Quick Access bindings independently of device support. These remain unqualified in the native 2D layout, and this pack does not qualify a physical device for 3D recording.
+
 They cover neutral, half/full presses, cardinal/diagonal sticks, clicks, disconnected/unsupported input,
 side views, Create/Options close-ups and Ghost on a patterned background. Captures use native D3D11
 with WARP by default. Override `QSG_RHI_PREFER_SOFTWARE_RENDERER=0` for the hardware adapter and retain
@@ -150,11 +155,7 @@ Thirty-second runs also require the requested frame census; stable frames at a l
 are not a passing hold test. Read both `stable` and `cadence_met`. The synchronous readback is a test
 cost and does not establish recording-compositor throughput. Run timing checks serially.
 
-The normal/ghost depth tests alternate a magenta probe entirely behind the shell and require identical
-images. They then hide the shell and require the probe to become visible. This establishes the tested
-occlusion path, not rear-hint exclusion, arbitrary translucent layering or final model acceptance.
-The shell is a deliberately simple procedural approximation. Hardware input, physical button mechanics,
-rear hints, outlines, Xbox geometry, HDR and recording integration require separate qualification.
+The depth tests toggle a magenta marker behind the housing in Normal and behind the opaque left stick in Ghost. The images must match exactly. Moving the marker toward the camera on the same ray must then change the image. The Steam Deck native probe also checks each rear button separately from the front. Normal must hide the press and Ghost must reveal it through the housing with reduced opacity. These fixtures use simulated readings and do not qualify physical hardware.
 
 ### Push first, evidence second
 

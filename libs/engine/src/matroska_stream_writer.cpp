@@ -196,14 +196,18 @@ class DurableFileIo final : public libebml::IOCallback {
         // Fseek64 (_fseeki64), not std::fseek: fseek's offset is a 32-bit `long`
         // on Windows and silently truncates an offset >= 2 GiB instead of
         // failing loudly. A long recording routinely crosses that boundary.
-        if (Fseek64(m_file, offset, static_cast<int>(mode)) != 0) {
+        // UCRT can report a successful seek after its implicit buffer flush failed.
+        if (Fseek64(m_file, offset, static_cast<int>(mode)) != 0 || std::ferror(m_file) != 0) {
+            m_timings.write_failed = true;
             throw std::runtime_error("Failed to seek matroska output file");
         }
     }
 
     size_t write(const void* buffer, size_t size) override {
-        if (Fails(OutputIoOperation::PayloadWrite) || (m_phase != OutputIoOperation::PayloadWrite && Fails(m_phase)))
+        if (Fails(OutputIoOperation::PayloadWrite) || (m_phase != OutputIoOperation::PayloadWrite && Fails(m_phase))) {
+            m_timings.write_failed = true;
             throw std::runtime_error("Injected output write failure");
+        }
         constexpr size_t kThrottledWriteChunk = 4ULL * 1024 * 1024;
         const size_t limit = m_before_write ? kThrottledWriteChunk : size;
         const auto* bytes = static_cast<const uint8_t*>(buffer);
@@ -218,6 +222,10 @@ class DurableFileIo final : public libebml::IOCallback {
             m_timings.write_ms += ElapsedMs(start);
             if (m_after_write)
                 m_after_write(m_phase, written);
+            if (written != chunk) {
+                m_timings.write_failed = true;
+                throw std::runtime_error("Short write to matroska output file");
+            }
             if (m_capture_header) {
                 try {
                     const uint64_t end = getFilePointer();
@@ -231,8 +239,6 @@ class DurableFileIo final : public libebml::IOCallback {
                 }
             }
             total_written += written;
-            if (written != chunk)
-                break;
         } while (total_written < size);
         return total_written;
     }
@@ -256,6 +262,7 @@ class DurableFileIo final : public libebml::IOCallback {
         m_file = nullptr;
         const int result = std::fclose(file);
         if (result != 0 || Fails(OutputIoOperation::Close)) {
+            m_timings.write_failed = true;
             throw std::runtime_error("Can't close matroska output file");
         }
     }
@@ -285,6 +292,7 @@ class DurableFileIo final : public libebml::IOCallback {
         const int result = std::fflush(m_file);
         m_timings.crt_flush_ms += ElapsedMs(start);
         if (result != 0 || Fails(OutputIoOperation::CrtFlush)) {
+            m_timings.write_failed = true;
             if (out_reason != nullptr)
                 *out_reason = std::string("fflush failed: ") + std::strerror(errno);
             return FlushResult::StreamFailure;

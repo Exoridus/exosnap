@@ -215,6 +215,11 @@ int runIsolatedQualification(QuickApplication& application, const AutoEditOption
     const auto initial = processSample();
     ExoEditPlayerItem mailbox;
     qint64 observed_time = -1;
+    const auto attach_mailbox = [&]() {
+        // Showing the resident QML player replaces the adapter's single frame sink.
+        mailbox.setPlayerAdapter(nullptr);
+        mailbox.setPlayerAdapter(player);
+    };
     const auto observe = [&]() {
         const auto pending = mailbox.takePendingFrame();
         const bool decoded =
@@ -326,9 +331,7 @@ int runIsolatedQualification(QuickApplication& application, const AutoEditOption
         const bool visible =
             waitFor("the resident editor", 10000, 5, [shell]() { return shell->editSurfaceVisible(); });
         log.record(QStringLiteral("cycle.%1.editPage").arg(cycle), visible, QString());
-        // Attach after the resident QML surface, so it cannot replace this observer.
-        mailbox.setPlayerAdapter(nullptr);
-        mailbox.setPlayerAdapter(player);
+        attach_mailbox();
         const qint64 duration = session->workspace().duration();
         if (options.export_enabled && duration < 6000000) {
             log.record(QStringLiteral("cleanup.input"), false,
@@ -395,6 +398,7 @@ int runIsolatedQualification(QuickApplication& application, const AutoEditOption
                        session->workspace().clips() == clips_before,
                    QStringLiteral("Record/Edit preserves edits and leaves playback paused"));
         if (cycle == 4) {
+            attach_mailbox();
             const qint64 comparison_target = duration / 20;
             auto before_splits = compare_seek(QStringLiteral("noCuts"), comparison_target, performance_snapshot());
             const auto initial_count = session->workspace().clips().size();
@@ -460,14 +464,15 @@ int runIsolatedQualification(QuickApplication& application, const AutoEditOption
             QElapsedTimer clock;
             clock.start();
             const auto copy_before = player->workspaceCopyTimeNs();
-            session->nudgeSelected(1);
+            session->executeTimelineAction(QStringLiteral("nudge-next"));
             const double elapsed = static_cast<double>(clock.nsecsElapsed()) / 1000000.0;
             const auto command_performance = session->commandPerformance();
             const auto copy_ns = player->workspaceCopyTimeNs() - copy_before;
             const bool committed = session->workspace().revision() != old_revision;
-            if (committed)
+            if (committed) {
                 commit_latencies.push_back(elapsed);
-            session->undo();
+                session->undo();
+            }
             edits_ok = committed && session->workspace().clips() == checkpoint && edits_ok;
             edit_samples.append(
                 QJsonObject{{QStringLiteral("cycle"), cycle},
@@ -481,6 +486,8 @@ int runIsolatedQualification(QuickApplication& application, const AutoEditOption
                    QStringLiteral("16 nudge/undo round trips"));
         if (cycle == 0 && options.export_enabled && duration >= 6000000) {
             const auto original = session->workspace().snapshot();
+            const auto trim_start = original->output_fps.nearestFrame(1000000).value_or(1000000);
+            const auto cut = original->output_fps.nearestFrame(2000000).value_or(2000000);
             const auto selected = session->workspace().clips().front().id;
             session->trimClip(selected, 1000, 5000);
             bool cleaned = session->workspaceError().isEmpty();
@@ -491,27 +498,30 @@ int runIsolatedQualification(QuickApplication& application, const AutoEditOption
             session->splitSelected();
             const auto split = session->workspace().clips();
             const auto suffix =
-                std::find_if(split.begin(), split.end(), [](const auto& clip) { return clip.start == 2000000; });
+                std::find_if(split.begin(), split.end(), [cut](const auto& clip) { return clip.start == cut; });
             cleaned = cleaned && session->workspaceError().isEmpty() && suffix != split.end();
             if (cleaned) {
                 session->selectClip(suffix->id);
                 session->deleteSelected(false);
                 const auto removed = session->workspace().clips();
                 cleaned = cleaned && removed.size() == original->clips.size() &&
-                          std::all_of(removed.begin(), removed.end(),
-                                      [asset = original->clips.front().asset](const auto& clip) {
-                                          return clip.asset == asset && clip.start == 0 && clip.source_in == 1000000 &&
-                                                 clip.source_out == 3000000;
-                                      });
+                          std::all_of(original->clips.begin(), original->clips.end(), [&](const auto& before) {
+                              const auto* clip = session->workspace().clip(before.id);
+                              return clip && clip->asset == before.asset && clip->start == before.start &&
+                                     clip->source_in == before.source_in + trim_start && clip->end() == cut;
+                          });
                 session->undo();
                 cleaned = cleaned && session->workspace().clips() == split;
                 session->redo();
-                cleaned =
-                    cleaned && session->workspace().clips() == removed && session->workspace().duration() == 2000000;
+                cleaned = cleaned && session->workspace().clips() == removed && session->workspace().duration() == cut;
             }
             log.record(QStringLiteral("cleanup.trimSplitLiftUndoRedo"),
                        cleaned && original->clips != session->workspace().clips(),
-                       QStringLiteral("source [1s,3s) remains after trim, split and removal"));
+                       QStringLiteral("trim in %1 us, expected cut %2 us, remaining duration %3 us; %4")
+                           .arg(trim_start)
+                           .arg(cut)
+                           .arg(session->workspace().duration())
+                           .arg(session->workspaceError()));
             auto* exporter = application.editExportAdapter();
             exporter->reset();
             exporter->setSaveModeKey(QStringLiteral("new"));
@@ -534,7 +544,7 @@ int runIsolatedQualification(QuickApplication& application, const AutoEditOption
             log.record(QStringLiteral("cleanup.export"), finished && exporter->state() == EditExportAdapter::Done,
                        exporter->errorText());
             report.insert(QStringLiteral("cleanupExportPath"), exporter->outputPath());
-            report.insert(QStringLiteral("cleanupExpectedDurationUs"), 2000000);
+            report.insert(QStringLiteral("cleanupExpectedDurationUs"), static_cast<qint64>(cut));
         }
         session->close();
         mailbox.setPlayerAdapter(nullptr);

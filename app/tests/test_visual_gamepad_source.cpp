@@ -65,11 +65,14 @@ TEST(VisualGamepadSource, FactoryIsInertAndFirstDemandPreparesUsingExactToken) {
 }
 
 TEST(VisualGamepadSource, ViewProjectionPreservesLegacyLayoutAndRejectsMalformedIntent) {
+    const auto retired = ProjectGamepadSettings(toml::table{{"layout", "steam_controller"}});
+    ASSERT_TRUE(retired.succeeded());
+    EXPECT_EQ(retired.value()->layout, 2);
     const toml::table legacy{{"layout", "xbox_elite"}};
     const auto projected = ProjectGamepadSettings(legacy);
     ASSERT_TRUE(projected.succeeded());
     EXPECT_EQ(projected.value()->view, GamepadView::TwoDimensional);
-    EXPECT_EQ(projected.value()->layout, 19);
+    EXPECT_EQ(projected.value()->layout, 18);
     for (const auto& [value, expected] :
          {std::pair{"3d-normal", GamepadView::NativeNormal}, std::pair{"3d-ghost", GamepadView::NativeGhost}}) {
         auto settings = legacy;
@@ -77,7 +80,7 @@ TEST(VisualGamepadSource, ViewProjectionPreservesLegacyLayoutAndRejectsMalformed
         const auto native = ProjectGamepadSettings(settings);
         ASSERT_TRUE(native.succeeded());
         EXPECT_EQ(native.value()->view, expected);
-        EXPECT_EQ(native.value()->layout, 19);
+        EXPECT_EQ(native.value()->layout, 18);
     }
     EXPECT_FALSE(ProjectGamepadSettings(toml::table{{"view", true}}).succeeded());
     EXPECT_FALSE(ProjectGamepadSettings(toml::table{{"view", "unknown"}}).succeeded());

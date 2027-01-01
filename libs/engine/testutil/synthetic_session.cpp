@@ -17,9 +17,11 @@
 
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -45,6 +47,13 @@ std::vector<uint8_t> FakeAv1CodecPrivate() {
 }
 
 } // namespace
+
+bool SyntheticSessionConfig::validTiming() const noexcept {
+    // Check the exclusive upper bounds before narrowing the packet and frame counts.
+    return fps > 0 && fps <= 1'000'000'000 && gop > 0 && std::isfinite(target_seconds) && target_seconds > 0 &&
+           target_seconds * fps < static_cast<double>(std::numeric_limits<uint32_t>::max()) + 1.0 &&
+           target_seconds * 50.0 < static_cast<double>(std::numeric_limits<size_t>::max());
+}
 
 struct SyntheticSession::Impl {
     SyntheticSessionConfig cfg;
@@ -74,6 +83,10 @@ void SyntheticSession::RequestStop() {
 SyntheticSessionResult SyntheticSession::Run() {
     SyntheticSessionResult result;
     const SyntheticSessionConfig& cfg = impl_->cfg;
+    if (!cfg.validTiming()) {
+        result.error = "Synthetic session timing is out of range";
+        return result;
+    }
     auto state_ptr = impl_->state;
     SessionState& state = *state_ptr;
     std::shared_ptr<SyntheticOutputFault> output_fault;
@@ -99,6 +112,7 @@ SyntheticSessionResult SyntheticSession::Run() {
     }
 
     state.config.output_path = cfg.output_path;
+    state.config.recording_session_id = cfg.recording_session_id;
     state.config.container = Container::Matroska;
     state.config.video_codec = cfg.video_codec;
     state.config.audio_codec = cfg.audio_codec;

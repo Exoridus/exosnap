@@ -9,31 +9,32 @@
   "format2D": "source.svg + mapping.json + generated elements + controls.json",
   "format3D": "glTF 2.0 binary GLB with named nodes + rig.json",
   "runtime2D": "Qt QPainter/QSvgRenderer prepared atlas, not SVG render on every frame",
-  "runtime3D": "Balsam Qt Mesh/QML pre-import preferred; Qt 6.12 RuntimeLoader for development",
+  "runtime3D": "ExoSnap native GLB subset with rig.json motion",
   "controlContract": "canonical GamepadState v1; one host input, separate 2D/3D render rules",
   "playerIndex": "provider-only; unknown is null; browser Gamepad.index is not player index",
   "licensing": {
     "svg": "MIT",
     "svgCopyright": "Copyright (c) 2024 Al. Lopez",
-    "mesh": "MIT (licensed 3dco+ / Xbox One source)",
+    "mesh": "MIT (3dco+ with ExoSnap adaptations)",
     "separateSourceLicenses": true
   },
   "missing2DElements": [],
   "geometry": {
-    "sourceTriangles": 6998,
-    "glbTriangles": 6998,
-    "sourceVertexReferences": 20994,
-    "uniqueVertices": 4562,
-    "indexSavings": 16432,
-    "originalParts": 27,
-    "glbNodeCount": 82,
-    "glbGeometryMeshes": 23,
-    "glbBytes": 199420,
-    "geometryBytes": 171348
+    "sourceTriangles": 7152,
+    "glbTriangles": 7152,
+    "sourceVertexReferences": 21456,
+    "uniqueVertices": 4792,
+    "indexSavings": 16664,
+    "originalParts": 32,
+    "glbNodeCount": 92,
+    "glbGeometryMeshes": 28,
+    "glbBytes": 211204,
+    "geometryBytes": 177792
   },
   "sourceHashes": {
-    "references/controllers/dualsense/source.svg": "c9bb4dc84b225fca7a23470192e1cec99562b1993ff99b67e13bd9aee796b040",
-    "references/controllers/dualsense/mapping.json": "9276228e28d6d4cd7a125e5fd26bd7276a15f4f65db5f6cb878c44fb729a4bb3",
+    "references/controllers/dualsense/source.svg": "b358232f36247fe700e7a00ce05415504deb6cb1cfacb8a56c421b68d9128eb7",
+    "references/controllers/dualsense/mapping.json": "2a8c3a51531d00ff53f9beb889a67aea0953a70e57902bd57a84e4a43fc0f031",
+    "assemblies/SOURCE-NOTICE.txt": "dc8a72b778be29f1a98ec78cdd22260af0642011779020d6765bebdabbdfa639",
     "assets/DualSenseCompact/info.json": "e215e6561d9123c67e6a6739e418ce2e9f52c5bf585bcbbd9a0ca41df4f5b9bf",
     "assets/DualSenseCompact/top_shell.obj": "83a33bacbcbebca2cc8863c9e19da0ef8055ec67b63d6589d764aa4e1f35bde3",
     "assets/DualSenseCompact/bottom_shell.obj": "4616b6aa884f1b7a8abdc7a1bf6e6c8125551ffa3a2881b4f889fee355e46f50",
@@ -64,8 +65,8 @@
     "assets/DualSenseCompact/touch_point2.obj": "f0e1273446b64b9cb2b06ee1e4b571318f683d31d3194e4ed729984bdead9410"
   },
   "fileHashes": {
-    "source.svg": "c9bb4dc84b225fca7a23470192e1cec99562b1993ff99b67e13bd9aee796b040",
-    "mapping.json": "9276228e28d6d4cd7a125e5fd26bd7276a15f4f65db5f6cb878c44fb729a4bb3",
+    "source.svg": "b358232f36247fe700e7a00ce05415504deb6cb1cfacb8a56c421b68d9128eb7",
+    "mapping.json": "2a8c3a51531d00ff53f9beb889a67aea0953a70e57902bd57a84e4a43fc0f031",
     "elements/body.svg": "7e130b80918e8c8211bec84f021eecbf10c7f532728a37fadaa8ebc1d4a2fae4",
     "elements/trigger-r2.svg": "ca39ada69001a5366228e6b9ffbd3e3c4316ab8786971cc94d1981b9e188d84a",
     "elements/trigger-l2.svg": "d479e1d3a7be4d2348ba49ada393c72b132df0015ae84677a782dc3b8e095d5c",
@@ -73,7 +74,7 @@
     "elements/btn-l1.svg": "3e5435f41faeadc5b6ae3adf9a2cbd295a3ca9f051ad5b1b2fdbe78d5ddaf2fd",
     "elements/stick-r-cap.svg": "b4f01b7e878a9f585fcf98922965de51f205d39bf804917dc205a40c478d4d0a",
     "elements/stick-l-cap.svg": "213ffe3d2e721cdd3000daaccb57f404d283e248a068da188d5c703db117146a",
-    "elements/btn-home.svg": "e0813bb7ca972ca668d8a147823f55ca84528492a25595984521cbe6ff001b07",
+    "elements/btn-home.svg": "03a4faeff3ab1bbbc21d5c23381fc511f33614a96e515b28eeac5defa653fa71",
     "elements/btn-mute.svg": "63043ccdb2035949c792dcbb6cc2773bcc92b42b3ac67130811b64dc3bb4ddeb",
     "elements/btn-view.svg": "83e6e8e757b325f3df77c69d4a11838e86d43eea9ec7060122d3110de2d6a8ef",
     "elements/btn-menu.svg": "11a74d292d762b9629bbd744b80b2813ffb948a8ca5c7f9cc8d130e03999b627",
@@ -86,9 +87,10 @@
     "elements/btn-down.svg": "1f0448759e2935a6a1c34435caa3c91f5a5766786884544e6708a4c72e4ccbd8",
     "elements/btn-right.svg": "5dff0c8479f0a23693512cb350e602d8be62bb8dfe66e4acd936c0bc98bc17af",
     "elements/btn-touchpad.svg": "db14cc81ae8ac7fd4e8cb9fb3621be9a6eb4dacd07197ade9cb6766dbf97359d",
-    "model.glb": "b906092ef43654a32dc9101c93cbcc1ce7964c218f70c4f4164c22938f6cfa92",
-    "rig.json": "5d17398cea005c65cc07d51045cf966e278e3efcc66bbc742c8dd4bce9ab2822",
-    "controls.json": "4477e7fe2ec98c2bcf4edde5787f1221bb020ab08b34dd5e231a114c08f1de11"
+    "NOTICE.txt": "dc8a72b778be29f1a98ec78cdd22260af0642011779020d6765bebdabbdfa639",
+    "model.glb": "d9259ecfa1df4862829658506e29a0e504a827442b6a1fb92761d0998471963e",
+    "rig.json": "d257bd4229c377f8d44237ae9715049ae8b9b1527a0654b9055b36fd84b2f0fb",
+    "controls.json": "733b635785c09166b3383396dce9ad5112d558908cf501c79346ded463fbdd13"
   },
   "nativeQtValidated": false
 }

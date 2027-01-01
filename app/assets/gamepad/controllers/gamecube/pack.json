@@ -148,7 +148,7 @@
     }
   ],
   "provenance": {
-    "labCommit": "3deb9535dbcdb37a34d463e537d902a783cc6ef6",
+    "manifestSha256": "c655a8c047ecee0d126f00e998681cc607bbd9750dccd7c575de2fae954c13b1",
     "sourceModel": "Gamecube",
     "artworkLicense": "GPL-3.0-only",
     "artworkCopyright": "GameCube artwork retraced from datkat21/ControllerOverlays",

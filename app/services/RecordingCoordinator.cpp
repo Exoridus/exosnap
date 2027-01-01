@@ -1,4 +1,5 @@
 #include "RecordingCoordinator.h"
+#include "ExoSnapBuildInfo.h"
 #include "models/RecordingCapabilities.h"
 
 #include "models/CaptureTargetPresentation.h"
@@ -51,6 +52,7 @@
 #include <sstream>
 #include <string_view>
 #include <thread>
+#include <utility>
 
 #include "../diagnostics/AppLog.h"
 #include "../diagnostics/SessionReport.h"
@@ -1265,7 +1267,7 @@ void RecordingCoordinator::PrepareAndRecordThreadProc(const PrepareContext& ctx)
     // store, stable across split segments, and not cleared before PostResult. Reset
     // the snapshot stash so the report for this recording cannot inherit the last
     // one's counters.
-    recording_session_id_ = QUuid::createUuid().toString(QUuid::WithoutBraces);
+    BeginReportSession(QUuid::createUuid().toString(QUuid::WithoutBraces));
     {
         std::lock_guard<std::mutex> lock(committed_config_mutex_);
         has_last_committed_config_ = false;
@@ -1291,6 +1293,7 @@ void RecordingCoordinator::PrepareAndRecordThreadProc(const PrepareContext& ctx)
     frozen_ledger_sink_->Clear();
 
     auto config = exosnap::capability::ToRecorderCoreConfig(ctx.resolved_user_config, ctx.caps);
+    config.recording_session_id = recording_session_id_.toStdString();
     config.cq = ctx.video_settings.cq;
     config.rate_control_mode = ctx.video_settings.rate_control;
     config.target_bitrate_kbps = ctx.video_settings.bitrate_kbps;
@@ -3155,8 +3158,13 @@ bool RecordingCoordinator::DrainSegmentRemuxJobsForTest(bool cancel) {
     return DrainSegmentRemuxJobs(cancel);
 }
 
-void RecordingCoordinator::BeginReportSessionForTest(QString recording_session_id) {
+void RecordingCoordinator::BeginReportSession(QString recording_session_id) {
     recording_session_id_ = std::move(recording_session_id);
+    recording_started_at_ = QDateTime::currentDateTimeUtc().toString(Qt::ISODateWithMs);
+}
+
+void RecordingCoordinator::BeginReportSessionForTest(QString recording_session_id) {
+    BeginReportSession(std::move(recording_session_id));
     frozen_ledger_sink_->Clear();
     {
         std::lock_guard<std::mutex> lock(diagnostics_guard_mutex_);
@@ -3547,6 +3555,8 @@ RecordingCoordinator::BuildSessionReportJob(const UiRecordingResult& result) {
         return std::nullopt; // no active recording session id (e.g. a start rejected before Preparing)
     }
 
+    // Even a skipped report must retire its owner before the next start.
+    auto session_id = std::exchange(recording_session_id_, QString{});
     const QFileInfo log_info(diagnostics::AppLog::logFilePath());
     if (log_info.absolutePath().isEmpty()) {
         return std::nullopt;
@@ -3560,7 +3570,7 @@ RecordingCoordinator::BuildSessionReportJob(const UiRecordingResult& result) {
     job.ledger_sink = frozen_ledger_sink_;
 
     diagnostics::SessionReportInputs& inputs = job.inputs;
-    inputs.recording_session_id = recording_session_id_;
+    inputs.recording_session_id = std::move(session_id);
     inputs.launch_session_id = diagnostics::AppLog::sessionId();
     inputs.result = result;
     {
@@ -3571,9 +3581,9 @@ RecordingCoordinator::BuildSessionReportJob(const UiRecordingResult& result) {
 
     inputs.window_capture_stall_episodes = WindowCaptureStallEpisodes();
 
-    const QDateTime ended = QDateTime::currentDateTime();
-    inputs.ended_at = ended.toString(Qt::ISODate);
-    inputs.started_at = ended.addMSecs(-static_cast<qint64>(result.elapsed_seconds * 1000.0)).toString(Qt::ISODate);
+    inputs.app_version = QString::fromLatin1(build::kVersion);
+    inputs.started_at = std::exchange(recording_started_at_, QString{});
+    inputs.ended_at = QDateTime::currentDateTimeUtc().toString(Qt::ISODateWithMs);
 
     // Requested config (independent of the snapshot), stringified.
     switch (resolved_user_config_.bit_depth) {

@@ -421,8 +421,8 @@ struct DiskDiagnostics {
     double latest_write_ms = 0.0; // write-call latency, NOT physical disk latency
     double average_write_ms = 0.0;
     double peak_write_ms = 0.0;
-    std::string output_target; // drive / root only (privacy-safe)
-    uint64_t write_failures = 0;
+    std::string output_target;   // drive / root only (privacy-safe)
+    uint64_t write_failures = 0; // segments with a failed output write, seek, CRT flush or close
     MetricAvailability latency_availability = MetricAvailability::Unavailable;
 };
 

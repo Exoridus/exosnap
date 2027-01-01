@@ -118,7 +118,7 @@ gamepad::GamepadState GamepadDisplayState(gamepad::GamepadState state) noexcept 
 }
 
 bool FillGamepadLayer(const GamepadSpriteSet& sprites, const gamepad::GamepadState& input, SpriteContentRect placement,
-                      float opacity, SpriteLayerSnapshot& layer) noexcept {
+                      float opacity, SpriteLayerSnapshot& layer, uint8_t player_lights) noexcept {
     if (layer.atlas.get() != sprites.atlas.get() || layer.quads.capacity() < GamepadLayerQuadCapacity(sprites))
         return false;
     auto state = gamepad::Normalized(input);
@@ -163,7 +163,8 @@ bool FillGamepadLayer(const GamepadSpriteSet& sprites, const gamepad::GamepadSta
         if (part.motion == PadMotion::RightStick)
             MoveStick(bounds, state.right_x, state.right_y, part);
         const auto control = part.motion == PadMotion::None ? part.control : part.click_control;
-        const bool pressed = part.canonical
+        const bool pressed = part.player_light ? (part.player_light & player_lights) != 0
+                             : part.canonical
                                  ? gamepad::ReadControl(state, control).status == gamepad::ControlStatus::Active
                                  : (part.button & state.buttons) != 0 ||
                                        (part.auxiliary == PadAuxiliary::Home && state.home.value_or(false)) ||
@@ -242,9 +243,9 @@ ReadResult GamepadFrameSampler::Sample(CaptureTime100ns time, const SceneItemPro
         std::min(p.w * static_cast<float>(content.w) / 480.0F, p.h * static_cast<float>(content.h) / 320.0F);
     const float width = 480 * scale / static_cast<float>(content.w);
     const float height = 320 * scale / static_cast<float>(content.h);
-    sample_changed_ =
-        FillGamepadLayer(sprites_, state, {p.x + (p.w - width) / 2, p.y + (p.h - height) / 2, width, height},
-                         properties.opacity, output);
+    sample_changed_ = FillGamepadLayer(
+        sprites_, state, {p.x + (p.w - width) / 2, p.y + (p.h - height) / 2, width, height}, properties.opacity, output,
+        previous_ && previous_->capture_100ns <= time.value ? previous_->PlayerLightMask() : 0);
     if (result == gamepad::HistoryReadResult::Busy)
         return ReadResult::Busy;
     return result == gamepad::HistoryReadResult::Found ? ReadResult::Updated : ReadResult::NotReady;

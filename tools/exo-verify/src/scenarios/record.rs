@@ -53,7 +53,7 @@ pub fn scenarios() -> Vec<Scenario> {
         },
         Scenario {
             id: "record.edit-export",
-            revision: 3,
+            revision: 4,
             title: "A paused recording passes through Review and Edit with the same exported frame timeline",
             class: ScenarioClass::Contract,
             contract: "an isolated WGC recording pauses and resumes, plays and seeks in Recording Review, reveals its registered identity in Edit, adds it from History, exports after review, and preserves decoded frame identities and timestamps",
@@ -527,6 +527,7 @@ fn completed_recording_export(
         "reopening the export selected a different media file"
     );
     ctx.evidence.put("reopenedExport", reopened);
+    request(app, "edit.close", json!({}))?;
     Ok(())
 }
 

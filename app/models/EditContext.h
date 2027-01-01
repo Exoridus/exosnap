@@ -51,6 +51,8 @@ struct EditContext {
     // inert timeline (no handles, playhead, or markers).
     double duration_seconds = 0.0;
     bool delivery_pending = false;
+    // Offline contexts use supplied segment durations without attempting to open media.
+    bool offline = false;
 };
 
 } // namespace exosnap

@@ -10,7 +10,9 @@
 #include "settings/ConfigPaths.h"
 #include "ui/theme/ExoSnapThemes.h"
 
+#include <algorithm>
 #include <string>
+#include <utility>
 
 namespace exosnap {
 namespace {
@@ -18,6 +20,12 @@ namespace {
 // Bump to 21: the single `theme_id` is replaced by an independent
 // `appearance_id` + `accent_id` pair, migrated on load.
 constexpr int kSettingsVersionCurrent = 21;
+
+// QVariant::toBool also treats arbitrary non-empty strings as true.
+bool ExplicitOptIn(const QVariant& value) {
+    const auto token = value.toString();
+    return token == QLatin1String("1") || token.compare(QLatin1String("true"), Qt::CaseInsensitive) == 0;
+}
 
 } // namespace
 
@@ -111,7 +119,8 @@ PersistedAppSettings AppSettingsStore::Load() const {
         persisted.crash_report_policy = CrashReportPolicy::NeverSend;
     } else if (persisted_policy == QStringLiteral("ask_every_time")) {
         persisted.crash_report_policy = CrashReportPolicy::AskEveryTime;
-    } else if (settings.value(QStringLiteral("auto_send_crash_reports"), false).toBool()) {
+    } else if (!settings.contains(QStringLiteral("report_policy")) &&
+               ExplicitOptIn(settings.value(QStringLiteral("auto_send_crash_reports")))) {
         persisted.crash_report_policy = CrashReportPolicy::AlwaysSend;
     } else {
         persisted.crash_report_policy = CrashReportPolicy::AskEveryTime;
@@ -124,7 +133,7 @@ PersistedAppSettings AppSettingsStore::Load() const {
     // never contacts api.github.com without explicit consent.
     // Pre-1.0: no migration; missing keys default to Stable / false.
     persisted.update_channel = settings.value(QStringLiteral("channel"), QStringLiteral("Stable")).toString();
-    persisted.check_updates_on_start = settings.value(QStringLiteral("check_updates_on_start"), false).toBool();
+    persisted.check_updates_on_start = ExplicitOptIn(settings.value(QStringLiteral("check_updates_on_start")));
     // Loop guard for the staged swap updater; empty when no swap is pending.
     persisted.applied_version = settings.value(QStringLiteral("applied_version"), QString()).toString();
     // WHATS-NEW: suppress the post-update overlay (default false = notices shown).
@@ -173,7 +182,15 @@ PersistedAppSettings AppSettingsStore::Load() const {
     settings.endGroup();
 
     const int hidden_rule_count = settings.beginReadArray(QStringLiteral("hidden_windows"));
-    for (int index = 0; index < hidden_rule_count; ++index) {
+    // INI array sizes are untrusted. Visit only stored one-based groups, in numeric order.
+    QVector<int> indices;
+    for (const auto& group : settings.childGroups()) {
+        const auto number = group.toInt();
+        if (number > 0 && number <= hidden_rule_count && group == QString::number(number))
+            indices.push_back(number - 1);
+    }
+    std::sort(indices.begin(), indices.end());
+    for (const int index : std::as_const(indices)) {
         settings.setArrayIndex(index);
         HiddenCaptureRule rule;
         rule.id = settings.value(QStringLiteral("id")).toString();
@@ -194,10 +211,10 @@ PersistedAppSettings AppSettingsStore::Load() const {
         persisted.hidden_window_rules.push_back(std::move(rule));
     }
     settings.endArray();
-    // A corrupt or otherwise unreadable settings.ini does not throw — QSettings
-    // silently falls back to defaults for every key above. Surface that via the
-    // status check instead of pretending the load was faithful.
+    // QSettings can return values from the readable prefix despite a format error.
+    // No preferences or upload consent from a failed read may take effect.
     if (settings.status() != QSettings::NoError) {
+        persisted = PersistedAppSettings{};
         persisted.load_outcome = SettingsLoadOutcome::ReadFailed;
     } else {
         persisted.load_outcome = file_existed ? SettingsLoadOutcome::Loaded : SettingsLoadOutcome::DefaultsNoFile;
@@ -206,8 +223,10 @@ PersistedAppSettings AppSettingsStore::Load() const {
     return persisted;
 }
 
-bool AppSettingsStore::BackupUnreadableFile(QString* out_backup_path) const {
-    if (settings_path_.isEmpty() || !QFileInfo::exists(settings_path_)) {
+bool AppSettingsStore::BackupUnreadableFile(QString* out_backup_path) {
+    unreadable_file_preserved_ = false;
+    const QFileInfo original(settings_path_);
+    if (settings_path_.isEmpty() || !original.isFile() || original.isSymLink()) {
         return false;
     }
     const QString backup_path = settings_path_ + QStringLiteral(".corrupt");
@@ -219,6 +238,7 @@ bool AppSettingsStore::BackupUnreadableFile(QString* out_backup_path) const {
     if (!QFile::rename(settings_path_, backup_path)) {
         return false;
     }
+    unreadable_file_preserved_ = true;
     if (out_backup_path != nullptr) {
         *out_backup_path = backup_path;
     }
@@ -226,7 +246,8 @@ bool AppSettingsStore::BackupUnreadableFile(QString* out_backup_path) const {
 }
 
 bool AppSettingsStore::Save(const PersistedAppSettings& settings_snapshot) const {
-    if (settings_path_.isEmpty()) {
+    if (settings_path_.isEmpty() || WriteDecision(settings_snapshot.load_outcome, SettingsWriteIntent::Incidental) !=
+                                        SettingsWriteDecision::Write) {
         return false;
     }
 

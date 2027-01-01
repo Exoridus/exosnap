@@ -208,6 +208,42 @@
       },
       "pressElement": "btn-menu-surface",
       "control": "start"
+    },
+    {
+      "id": "btn-sr",
+      "file": "elements/btn-sr.svg",
+      "role": "button",
+      "bounds": {
+        "x": -22.64,
+        "y": 57.55,
+        "width": 9.21,
+        "height": 33.7
+      },
+      "pressElement": "btn-sr-face",
+      "inputStatus": "unqualified",
+      "preview": {
+        "key": "sr",
+        "label": "SR"
+      },
+      "control": "right_paddle1"
+    },
+    {
+      "id": "btn-sl",
+      "file": "elements/btn-sl.svg",
+      "role": "button",
+      "bounds": {
+        "x": -22.64,
+        "y": 162.43,
+        "width": 9.21,
+        "height": 33.69
+      },
+      "pressElement": "btn-sl-face",
+      "inputStatus": "unqualified",
+      "preview": {
+        "key": "sl",
+        "label": "SL"
+      },
+      "control": "right_paddle2"
     }
   ],
   "deviceNote": "Artwork does not imply automatic Joy-Con pairing or qualified single-controller GameInput support."

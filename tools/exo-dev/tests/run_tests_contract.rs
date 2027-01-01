@@ -354,9 +354,138 @@ fn a_failed_build_stops_before_the_suite_runs_and_says_so_in_the_receipt() {
 }
 
 #[test]
-fn a_failing_run_replaces_an_older_successful_receipt() {
+fn a_foreign_build_tree_cannot_certify_the_current_checkout() {
     let repo = source_repo();
-    let (_root, build) = configured_tree("");
+    let (_other, build) = configured_tree("");
+    let receipt = build.join("Testing/last-run-receipt.json");
+    std::fs::create_dir_all(receipt.parent().unwrap()).unwrap();
+    std::fs::write(&receipt, "previous owner").unwrap();
+    let result = run(&Options {
+        no_build: false,
+        allow_stale: false,
+        ..options(repo.path(), &build)
+    });
+    assert_eq!(result.code(), 4, "{}", result.output);
+    assert!(result.output.contains("CMAKE_HOME_DIRECTORY"));
+    assert_eq!(std::fs::read_to_string(receipt).unwrap(), "previous owner");
+}
+
+#[test]
+fn a_moved_or_mislabelled_build_cannot_replace_test_evidence() {
+    let repo = exo_dev::test_support::fixture_repo_committed(&[
+        (".qt-version", "6.12.0\n"),
+        ("CMakeLists.txt", "project(exosnap NONE)\n"),
+    ]);
+    let build = hand_written_tree("");
+    for (recorded, mismatch) in [
+        (repo.path(), "CMAKE_CACHEFILE_DIR"),
+        (build.path(), "CMAKE_BUILD_TYPE"),
+    ] {
+        std::fs::write(
+            build.path().join("CMakeCache.txt"),
+            format!(
+                "CMAKE_HOME_DIRECTORY:INTERNAL={}\nCMAKE_CACHEFILE_DIR:INTERNAL={}\nCMAKE_GENERATOR:INTERNAL=Ninja\nCMAKE_BUILD_TYPE:STRING=Release\n",
+                repo.path().display(),
+                recorded.display()
+            ),
+        )
+        .unwrap();
+        let result = run(&options(repo.path(), build.path()));
+        assert_eq!(result.code(), 4, "{}", result.output);
+        assert!(result.output.contains(mismatch), "{}", result.output);
+        assert!(!build.path().join("Testing/last-run-receipt.json").exists());
+    }
+}
+
+#[test]
+fn ninja_requires_an_explicit_matching_configuration() {
+    let repo = exo_dev::test_support::fixture_repo_committed(&[
+        (".qt-version", "6.12.0\n"),
+        ("CMakeLists.txt", ""),
+    ]);
+    let build = hand_written_tree("");
+    for settings in [
+        "",
+        "CMAKE_BUILD_TYPE:STRING=",
+        "CMAKE_BUILD_TYPE:STRING=Release\nCMAKE_CONFIGURATION_TYPES:STRING=Debug;Release",
+    ] {
+        std::fs::write(
+            build.path().join("CMakeCache.txt"),
+            format!(
+                "CMAKE_HOME_DIRECTORY:INTERNAL={}\nCMAKE_CACHEFILE_DIR:INTERNAL={}\nCMAKE_GENERATOR:INTERNAL=Ninja\n{settings}\n",
+                repo.path().display(), build.path().display()
+            ),
+        ).unwrap();
+        let result = run(&options(repo.path(), build.path()));
+        assert!(
+            result.output.contains("CMAKE_BUILD_TYPE"),
+            "{}",
+            result.output
+        );
+        assert!(result.result.receipt.is_none());
+    }
+    for config in ["Debug;Release", "   "] {
+        std::fs::write(
+            build.path().join("CMakeCache.txt"),
+            format!(
+                "CMAKE_HOME_DIRECTORY:INTERNAL={}\nCMAKE_CACHEFILE_DIR:INTERNAL={}\nCMAKE_GENERATOR:INTERNAL=Ninja\nCMAKE_BUILD_TYPE:STRING={config}\n",
+                repo.path().display(), build.path().display()
+            ),
+        ).unwrap();
+        let result = run(&Options {
+            config: config.into(),
+            ..options(repo.path(), build.path())
+        });
+        assert!(result.result.receipt.is_none(), "{}", result.output);
+    }
+}
+
+#[test]
+fn multi_config_checks_the_selected_configuration_against_the_cached_list() {
+    let (repo, build) = exo_dev::test_support::test_runner::configure_ninja(
+        "Ninja Multi-Config",
+        r#"add_custom_command(OUTPUT "$<CONFIG>.stamp" COMMAND "${CMAKE_COMMAND}" -E touch "$<CONFIG>.stamp")
+           add_custom_target(stamp ALL DEPENDS "$<CONFIG>.stamp")"#,
+    );
+    let valid = run(&Options {
+        no_build: false,
+        ..options(repo.path(), &build)
+    });
+    assert_eq!(valid.code(), 0, "{}", valid.output);
+    assert_eq!(valid.receipt()["reusable"], true);
+    assert!(build.join("Debug.stamp").is_file());
+    assert!(!build.join("Release.stamp").exists());
+    let release = run(&Options {
+        config: "Release".into(),
+        allow_stale: false,
+        ..options(repo.path(), &build)
+    });
+    assert_eq!(release.code(), 3, "{}", release.output);
+    assert_eq!(release.receipt()["reusable"], false);
+    let built = run(&Options {
+        config: "Release".into(),
+        no_build: false,
+        ..options(repo.path(), &build)
+    });
+    assert_eq!(built.code(), 0, "{}", built.output);
+    assert!(build.join("Release.stamp").is_file());
+    let current = run(&Options {
+        config: "Release".into(),
+        allow_stale: false,
+        ..options(repo.path(), &build)
+    });
+    assert_eq!(current.receipt()["reusable"], true, "{}", current.output);
+    let invalid = run(&Options {
+        config: "MinSizeRel".into(),
+        ..options(repo.path(), &build)
+    });
+    assert!(invalid.output.contains("CMAKE_CONFIGURATION_TYPES"));
+    assert!(invalid.result.receipt.is_none());
+}
+
+#[test]
+fn a_failing_run_replaces_an_older_successful_receipt() {
+    let (repo, build) = configured_tree("");
     let built = Options {
         no_build: false,
         allow_stale: false,
@@ -408,8 +537,7 @@ fn allow_stale_reports_a_result_and_says_which_binaries_it_describes() {
 
 #[test]
 fn targeted_runs_build_the_selected_executable_before_certifying_its_source() {
-    let repo = source_repo();
-    let (root, build) = configured_tree(
+    let (repo, build) = configured_tree(
         "find_program(fixture_rustc rustc REQUIRED)\nfile(WRITE \"${CMAKE_CURRENT_SOURCE_DIR}/input.rs\" \"fn main() {}\")\nfile(GLOB fixture_sources CONFIGURE_DEPENDS \"${CMAKE_CURRENT_SOURCE_DIR}/*.rs\")\nadd_custom_command(OUTPUT stale-test.exe COMMAND \"${fixture_rustc}\" \"${CMAKE_CURRENT_SOURCE_DIR}/input.rs\" -o stale-test.exe DEPENDS \"${CMAKE_CURRENT_SOURCE_DIR}/input.rs\")\nadd_custom_target(test_binary DEPENDS stale-test.exe)\nadd_custom_target(unrelated COMMAND \"${CMAKE_COMMAND}\" -E true)\nadd_test(NAME fixture.binary COMMAND \"${CMAKE_CURRENT_BINARY_DIR}/stale-test.exe\")\nset_tests_properties(fixture.binary PROPERTIES LABELS phase.hermetic)\n",
     );
     let built = std::process::Command::new("cmake")
@@ -421,7 +549,7 @@ fn targeted_runs_build_the_selected_executable_before_certifying_its_source() {
     assert!(built.status.success());
     std::thread::sleep(std::time::Duration::from_millis(30));
     std::fs::write(
-        root.path().join("src/input.rs"),
+        repo.path().join("input.rs"),
         "fn main() { println!(\"changed\"); }",
     )
     .unwrap();
@@ -455,8 +583,7 @@ fn targeted_runs_build_the_selected_executable_before_certifying_its_source() {
 
 #[test]
 fn auto_build_targets_build_a_not_yet_existing_selected_executable() {
-    let repo = source_repo();
-    let (_root, build) = configured_tree(
+    let (repo, build) = configured_tree(
         "find_program(fixture_rustc rustc REQUIRED)\nfile(WRITE \"${CMAKE_CURRENT_SOURCE_DIR}/input.rs\" \"fn main() {}\")\nadd_custom_command(OUTPUT stale-test.exe COMMAND \"${fixture_rustc}\" \"${CMAKE_CURRENT_SOURCE_DIR}/input.rs\" -o stale-test.exe DEPENDS \"${CMAKE_CURRENT_SOURCE_DIR}/input.rs\")\nadd_custom_target(test_binary DEPENDS stale-test.exe)\nadd_test(NAME fixture.binary COMMAND \"${CMAKE_CURRENT_BINARY_DIR}/stale-test.exe\")\nset_tests_properties(fixture.binary PROPERTIES LABELS phase.hermetic EXOSNAP_BUILD_TARGET test_binary)\n",
     );
     // A new tree has no test executable. Its CTest metadata must still let
@@ -490,8 +617,7 @@ fn auto_build_targets_build_a_not_yet_existing_selected_executable() {
 
 #[test]
 fn an_explicit_target_builds_a_selected_executable_that_does_not_exist_yet() {
-    let repo = source_repo();
-    let (_root, build) = configured_tree(
+    let (repo, build) = configured_tree(
         "find_program(fixture_rustc rustc REQUIRED)\nfile(WRITE \"${CMAKE_CURRENT_SOURCE_DIR}/input.rs\" \"fn main() {}\")\nadd_custom_command(OUTPUT stale-test.exe COMMAND \"${fixture_rustc}\" \"${CMAKE_CURRENT_SOURCE_DIR}/input.rs\" -o stale-test.exe DEPENDS \"${CMAKE_CURRENT_SOURCE_DIR}/input.rs\")\nadd_custom_target(test_binary DEPENDS stale-test.exe)\nadd_test(NAME fixture.binary COMMAND \"${CMAKE_CURRENT_BINARY_DIR}/stale-test.exe\")\nset_tests_properties(fixture.binary PROPERTIES LABELS phase.hermetic EXOSNAP_BUILD_TARGET test_binary)\n",
     );
     assert!(!build.join("stale-test.exe").exists());
@@ -511,8 +637,7 @@ fn an_explicit_target_builds_a_selected_executable_that_does_not_exist_yet() {
 
 #[test]
 fn auto_without_a_declared_target_falls_back_to_the_full_build() {
-    let repo = source_repo();
-    let (_root, build) = configured_tree(
+    let (repo, build) = configured_tree(
         "find_program(fixture_rustc rustc REQUIRED)\nfile(WRITE \"${CMAKE_CURRENT_SOURCE_DIR}/input.rs\" \"fn main() {}\")\nadd_custom_command(OUTPUT fallback-test.exe COMMAND \"${fixture_rustc}\" \"${CMAKE_CURRENT_SOURCE_DIR}/input.rs\" -o fallback-test.exe DEPENDS \"${CMAKE_CURRENT_SOURCE_DIR}/input.rs\")\nadd_custom_target(test_binary ALL DEPENDS fallback-test.exe)\nadd_test(NAME fixture.binary COMMAND \"${CMAKE_CURRENT_BINARY_DIR}/fallback-test.exe\")\nset_tests_properties(fixture.binary PROPERTIES LABELS phase.hermetic)\n",
     );
     assert!(!build.join("fallback-test.exe").exists());
@@ -552,8 +677,7 @@ fn required_tests_cannot_disappear_or_be_disabled_behind_a_broader_filter() {
 
 #[test]
 fn selected_build_targets_leave_unrelated_work_pending_and_record_the_scope() {
-    let repo = source_repo();
-    let (_root, build) = configured_tree(
+    let (repo, build) = configured_tree(
         "find_program(fixture_rustc rustc REQUIRED)\nfile(WRITE \"${CMAKE_CURRENT_SOURCE_DIR}/input.rs\" \"fn main() {}\")\nadd_custom_command(OUTPUT selected-test.exe COMMAND \"${fixture_rustc}\" \"${CMAKE_CURRENT_SOURCE_DIR}/input.rs\" -o selected-test.exe DEPENDS \"${CMAKE_CURRENT_SOURCE_DIR}/input.rs\")\nadd_custom_target(selected DEPENDS selected-test.exe)\nadd_custom_target(unrelated ALL COMMAND \"${CMAKE_COMMAND}\" -E false)\nadd_test(NAME fixture.selected COMMAND \"${CMAKE_CURRENT_BINARY_DIR}/selected-test.exe\")\nset_tests_properties(fixture.selected PROPERTIES LABELS phase.hermetic)\n",
     );
     let targeted = Options {
@@ -592,8 +716,7 @@ fn selected_build_targets_leave_unrelated_work_pending_and_record_the_scope() {
 
 #[test]
 fn targeted_builds_still_reject_source_drift_and_failed_targets() {
-    let repo = source_repo();
-    let (_root, build) = configured_tree(
+    let (repo, build) = configured_tree(
         "find_program(fixture_rustc rustc REQUIRED)\nfile(WRITE \"${CMAKE_CURRENT_SOURCE_DIR}/input.rs\" \"fn main() {}\")\nadd_custom_command(OUTPUT selected-test.exe COMMAND \"${fixture_rustc}\" \"${CMAKE_CURRENT_SOURCE_DIR}/input.rs\" -o selected-test.exe DEPENDS \"${CMAKE_CURRENT_SOURCE_DIR}/input.rs\")\nadd_custom_target(selected DEPENDS selected-test.exe)\nadd_custom_target(broken COMMAND \"${CMAKE_COMMAND}\" -E false)\nadd_test(NAME fixture.selected COMMAND \"${CMAKE_CURRENT_BINARY_DIR}/selected-test.exe\")\nset_tests_properties(fixture.selected PROPERTIES LABELS phase.hermetic)\n",
     );
     let targeted = Options {
@@ -625,8 +748,7 @@ fn targeted_builds_still_reject_source_drift_and_failed_targets() {
 
 #[test]
 fn a_ninja_tree_with_nothing_left_to_build_is_fresh_without_a_build() {
-    let repo = source_repo();
-    let (_root, build) = configured_tree("");
+    let (repo, build) = configured_tree("");
     let built = Options {
         no_build: false,
         allow_stale: false,
@@ -645,9 +767,8 @@ fn a_ninja_tree_with_nothing_left_to_build_is_fresh_without_a_build() {
 
 #[test]
 fn a_ninja_tree_with_pending_work_is_stale_and_refused_without_a_build() {
-    let repo = source_repo();
     // A custom target with no outputs is out of date on every build.
-    let (_root, build) =
+    let (repo, build) =
         configured_tree("add_custom_target(always ALL COMMAND \"${CMAKE_COMMAND}\" -E true)");
     let outcome = run(&Options {
         allow_stale: false,
@@ -735,8 +856,7 @@ fn a_source_that_cannot_be_identified_is_not_a_valid_run() {
 
 #[test]
 fn the_locks_are_taken_tree_build_device_and_each_only_for_its_span() {
-    let repo = source_repo();
-    let (_root, build) = configured_tree("");
+    let (repo, build) = configured_tree("");
     let host = RecordingHost::new();
     let outcome = run_with(
         &Options {
@@ -776,12 +896,11 @@ fn the_locks_are_taken_tree_build_device_and_each_only_for_its_span() {
 fn the_build_runs_without_the_device_lock_and_the_suite_without_the_build_lock() {
     // Read from the children themselves: each dumps the environment it was
     // started with, and a held lock is visible there as its inherit mark.
-    let repo = source_repo();
     let dumps = tempfile::tempdir().unwrap();
     let dump = env_dump_script(dumps.path());
     let build_env = dumps.path().join("build.env");
     let suite_env = dumps.path().join("suite.env");
-    let (_root, build) = configured_tree(&format!(
+    let (repo, build) = configured_tree(&format!(
         "{}\n\
          add_test(NAME fixture.dump COMMAND \"${{CMAKE_COMMAND}}\" \"-DOUT={}\" -P \"{}\")\n\
          set_tests_properties(fixture.dump PROPERTIES LABELS \"phase.hermetic\")",
@@ -1370,11 +1489,10 @@ fn the_suite_runs_offscreen_in_a_throwaway_config_dir_with_this_executable_as_it
 
 #[test]
 fn only_the_suite_gets_the_tool_executable() {
-    let repo = source_repo();
     let dumps = tempfile::tempdir().unwrap();
     let dump = env_dump_script(dumps.path());
     let build_env = dumps.path().join("build.env");
-    let (_root, build) = configured_tree(&dump_at_build(&build_env, &dump));
+    let (repo, build) = configured_tree(&dump_at_build(&build_env, &dump));
     let outcome = run(&Options {
         no_build: false,
         allow_stale: false,
@@ -1440,11 +1558,10 @@ fn a_repository_without_a_qt_version_does_not_start() {
 
 #[test]
 fn a_ninja_tree_gets_the_msvc_environment_for_its_build() {
-    let repo = source_repo();
     let dumps = tempfile::tempdir().unwrap();
     let dump = env_dump_script(dumps.path());
     let build_env = dumps.path().join("build.env");
-    let (_root, build) = configured_tree(&dump_at_build(&build_env, &dump));
+    let (repo, build) = configured_tree(&dump_at_build(&build_env, &dump));
     let mut host = RecordingHost::new();
     host.msvc = Some(vec![("EXO_DEV_FAKE_VCVARS".into(), "imported".into())]);
     let outcome = run_with(
@@ -1473,13 +1590,12 @@ fn a_ninja_tree_gets_the_msvc_environment_for_its_build() {
 fn a_compiler_the_caller_already_provides_is_not_imported_again() {
     // The verify path: an earlier step imported the MSVC environment and
     // hands it over, and the run builds with that rather than importing again.
-    let repo = source_repo();
     let compiler = tempfile::tempdir().unwrap();
     std::fs::write(compiler.path().join("cl.exe"), "").unwrap();
     let mut path = compiler.path().as_os_str().to_owned();
     path.push(if cfg!(windows) { ";" } else { ":" });
     path.push(std::env::var_os("PATH").unwrap_or_default());
-    let (_root, build) = configured_tree("");
+    let (repo, build) = configured_tree("");
     let host = RecordingHost::new();
     let outcome = run_with(
         &Options {
@@ -1496,8 +1612,7 @@ fn a_compiler_the_caller_already_provides_is_not_imported_again() {
 
 #[test]
 fn an_msvc_import_that_fails_aborts_the_run_with_a_receipt() {
-    let repo = source_repo();
-    let (_root, build) = configured_tree("");
+    let (repo, build) = configured_tree("");
     let mut host = RecordingHost::new();
     host.msvc_error = Some("No Visual Studio installation with the x64 C++ toolset".into());
     let outcome = run_with(

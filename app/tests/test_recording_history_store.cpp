@@ -9,6 +9,8 @@
 #include <QStandardPaths>
 #include <QTemporaryDir>
 
+#include <limits>
+
 #include "models/CompletedRecording.h"
 #include "models/RecordingCapabilities.h"
 #include "settings/RecordingHistoryStore.h"
@@ -838,6 +840,48 @@ TEST(RecordingHistoryStoreTest, MarkersRoundTrip) {
 // =============================================================================
 // 17. Marker salvage: invalid marker is skipped, entry and rest survive
 // =============================================================================
+
+TEST(RecordingHistoryStoreTest, OutOfRangeNumbersDoNotPoisonOtherRowsOrNestedEntries) {
+    QTemporaryDir directory;
+    ASSERT_TRUE(directory.isValid());
+    const auto path = directory.filePath(QStringLiteral("history.json"));
+    QFile file(path);
+    ASSERT_TRUE(file.open(QIODevice::WriteOnly));
+    file.write(R"({"version":2,"recordings":[
+        {"path":"huge.mkv","fileSizeBytes":1e80},
+        {"path":"long.mkv","durationMs":1e80},
+        {"path":"kept.mkv","fileSizeBytes":9007199254740993,
+         "segments":[{"path":"bad.mkv","sessionStartMs":1e80},{"path":"bad.mkv","index":-1},
+                     {"path":"bad.mkv","durationMs":1e80},{"path":"good.mkv","index":3}],
+         "markers":[{"timeMs":1e80,"type":"cut"},{"timeMs":25,"type":"highlight"}]}
+    ]})");
+    file.close();
+    RecordingHistoryStore store(path);
+    const auto entries = store.Load();
+    ASSERT_EQ(entries.size(), 1);
+    const auto& kept = entries.front();
+    EXPECT_EQ(kept.file_size_bytes, 9007199254740993LL);
+    ASSERT_EQ(kept.segments.size(), 1U);
+    EXPECT_EQ(kept.segments.front().index, 3U);
+    ASSERT_EQ(kept.markers.size(), 1U);
+    EXPECT_EQ(kept.markers.front().time_ms, 25U);
+}
+
+TEST(RecordingHistoryStoreTest, UnrepresentableDurationPreservesPreviousBytes) {
+    QTemporaryDir directory;
+    ASSERT_TRUE(directory.isValid());
+    RecordingHistoryStore store(directory.filePath(QStringLiteral("history.json")));
+    auto recording = MakeTestRecording(directory.filePath(QStringLiteral("take.mkv")));
+    ASSERT_TRUE(store.Save({recording}));
+    QFile file(store.StorePath());
+    ASSERT_TRUE(file.open(QIODevice::ReadOnly));
+    const auto original = file.readAll();
+    file.close();
+    recording.duration_seconds = (std::numeric_limits<double>::max)();
+    EXPECT_FALSE(store.Save({recording}));
+    ASSERT_TRUE(file.open(QIODevice::ReadOnly));
+    EXPECT_EQ(file.readAll(), original);
+}
 
 TEST(RecordingHistoryStoreTest, InvalidMarkerIsSkippedNotFatal) {
     const QString path = UniqueTestStorePath();

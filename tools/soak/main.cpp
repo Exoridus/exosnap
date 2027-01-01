@@ -275,6 +275,10 @@ int RunClapper(const exosnap::soak::ClapperSchedule& schedule, int flash_ms) {
     std::fflush(stdout);
 
     const auto epoch = std::chrono::steady_clock::now();
+    if (!exosnap::soak::SoakStopControl::ValidDuration(std::chrono::seconds(schedule.marker_seconds.back()))) {
+        std::fprintf(stderr, "[soak] last marker exceeds the clock range\n");
+        return 64;
+    }
     for (std::size_t i = 0; i < schedule.marker_seconds.size(); ++i) {
         std::this_thread::sleep_until(epoch + std::chrono::seconds(schedule.marker_seconds[i]));
         std::fprintf(stdout, "[soak] clapper: marker %zu/%zu at +%llds\n", i + 1, schedule.marker_seconds.size(),
@@ -442,6 +446,14 @@ int main(int argc, char* argv[]) {
         return 64;
     }
 
+    exosnap::engine::testutil::SyntheticSessionConfig synthetic_config;
+    synthetic_config.target_seconds = duration_s;
+    if ((synthetic && !synthetic_config.validTiming()) ||
+        (!synthetic && !exosnap::soak::SoakStopControl::ValidDuration(std::chrono::duration<double>(duration_s)))) {
+        std::fprintf(stderr, "[soak] duration exceeds the recording time range\n");
+        return 64;
+    }
+
     Container container{};
     VideoCodec vcodec{};
     AudioCodec acodec{};
@@ -548,11 +560,10 @@ int main(int argc, char* argv[]) {
         logger.filePath = out_s + ".engine.jsonl";
         logging::initialize(logger);
         if (synthetic) {
-            exosnap::engine::testutil::SyntheticSessionConfig cfg;
+            auto& cfg = synthetic_config;
             cfg.video_codec = vcodec;
             cfg.audio_codec = acodec;
             cfg.output_path = out_s;
-            cfg.target_seconds = duration_s;
             cfg.realtime_pace = realtime;
             cfg.drive_stats_collector = true;
             if (output_fault)

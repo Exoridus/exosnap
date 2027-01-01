@@ -999,6 +999,21 @@ Item {
             while (testSession.canUndo) testSession.undo();
         }
 
+        function test_keyboard_media_close_skips_an_invoker_hidden_since_opening() {
+            const page = make({width: 1280, height: 800});
+            const invoker = child(page, "editMixAccess");
+            const browserRail = child(page, "editMediaAccess");
+            invoker.forceActiveFocus(Qt.TabFocusReason);
+            keyClick(Qt.Key_M, Qt.ControlModifier);
+            tryCompare(page, "mediaOpen", true);
+            compare(page.mediaInvoker, invoker);
+            invoker.visible = false;
+            browserRail.forceActiveFocus(Qt.TabFocusReason);
+            keyClick(Qt.Key_Escape);
+            compare(page.mediaOpen, false);
+            verify(child(page, "editClipTimeline").activeFocus);
+        }
+
         function test_hidden_export_review_is_announced_on_the_rail() {
             const page = make();
             testEditHarness.exportVisualState(EditExportAdapter.Preparing);
@@ -1058,6 +1073,13 @@ Item {
             solo.clicked();
             const fader = child(page, "editMixFader" + audio.id);
             const originalGain = testSession.tracks.find(track => track.id === audio.id).gainDb;
+            fader.forceActiveFocus(Qt.TabFocusReason);
+            compare(fader.Accessible.role, Accessible.Slider);
+            verify(fader.Accessible.name.length > 0);
+            keyClick(Qt.Key_Left);
+            compare(testSession.tracks.find(track => track.id === audio.id).gainDb, originalGain - 0.1);
+            testSession.undo();
+            compare(fader.value, originalGain);
             mousePress(fader, fader.width * 0.4, fader.height / 2, Qt.LeftButton);
             mouseMove(fader, fader.width * 0.7, fader.height / 2);
             verify(fader.pressed);
@@ -1196,6 +1218,28 @@ Item {
             keyClick(Qt.Key_Escape);
             tryCompare(popup, "visible", false);
             tryCompare(button, "activeFocus", true);
+        }
+
+        function test_keyboard_export_reveals_options_in_a_short_panel() {
+            testSession.appendAsset(testSession.media[0].id);
+            const page = make({session: testSession, width: 900, height: 640});
+            child(page, "editClipTimeline").forceActiveFocus(Qt.TabFocusReason);
+            keyClick(Qt.Key_E, Qt.ControlModifier);
+            tryVerify(() => child(page, "editExportFormat").activeFocus);
+            const option = child(page, "editExportOriginalStreams");
+            let view = option.parent;
+            while (view && !(view instanceof Flickable))
+                view = view.parent;
+            wait(0);
+            verify(view && view.height > option.height && view.contentHeight > view.height,
+                   [view, view?.height, option.height, view?.contentHeight].join(", "));
+            for (let i = 0; i < 6 && !option.activeFocus; ++i)
+                keyClick(Qt.Key_Tab);
+            verify(option.activeFocus);
+            wait(0);
+            const y = option.mapToItem(view, 0, 0).y;
+            verify(y >= 0 && y + option.height <= view.height + 1, [y, option.height, view.height].join(", "));
+            while (testSession.canUndo) testSession.undo();
         }
 
         function test_export_profile_selector_marks_unsupported_profiles() {

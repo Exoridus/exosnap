@@ -2546,15 +2546,7 @@ void EditSessionAdapter::importMediaWithRevision(const QList<QUrl>& urls, bool a
                         self->initial_workspace_ = self->workspace_.snapshot();
                     self->publishWorkspace(inserted);
                 } else if (append && !ids.empty()) {
-                    for (const auto id : ids)
-                        if (std::find(self->pending_placement_assets_.begin(), self->pending_placement_assets_.end(),
-                                      id) == self->pending_placement_assets_.end())
-                            self->pending_placement_assets_.push_back(id);
-                    emit self->pendingPlacementChanged();
-                    self->workspace_error_ =
-                        EditSessionAdapter::tr("The timeline changed during import. Media was kept in Project. Choose "
-                                               "Place imported media to place it using the current timeline.");
-                    emit self->workspaceChanged();
+                    self->deferImportedPlacement(ids);
                 } else {
                     emit self->workspaceChanged();
                 }
@@ -2577,6 +2569,22 @@ void EditSessionAdapter::importMediaWithRevision(const QList<QUrl>& urls, bool a
             },
             Qt::QueuedConnection);
     });
+}
+
+void EditSessionAdapter::deferImportedPlacement(const std::vector<edit::Id>& ids) {
+    if (ids.empty()) {
+        workspace_error_ = tr("Some segments have unknown duration. They remain in Media and cannot be placed yet.");
+        emit workspaceChanged();
+        return;
+    }
+    for (const auto id : ids)
+        if (std::find(pending_placement_assets_.begin(), pending_placement_assets_.end(), id) ==
+            pending_placement_assets_.end())
+            pending_placement_assets_.push_back(id);
+    emit pendingPlacementChanged();
+    workspace_error_ = tr("The timeline changed during import. Media was kept in Project. Choose "
+                          "Place imported media to place it using the current timeline.");
+    emit workspaceChanged();
 }
 
 bool EditSessionAdapter::placeImportedMedia(qint64 at_us, bool auto_crossfade) {
@@ -2817,9 +2825,11 @@ void EditSessionAdapter::retrySourceVerification(qulonglong asset_id) {
     });
 }
 edit::Id EditSessionAdapter::addProbedMediaForHarness(const QString& path, const engine::EditMediaMetadata& metadata,
-                                                      bool append) {
+                                                      bool append, edit::AssetState state) {
     const bool initial_placement = canEstablishInitialWorkspace();
-    const auto id = workspace_.addAsset(AssetFromProbe(path, metadata));
+    auto asset = AssetFromProbe(path, metadata);
+    asset.state = state;
+    const auto id = workspace_.addAsset(std::move(asset));
     workspace_error_.clear();
     if (append) {
         const bool inserted = workspace_.insertAssets({id}, -1, autoCrossfade);

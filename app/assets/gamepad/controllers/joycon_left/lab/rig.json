@@ -6,16 +6,16 @@
   "rootNode": "controller__joycon_left",
   "sourceUnits": "native OBJ normalized to 4.05 maximum extent",
   "geometry": {
-    "sourceTriangles": 3235,
-    "glbTriangles": 3235,
-    "sourceVertexReferences": 9705,
-    "uniqueVertices": 2012,
-    "indexSavings": 7693,
-    "originalParts": 15,
-    "glbNodeCount": 47,
-    "glbGeometryMeshes": 14,
-    "glbBytes": 98316,
-    "geometryBytes": 81714
+    "sourceTriangles": 3355,
+    "glbTriangles": 3355,
+    "sourceVertexReferences": 10065,
+    "uniqueVertices": 2204,
+    "indexSavings": 7861,
+    "originalParts": 24,
+    "glbNodeCount": 69,
+    "glbGeometryMeshes": 23,
+    "glbBytes": 112764,
+    "geometryBytes": 87042
   },
   "parts": [
     {
@@ -356,7 +356,7 @@
         "control": "share",
         "translation": [
           0,
-          -0.008,
+          -0.003,
           0
         ]
       },
@@ -384,12 +384,12 @@
         "kind": "press",
         "control": "sl",
         "translation": [
+          -0.013,
           0,
-          -0.008,
           0
         ]
       },
-      "physicalSource": "JoyconLeft"
+      "physicalSource": "ExoSnap"
     },
     {
       "file": "paddle3.obj",
@@ -413,12 +413,200 @@
         "kind": "press",
         "control": "sr",
         "translation": [
+          -0.013,
           0,
-          -0.008,
           0
         ]
       },
-      "physicalSource": "JoyconLeft"
+      "physicalSource": "ExoSnap"
+    },
+    {
+      "file": "lamp_l1.obj",
+      "node": "part__lamp_l1",
+      "role": "decoration",
+      "control": null,
+      "parent": null,
+      "pivot": [
+        0,
+        0,
+        0
+      ],
+      "rotation": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "sourceIndex": 15,
+      "motion": null,
+      "playerLight": 1,
+      "physicalSource": "ExoSnap"
+    },
+    {
+      "file": "lamp_l2.obj",
+      "node": "part__lamp_l2",
+      "role": "decoration",
+      "control": null,
+      "parent": null,
+      "pivot": [
+        0,
+        0,
+        0
+      ],
+      "rotation": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "sourceIndex": 16,
+      "motion": null,
+      "playerLight": 2,
+      "physicalSource": "ExoSnap"
+    },
+    {
+      "file": "lamp_l3.obj",
+      "node": "part__lamp_l3",
+      "role": "decoration",
+      "control": null,
+      "parent": null,
+      "pivot": [
+        0,
+        0,
+        0
+      ],
+      "rotation": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "sourceIndex": 17,
+      "motion": null,
+      "playerLight": 3,
+      "physicalSource": "ExoSnap"
+    },
+    {
+      "file": "lamp_l4.obj",
+      "node": "part__lamp_l4",
+      "role": "decoration",
+      "control": null,
+      "parent": null,
+      "pivot": [
+        0,
+        0,
+        0
+      ],
+      "rotation": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "sourceIndex": 18,
+      "motion": null,
+      "playerLight": 4,
+      "physicalSource": "ExoSnap"
+    },
+    {
+      "file": "dpad_up_legend.obj",
+      "node": "part__dpad_up_legend",
+      "role": "decoration",
+      "control": null,
+      "parent": "dpad_up.obj",
+      "pivot": [
+        0,
+        0,
+        0
+      ],
+      "rotation": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "motion": null,
+      "physicalSource": "ExoSnap"
+    },
+    {
+      "file": "dpad_down_legend.obj",
+      "node": "part__dpad_down_legend",
+      "role": "decoration",
+      "control": null,
+      "parent": "dpad_down.obj",
+      "pivot": [
+        0,
+        0,
+        0
+      ],
+      "rotation": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "motion": null,
+      "physicalSource": "ExoSnap"
+    },
+    {
+      "file": "dpad_left_legend.obj",
+      "node": "part__dpad_left_legend",
+      "role": "decoration",
+      "control": null,
+      "parent": "dpad_left.obj",
+      "pivot": [
+        0,
+        0,
+        0
+      ],
+      "rotation": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "motion": null,
+      "physicalSource": "ExoSnap"
+    },
+    {
+      "file": "dpad_right_legend.obj",
+      "node": "part__dpad_right_legend",
+      "role": "decoration",
+      "control": null,
+      "parent": "dpad_right.obj",
+      "pivot": [
+        0,
+        0,
+        0
+      ],
+      "rotation": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "motion": null,
+      "physicalSource": "ExoSnap"
+    },
+    {
+      "file": "misc_legend.obj",
+      "node": "part__misc_legend",
+      "role": "decoration",
+      "control": null,
+      "parent": "misc.obj",
+      "pivot": [
+        0,
+        0,
+        0
+      ],
+      "rotation": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "motion": null,
+      "physicalSource": "ExoSnap"
     }
   ],
   "controls": [
@@ -644,7 +832,15 @@
     },
     {
       "control": "sl",
-      "svg": [],
+      "svg": [
+        {
+          "id": "btn-sl",
+          "file": "elements/btn-sl.svg",
+          "role": "button",
+          "sourceControl": null,
+          "sourceClickControl": null
+        }
+      ],
       "nodes": [
         {
           "id": "part__paddle1",
@@ -652,12 +848,20 @@
           "role": "paddle"
         }
       ],
-      "has2D": false,
+      "has2D": true,
       "has3D": true
     },
     {
       "control": "sr",
-      "svg": [],
+      "svg": [
+        {
+          "id": "btn-sr",
+          "file": "elements/btn-sr.svg",
+          "role": "button",
+          "sourceControl": null,
+          "sourceClickControl": null
+        }
+      ],
       "nodes": [
         {
           "id": "part__paddle3",
@@ -665,14 +869,14 @@
           "role": "paddle"
         }
       ],
-      "has2D": false,
+      "has2D": true,
       "has3D": true
     }
   ],
   "motionPolicy": "Source pivots and original mechanics; analog control amounts 0..1; sticks X/Y -1..1",
   "materials": {
-    "sourceColors": true,
-    "markings": "external source SVG mask / Qt CustomMaterial",
+    "sourceColors": false,
+    "markings": "geometry parented to movable controls",
     "ghost": "runtime material shader, not baked into GLB"
   },
   "nativeQtValidated": false

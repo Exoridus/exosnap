@@ -112,7 +112,7 @@ For a long run, declare the full schedule including margins:
 exosnap-soak --clapper --seconds 7200 --markers 20 --start-margin-seconds 10 --end-margin-seconds 10
 ```
 
-`--print-clapper-schedule` prints a schedule without emitting it. Counts start at two, but at least three markers are needed for a qualified fitted-drift verdict. More can be necessary at a tight budget. Invalid zero/negative/nonnumeric/overflow controls are usage failures, not default schedules.
+`--print-clapper-schedule` prints a schedule without emitting it. A schedule accepts 2 to 1,048,576 markers, at most one per whole second including both endpoints. The marker array is bounded to 8 MiB. Live emission requires a final marker within the monotonic clock range. Invalid controls produce a usage error. A qualified fitted-drift verdict needs at least three markers. A tight budget can require more.
 
 A microphone clap observed by a webcam is a separate source/capture path. Do not treat SYS loopback's emission timing as calibration for that path. HDR tone-mapping also changes the video stimulus and should be judged separately.
 

@@ -208,8 +208,8 @@
     }
   ],
   "provenance": {
-    "labCommit": "3deb9535dbcdb37a34d463e537d902a783cc6ef6",
-    "sourceModel": "JoyconGrip",
+    "manifestSha256": "f86b2eb7056674437f9c077b855b3591ec5fd4ad713ca31477d422f6c38e8857",
+    "sourceModel": "JoyconLeft+JoyconRight+JoyconGrip",
     "artworkLicense": "MIT",
     "artworkCopyright": "Copyright (c) 2024 Al. Lopez",
     "modelLicense": "MIT"
@@ -231,13 +231,13 @@
   "reference3D": {
     "min": [
       -2.025,
-      -1.4503,
-      -0.6853
+      -1.4494,
+      -0.6839
     ],
     "max": [
       2.025,
-      1.4503,
-      0.6853
+      1.4494,
+      0.6839
     ],
     "anchor": [
       0.0,

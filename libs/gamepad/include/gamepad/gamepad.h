@@ -136,6 +136,13 @@ struct GamepadReading {
     bool connected = true;
     DeviceIdentity device;
     GamepadState state;
+
+    /// Switch HIDAPI output pattern for the assigned SDL slot. This is not hardware readback.
+    [[nodiscard]] uint8_t PlayerLightMask() const noexcept {
+        const int index = device.player_index;
+        constexpr std::array<uint8_t, 8> masks{1, 3, 7, 15, 9, 5, 13, 6};
+        return connected && index >= 0 ? masks[static_cast<size_t>(index) % masks.size()] : 0;
+    }
 };
 
 /// The same instant read on both clocks.
