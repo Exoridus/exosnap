@@ -297,6 +297,35 @@ TEST(RecoveryServiceTest, FinishingDoesNotDeleteAReplacementAtTheSourcePath) {
     EXPECT_EQ(file.readAll(), QByteArray("unrelated"));
 }
 
+TEST(RecoveryServiceTest, ReplacedStagingLinkCannotRetireFinalizedRecording) {
+    QTemporaryDir tmp;
+    ASSERT_TRUE(tmp.isValid());
+    RecoveryManifestStore store(tmp.filePath(QStringLiteral("manifest.json")));
+    RecoveryService service(store);
+    const auto source = tmp.filePath(QStringLiteral("session.mkv.partial"));
+    ASSERT_TRUE(CreateDummyFile(source, "original"));
+    auto entry = MakeEntry(QStringLiteral("staging"), source, QStringLiteral("mkv"), true);
+    entry.final_output_path = tmp.filePath(QStringLiteral("session.mkv"));
+    ASSERT_TRUE(store.Add(entry));
+    const auto staging = entry.final_output_path + QStringLiteral(".tmp");
+    bool replaced = false;
+    const auto result = service.Finish(entry, [&](float) {
+        if (!replaced && QFile::remove(staging))
+            replaced = CreateDummyFile(staging, "unrelated");
+        return true;
+    });
+    ASSERT_TRUE(replaced);
+    EXPECT_FALSE(result.success);
+    EXPECT_FALSE(QFileInfo::exists(entry.final_output_path));
+    EXPECT_EQ(store.Entries().size(), 1);
+    QFile original(source);
+    ASSERT_TRUE(original.open(QIODevice::ReadOnly));
+    EXPECT_EQ(original.readAll(), QByteArray("original"));
+    QFile replacement(staging);
+    ASSERT_TRUE(replacement.open(QIODevice::ReadOnly));
+    EXPECT_EQ(replacement.readAll(), QByteArray("unrelated"));
+}
+
 TEST(RecoveryServiceTest, GeneratedRepairNeverReplacesAFileCreatedDuringRemux) {
     QTemporaryDir tmp;
     ASSERT_TRUE(tmp.isValid());

@@ -59,11 +59,11 @@ DWORD FileIdentity(HANDLE file, QString& identity) {
     return ERROR_SUCCESS;
 }
 
-DWORD FileIdentity(const std::filesystem::path& path, QString& identity) {
+DWORD FileIdentity(const std::filesystem::path& path, QString& identity, DWORD flags = FILE_FLAG_BACKUP_SEMANTICS) {
     identity.clear();
     HANDLE file =
         CreateFileW(path.c_str(), FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
-                    OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+                    OPEN_EXISTING, flags, nullptr);
     if (file == INVALID_HANDLE_VALUE) {
         const auto error = GetLastError();
         return error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND ? ERROR_SUCCESS : error;
@@ -218,7 +218,7 @@ namespace exosnap {
 
 QString RecoverySourceIdentity(const std::filesystem::path& path) {
     QString identity;
-    return FileIdentity(path, identity) == ERROR_SUCCESS ? identity : QString{};
+    return FileIdentity(path, identity, FILE_FLAG_OPEN_REPARSE_POINT) == ERROR_SUCCESS ? identity : QString{};
 }
 
 bool RetireRecoverySource(const std::filesystem::path& path, const QString& expected) {

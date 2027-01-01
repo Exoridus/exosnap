@@ -156,6 +156,8 @@ RecoveryActionResult RecoveryService::Finish(const RecoveryManifestEntry& entry,
         const std::filesystem::path preferred = dest_folder / (stem + L".mkv");
 
         if (entry.finalized) {
+            if (identity.isEmpty())
+                return {false, "Cannot identify completed recovery media."};
             const auto target = ResolveUniqueOutputPath(preferred);
             if (target.empty())
                 return {false, "Cannot select an unused recovery destination."};
@@ -163,16 +165,23 @@ RecoveryActionResult RecoveryService::Finish(const RecoveryManifestEntry& entry,
             if (const auto error = StageCompletedMediaForPublication(artefact, staging))
                 return {false, "Cannot stage completed recovery media (Win32 error " + std::to_string(error) + ")"};
             std::string metadata_error;
-            if (!StageMarkerSidecarForPublication(staging, target, ReadMarkerSidecar(DeriveMarkerSidecarPath(artefact)),
-                                                  metadata_error, std::nullopt,
-                                                  [&] { return !progress_cb || progress_cb(0.99f); })) {
+            const bool staged = StageMarkerSidecarForPublication(
+                staging, target, ReadMarkerSidecar(DeriveMarkerSidecarPath(artefact)), metadata_error, std::nullopt,
+                [&] { return !progress_cb || progress_cb(0.99f); });
+            // Metadata callbacks can replace the link. Neither publish nor clean up a different file.
+            if (RecoverySourceIdentity(staging) != identity)
+                return {false, "Completed recovery staging file changed."};
+            if (!staged) {
                 (void)DescribeFailedStagingRemoval(staging);
                 return {false, metadata_error};
             }
             if (const auto error = PublishMediaAndIdentitySidecar(staging, target, false)) {
-                (void)DescribeFailedStagingRemoval(staging);
+                if (RecoverySourceIdentity(staging) == identity)
+                    (void)DescribeFailedStagingRemoval(staging);
                 return {false, "Cannot publish completed recovery media (Win32 error " + std::to_string(error) + ")"};
             }
+            if (RecoverySourceIdentity(target) != identity)
+                return {false, "Published recovery media does not match the source."};
             retire_source();
             RetireEntry(store_, entry.id);
             diagnostics::AppLog::info(QStringLiteral("recovery"),
