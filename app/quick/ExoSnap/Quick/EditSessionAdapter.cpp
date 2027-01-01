@@ -249,10 +249,11 @@ void EditSessionAdapter::setEditContextUs(const EditContext& context, qint64 tim
         QPointer<EditSessionAdapter> self(this);
         const auto cancelled = import_cancelled_;
         const auto session = import_session_;
+        const auto revision = workspace_.revision();
         beginImport();
         const auto admission = background_io_;
         metadata_pool_.start([self, pending = std::move(pending), timeline_start_us, initial_position_us, needs_probe,
-                              cancelled, session, admission]() mutable {
+                              cancelled, session, revision, admission]() mutable {
             std::vector<edit::SourceImport> imports(pending.segments.size());
             std::vector<SourcePublication> publications(pending.segments.size());
             for (size_t index = 0; index < pending.segments.size(); ++index) {
@@ -282,13 +283,14 @@ void EditSessionAdapter::setEditContextUs(const EditContext& context, qint64 tim
                 QMetaObject::invokeMethod(
                     self,
                     [self, pending = std::move(pending), timeline_start_us, initial_position_us,
-                     imports = std::move(imports), publications = std::move(publications), cancelled,
-                     session]() mutable {
+                     imports = std::move(imports), publications = std::move(publications), cancelled, session,
+                     revision]() mutable {
                         if (!self)
                             return;
                         if (!cancelled->load(std::memory_order_relaxed) && session == self->import_session_)
                             self->applyEditContextUs(pending, timeline_start_us, initial_position_us,
-                                                     std::move(imports), std::move(publications));
+                                                     std::move(imports), std::move(publications),
+                                                     self->workspace_.revision() == revision);
                         self->endImport();
                     },
                     Qt::QueuedConnection);
@@ -301,9 +303,8 @@ void EditSessionAdapter::setEditContextUs(const EditContext& context, qint64 tim
 
 void EditSessionAdapter::applyEditContextUs(const EditContext& context, qint64 timeline_start_us,
                                             qint64 initial_position_us, std::vector<edit::SourceImport> imports,
-                                            std::vector<SourcePublication> publications) {
+                                            std::vector<SourcePublication> publications, bool placement_current) {
     const bool initial_placement = canEstablishInitialWorkspace();
-    context_ = context;
     const auto previous_duration_us = workspace_.duration();
     const qint64 append_start = timeline_start_us < 0 ? workspace_.duration() : timeline_start_us;
     std::vector<edit::Id> assets;
@@ -356,6 +357,14 @@ void EditSessionAdapter::applyEditContextUs(const EditContext& context, qint64 t
         if (segment.duration_seconds > 0)
             assets.push_back(id);
     }
+    if (!placement_current) {
+        deferImportedPlacement(assets);
+        for (const auto id : assets)
+            if (sourceAccess(id) && !sourceProof(id))
+                retrySourceVerification(id);
+        return;
+    }
+    context_ = context;
     if (!assets.empty()) {
         if (!workspace_.insertAssets(assets, append_start, autoCrossfade))
             workspace_error_ = tr("The recording overlaps existing clips.");
@@ -400,7 +409,8 @@ void EditSessionAdapter::applyEditContextUs(const EditContext& context, qint64 t
 
     if (open_) {
         emit clipOpened(context_.mkv_master_path, static_cast<qint64>(context_.duration_seconds * 1000.0));
-        startKeyframeScan();
+        if (!context_.offline)
+            startKeyframeScan();
     } else {
         emit clipClosed();
     }

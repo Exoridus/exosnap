@@ -109,6 +109,9 @@ class EditSessionAdapterTestPeer {
     static QThreadPool& metadataPool(EditSessionAdapter& adapter) {
         return adapter.metadata_pool_;
     }
+    static QThreadPool& keyframePool(EditSessionAdapter& adapter) {
+        return adapter.keyframe_pool_;
+    }
     static bool setFade(EditSessionAdapter& adapter, edit::Id id, bool incoming, edit::EdgeFade fade) {
         return adapter.applyCommand(edit::SetFade{id, incoming ? edit::FadeEdge::In : edit::FadeEdge::Out, fade});
     }
@@ -290,6 +293,18 @@ EditContext MakeContext(double duration_seconds = 100.0) {
 }
 
 // ── Edit outcomes ───────────────────────────────────────────────────────────
+
+TEST(EditWorkspaceAdapter, MissingVisualSourceIsUnavailableBeforeSavingOrReopening) {
+    EnsureApplication();
+    EditSessionAdapter session;
+    engine::EditMediaMetadata media;
+    media.duration_us = 3'000'000;
+    ASSERT_NE(session.addProbedMediaForHarness(QStringLiteral("missing.mkv"), media, true, edit::AssetState::Missing),
+              0U);
+    ASSERT_EQ(session.media().size(), 1);
+    EXPECT_EQ(session.media().front().toMap().value(QStringLiteral("available")), QVariant(false));
+    EXPECT_FALSE(session.workspace().clips().empty());
+}
 
 TEST(EditProjectSession, SaveOpenOfflineUndoAndExternalConflictUseTheLiveWorkspace) {
     EnsureApplication();
@@ -941,8 +956,14 @@ TEST(EditTrimSnap, AMarkerOutsideTheWindowLeavesTheKeyframeAlone) {
 TEST(EditSessionAdapterTrim, StoresTheSnappedRangeOnceAndReportsItInMilliseconds) {
     EnsureApplication();
     EditSessionAdapter session;
-    session.setEditContext(MakeContext());
+    QTemporaryDir directory;
+    ASSERT_TRUE(directory.isValid());
+    auto context = MakeContext();
+    context.mkv_master_path = directory.filePath(QStringLiteral("absent.mkv"));
+    session.setEditContext(context);
     session.setKeyframeTimestampsForTest({0, 10'000'000, 20'000'000, 30'000'000, 40'000'000});
+    ASSERT_TRUE(EditSessionAdapterTestPeer::keyframePool(session).waitForDone(5000));
+    QCoreApplication::processEvents();
 
     session.requestTrim(24'000, 39'000);
 
@@ -1391,6 +1412,27 @@ TEST(EditWorkspaceAdapter, MissingRecordingAdmissionIsQueuedAndCancellationCanno
     ASSERT_EQ(session.workspace().assets().size(), 1u);
     EXPECT_EQ(session.workspace().assets().front().state, edit::AssetState::Missing);
     EXPECT_EQ(session.durationMs(), 3000);
+}
+
+TEST(EditWorkspaceAdapter, LateRecordingKeepsMediaWithoutReplacingTheEditedTimeline) {
+    EnsureApplication();
+    QTemporaryDir directory;
+    ASSERT_TRUE(directory.isValid());
+    EditSessionAdapter session;
+    EditContext pending;
+    pending.output_path = directory.filePath(QStringLiteral("absent.mkv"));
+    pending.duration_seconds = 3;
+    session.setEditContext(pending);
+    ASSERT_TRUE(session.importPending());
+    session.setEditContext(MakeContext(5));
+    ASSERT_TRUE(EditSessionAdapterTestPeer::metadataPool(session).waitForDone(5000));
+    QCoreApplication::processEvents();
+    EXPECT_EQ(session.workspace().assets().size(), 2u);
+    EXPECT_EQ(session.durationMs(), 5000);
+    EXPECT_EQ(session.editContext().duration_seconds, 5);
+    ASSERT_TRUE(session.hasPendingImportedMedia());
+    EXPECT_TRUE(session.placeImportedMedia(-1, false));
+    EXPECT_EQ(session.durationMs(), 8000);
 }
 
 TEST(EditWorkspaceAdapter, MissingAndFailedSegmentsRemainVisibleAtTheirOriginalDurations) {

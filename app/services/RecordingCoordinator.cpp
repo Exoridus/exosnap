@@ -52,6 +52,7 @@
 #include <sstream>
 #include <string_view>
 #include <thread>
+#include <utility>
 
 #include "../diagnostics/AppLog.h"
 #include "../diagnostics/SessionReport.h"
@@ -3554,6 +3555,8 @@ RecordingCoordinator::BuildSessionReportJob(const UiRecordingResult& result) {
         return std::nullopt; // no active recording session id (e.g. a start rejected before Preparing)
     }
 
+    // Even a skipped report must retire its owner before the next start.
+    auto session_id = std::exchange(recording_session_id_, QString{});
     const QFileInfo log_info(diagnostics::AppLog::logFilePath());
     if (log_info.absolutePath().isEmpty()) {
         return std::nullopt;
@@ -3567,7 +3570,7 @@ RecordingCoordinator::BuildSessionReportJob(const UiRecordingResult& result) {
     job.ledger_sink = frozen_ledger_sink_;
 
     diagnostics::SessionReportInputs& inputs = job.inputs;
-    inputs.recording_session_id = recording_session_id_;
+    inputs.recording_session_id = std::move(session_id);
     inputs.launch_session_id = diagnostics::AppLog::sessionId();
     inputs.result = result;
     {
@@ -3579,7 +3582,7 @@ RecordingCoordinator::BuildSessionReportJob(const UiRecordingResult& result) {
     inputs.window_capture_stall_episodes = WindowCaptureStallEpisodes();
 
     inputs.app_version = QString::fromLatin1(build::kVersion);
-    inputs.started_at = recording_started_at_;
+    inputs.started_at = std::exchange(recording_started_at_, QString{});
     inputs.ended_at = QDateTime::currentDateTimeUtc().toString(Qt::ISODateWithMs);
 
     // Requested config (independent of the snapshot), stringified.

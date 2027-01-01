@@ -96,6 +96,19 @@ class SessionReportHandoffTest : public ::testing::Test {
     QString reports_dir_;
 };
 
+TEST_F(SessionReportHandoffTest, RejectedPreparationCannotRewriteThePreviousRecording) {
+    int argc = 0;
+    QCoreApplication app(argc, nullptr);
+    RecordingCoordinator coordinator;
+    coordinator.BeginReportSessionForTest(QStringLiteral("rec-complete"));
+    coordinator.PostResultForTest(CompletedResult());
+    auto failure = CompletedResult();
+    failure.succeeded = false;
+    coordinator.PostResultForTest(failure);
+    QCoreApplication::processEvents();
+    EXPECT_TRUE(ReadOnlyReport(reports_dir_).value(QStringLiteral("succeeded")).toBool());
+}
+
 TEST_F(SessionReportHandoffTest, ReportsBuildAndWallBoundariesIndependentlyOfActiveMediaTime) {
     int argc = 0;
     QCoreApplication app(argc, nullptr);

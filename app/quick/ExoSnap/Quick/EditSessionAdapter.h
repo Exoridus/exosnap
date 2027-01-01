@@ -640,8 +640,9 @@ class EditSessionAdapter : public QObject {
     void setKeyframeTimestampsForTest(std::vector<int64_t> keyframes_us);
     // Harness seam (--visual-test): adds the media an import of `path` would
     // add had its probe returned `metadata`, without reading the file. The
-    // source is available; `append` also places it at the timeline end.
-    edit::Id addProbedMediaForHarness(const QString& path, const engine::EditMediaMetadata& metadata, bool append);
+    // caller supplies availability. `append` places it at the timeline end.
+    edit::Id addProbedMediaForHarness(const QString& path, const engine::EditMediaMetadata& metadata, bool append,
+                                      edit::AssetState state = edit::AssetState::Available);
 
   signals:
     void projectChanged();
@@ -847,6 +848,7 @@ class EditSessionAdapter : public QObject {
     };
     PendingMediaDrop pending_media_drop_;
     qulonglong drop_sequence_ = 0;
+    void deferImportedPlacement(const std::vector<edit::Id>& ids);
     void importMediaWithRevision(const QList<QUrl>& urls, bool append, qint64 at_us, edit::Revision revision);
     struct SourcePublication {
         std::shared_ptr<const engine::MediaReadCapability> access;
@@ -903,7 +905,8 @@ class EditSessionAdapter : public QObject {
     void setInteractionSetting(bool& setting, bool value);
     bool applyCommand(const edit::EditCommand& command, std::function<void()> after_apply = {});
     void applyEditContextUs(const EditContext& context, qint64 timeline_start_us, qint64 initial_position_us,
-                            std::vector<edit::SourceImport> imports, std::vector<SourcePublication> publications = {});
+                            std::vector<edit::SourceImport> imports, std::vector<SourcePublication> publications = {},
+                            bool placement_current = true);
     edit::Id selected_transition_ = 0;
     void publishWorkspace(bool changed, const QString& error = {});
     void applyReport(const EditContext& context);
