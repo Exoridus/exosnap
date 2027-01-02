@@ -40,6 +40,7 @@ env:
 jobs:
   cache-warm-debug:
     name: cache-warm (windows-x64-ninja-debug)
+    if: github.ref == 'refs/heads/next'
     runs-on: windows-2022
     # First complete clang-tidy seed can take over two hours. Later runs
     # replay unchanged per-TU verdicts and refresh only invalidated inputs.
@@ -82,9 +83,9 @@ jobs:
         # zizmor: ignore[cache-poisoning] -- only the protected next branch writes these validated verdicts
         with:
           path: ${{ runner.temp }}/clang-tidy-cache
-          key: clang-tidy-blocking-${{ runner.os }}-${{ github.run_id }}-${{ github.run_attempt }}
+          key: clang-tidy-blocking-v8-${{ runner.os }}-${{ github.sha }}
           restore-keys: |
-            clang-tidy-blocking-${{ runner.os }}-
+            clang-tidy-blocking-v8-${{ runner.os }}-
 
       - name: Warm blocking clang-tidy verdicts (full tree)
         shell: pwsh
@@ -99,11 +100,10 @@ jobs:
           --cache-dir $env:TIDY_CACHE --jobs 4
           --profile-path $env:TIDY_PROFILE
 
-      # Cache keys are immutable. A run-unique key retains the restored verdicts
-      # plus newly validated TUs even if a subset reports findings or fails.
-      # The next writer and PR restore by prefix without weakening any checks.
+      # Only a completed full-tree run publishes a generation for this revision.
+      # Older protected generations remain available while this one is built.
       - name: Save blocking clang-tidy verdict cache
-        if: always() && steps.tidy-cache.outputs.cache-primary-key != '' && steps.tidy-cache.outputs.cache-hit != 'true'
+        if: success() && steps.tidy-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/clang-tidy-cache

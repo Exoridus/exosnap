@@ -16,9 +16,9 @@
 //!
 //! A manifest is written only when it is complete: every noted path and
 //! forced include resolves, is admitted by the run's identity, is readable,
-//! and was not modified after analysis began. A probe for a missing file,
-//! such as `__has_include`, opens nothing. Manifests therefore never describe
-//! which files exist. The lookup key's salt covers that membership.
+//! and was not modified after analysis began. Literal lookups also bind the
+//! verdict to the candidate names in the initial membership snapshot, including
+//! candidates that did not exist or that clang searched before the opened file.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
@@ -27,7 +27,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use super::{CompileEntry, TidyUnitResult};
 
-pub(super) const MANIFEST_SCHEMA: u32 = 2;
+pub(super) const MANIFEST_SCHEMA: u32 = 3;
 /// Makes clang print one `Note: including file:` stdout line per opened file,
 /// system headers included. Diagnostics are unaffected, so these flags are
 /// not part of the cache salt.
@@ -158,6 +158,7 @@ struct Manifest {
     compile_commands_sha256: String,
     roots: Roots,
     files: Vec<ManifestFile>,
+    lookup_inputs_sha256: String,
 }
 
 #[derive(Debug, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -183,13 +184,17 @@ struct ManifestFile {
 /// The verdict key binds a lookup key to the exact content and physical
 /// location of every opened file, so a verdict entry is only reachable
 /// through a manifest whose files all still match.
-fn verdict_key(lookup_key: &str, files: &[ManifestFile]) -> Option<String> {
+fn verdict_key(lookup_key: &str, files: &[ManifestFile], lookups: &str) -> Option<String> {
     let identity: Vec<_> = files
         .iter()
         .map(|file| (&file.root, &file.path, &file.sha256, &file.target))
         .collect();
     Some(super::sha256_hex(
-        format!("{lookup_key}\n{}", serde_json::to_string(&identity).ok()?).as_bytes(),
+        format!(
+            "{lookup_key}\n{lookups}\n{}",
+            serde_json::to_string(&identity).ok()?
+        )
+        .as_bytes(),
     ))
 }
 
@@ -209,8 +214,10 @@ type Opened = BTreeMap<String, (String, &'static str)>;
 /// searched, and ownership of repository headers, are what make the content
 /// of the files clang opened sufficient for a verdict.
 pub(super) struct Coverage<'a> {
-    /// Roots whose every name is part of the lookup key's salt, lower-case
-    /// with a trailing `/`.
+    /// Captured before analysis and revalidated before any checkpoint.
+    pub(super) membership: Option<&'a super::input_identity::SearchMembership>,
+    pub(super) wide_membership: Option<String>,
+    /// Covered roots, lower-case with a trailing slash.
     pub(super) roots: Vec<String>,
     /// Toolchain roots, also covered by `roots`, whose files' content and
     /// names are part of the toolchain identity. Only their files may name
@@ -358,12 +365,13 @@ impl<'a> Recorder<'a> {
                 })
             && manifest.compile_commands == self.entries.get(source).map_or(0, Vec::len)
             && manifest.compile_commands_sha256 == super::sha256_hex(identity.as_bytes())
-            && verdict_key(lookup_key, &manifest.files).as_deref()
+            && verdict_key(lookup_key, &manifest.files, &manifest.lookup_inputs_sha256).as_deref()
                 == Some(manifest.verdict_key.as_str());
         if !consistent {
             return Err(INVALID);
         }
         let mut contains_source = false;
+        let mut opened = Opened::new();
         for file in &manifest.files {
             let absolute = self.absolute(&file.root, &file.path).ok_or(INVALID)?;
             contains_source |= file.via == "source" && absolute.eq_ignore_ascii_case(source);
@@ -374,9 +382,13 @@ impl<'a> Recorder<'a> {
                 Ok((sha256, target)) if sha256 == file.sha256 && target == file.target => {}
                 _ => return Err("changed_input"),
             }
+            opened.insert(absolute.to_ascii_lowercase(), (absolute, "manifest"));
         }
         if !contains_source {
             return Err(INVALID);
+        }
+        if self.lookup_inputs(source, &opened)? != manifest.lookup_inputs_sha256 {
+            return Err("changed_lookup");
         }
         Ok(manifest.verdict_key)
     }
@@ -554,12 +566,14 @@ impl<'a> Recorder<'a> {
                 via: via.to_string(),
             });
         }
-        self.lookups_covered(source, opened)?;
+        let lookup_inputs_sha256 = self.lookup_inputs(source, opened)?;
         Ok(Manifest {
             manifest_schema: MANIFEST_SCHEMA,
             cache_schema: super::CACHE_SCHEMA,
             lookup_key: lookup_key.to_string(),
-            verdict_key: verdict_key(lookup_key, &files).ok_or("unserializable_manifest")?,
+            verdict_key: verdict_key(lookup_key, &files, &lookup_inputs_sha256)
+                .ok_or("unserializable_manifest")?,
+            lookup_inputs_sha256,
             source: source.to_string(),
             tool_version: self.tool_version.to_string(),
             observation: OBSERVATION_FLAGS
@@ -624,14 +638,13 @@ impl<'a> Recorder<'a> {
         admission
     }
 
-    /// Fails unless every location an opened file's include lookups could
-    /// have probed lies in a covered root, whose membership the salt holds.
-    /// A plain name stays below the directory it is searched in, which is
-    /// covered. A parent-relative or absolute name can leave it. Clang
-    /// searches a quoted name in the including file's directory first, so a
-    /// name found there needs no other location.
-    fn lookups_covered(&mut self, source: &str, opened: &Opened) -> Result<(), &'static str> {
+    /// Fingerprints a superset of the locations clang could probe. Taking all
+    /// candidates, including the includer stack for quoted lookups, avoids
+    /// guessing which occurrence or search position supplied an opened file.
+    fn lookup_inputs(&mut self, source: &str, opened: &Opened) -> Result<String, &'static str> {
         let mut search = Vec::new();
+        let mut candidates = BTreeSet::new();
+        let mut wide = false;
         let mut command_lines = Vec::new();
         for entry in self.entries.get(source).ok_or("no_compile_command")? {
             search.extend(search_directories(&entry.command_line)?);
@@ -650,10 +663,37 @@ impl<'a> Recorder<'a> {
         for (path, _) in opened.values() {
             per_file.push((path.as_str(), self.directives_of(path)?));
         }
-        let wrappers = probe_wrappers(per_file.iter().flat_map(|(_, directives)| directives));
+        let directives = || {
+            per_file
+                .iter()
+                .flat_map(|(_, directives)| directives.iter())
+        };
+        let wrappers = probe_wrappers(directives());
+        let stl_headers = (!self.coverage.invocation.contains("_stl_intrin_header")
+            && !command_lines
+                .iter()
+                .any(|line| line.contains("_stl_intrin_header")))
+        .then(|| stl_intrin_headers(directives()))
+        .flatten();
         for (path, directives) in &per_file {
             let trusted = within(&self.coverage.trusted, path);
-            let mut lookups = include_directives(directives, &wrappers);
+            let mut lookups = if trusted && let Some(headers) = &stl_headers {
+                let mut lookups = Vec::new();
+                let mut other = Vec::new();
+                for directive in directives {
+                    if directive.strip_prefix("include").is_some_and(|rest| {
+                        rest.split("//").next().unwrap_or("").trim() == "_STL_INTRIN_HEADER"
+                    }) {
+                        lookups.extend(headers.iter().cloned());
+                    } else {
+                        other.push(directive.clone());
+                    }
+                }
+                lookups.extend(include_directives(&other, &wrappers));
+                lookups
+            } else {
+                include_directives(directives, &wrappers)
+            };
             if !trusted && lookups.iter().any(|(_, name)| name.is_none()) {
                 let text = std::fs::read(path).map_err(|_| "unreadable_file")?;
                 // A macro that no option, configuration file or other opened
@@ -681,47 +721,87 @@ impl<'a> Recorder<'a> {
             for (quoted, name) in lookups {
                 let Some(name) = name else {
                     if trusted {
+                        wide = true;
                         continue;
                     }
                     return Err(self.refuse("computed_include", path));
                 };
                 let name = name.replace('\\', "/");
-                // Lookup membership leaves build artifacts out, so a probe for
-                // one could turn true without changing any key.
+                // The membership snapshot omits Git metadata and build outputs.
                 if super::input_identity::is_git_metadata(&name) {
                     return Err(self.refuse("metadata_lookup", &format!("{path} -> {name}")));
                 }
                 if super::input_identity::is_build_artifact(&name) {
                     return Err(self.refuse("artifact_lookup", &format!("{path} -> {name}")));
                 }
-                if super::is_rooted(&name) {
-                    if !self.coverage.covers(&super::normalize_segments(&name)) {
+                let rooted = super::is_rooted(&name);
+                let parent_relative = name.split('/').any(|segment| segment == "..");
+                // Win32 filename aliases and parent traversal through links
+                // cannot be projected from ordinary directory entries.
+                if !name.is_ascii()
+                    || name.contains('~')
+                    || name.split('/').any(|part| part.ends_with(['.', ' ']))
+                {
+                    wide = true;
+                }
+                if rooted {
+                    let candidate = super::normalize_segments(&name);
+                    if !self.coverage.covers(&candidate) {
                         return Err(self.refuse("uncovered_lookup", &format!("{path} -> {name}")));
                     }
-                    continue;
-                }
-                if !name.split('/').any(|segment| segment == "..") {
+                    candidates.insert(candidate);
                     continue;
                 }
                 let candidate = |base: &str| super::normalize_segments(&format!("{base}/{name}"));
-                if let Some((own, _)) = path.rsplit_once('/')
+                if parent_relative
+                    && let Some((own, _)) = path.rsplit_once('/')
                     && quoted
                     && opened.contains_key(&candidate(own).to_ascii_lowercase())
                 {
+                    wide = true;
                     continue;
                 }
-                let covered = includers
+                for base in includers
                     .iter()
                     .filter(|_| quoted)
                     .chain(search.iter())
                     .chain(self.coverage.trusted.iter())
-                    .all(|base| self.coverage.covers(&candidate(base.trim_end_matches('/'))));
-                if !covered {
-                    return Err(self.refuse("uncovered_lookup", &format!("{path} -> {name}")));
+                {
+                    let candidate = candidate(base.trim_end_matches('/'));
+                    if !self.coverage.covers(&candidate) {
+                        return Err(self.refuse("uncovered_lookup", &format!("{path} -> {name}")));
+                    }
+                    candidates.insert(candidate);
                 }
             }
         }
-        Ok(())
+        let Some(membership) = self.coverage.membership else {
+            return Ok(String::new());
+        };
+        if wide {
+            return self
+                .coverage
+                .wide_membership
+                .clone()
+                .ok_or("uncovered_lookup");
+        }
+        let projection: Vec<_> = candidates
+            .iter()
+            .map(|candidate| {
+                (
+                    self.locate(candidate),
+                    membership
+                        .spellings(candidate)
+                        .into_iter()
+                        .flatten()
+                        .map(|path| self.locate(path))
+                        .collect::<Vec<_>>(),
+                )
+            })
+            .collect();
+        Ok(super::sha256_hex(
+            &serde_json::to_vec(&projection).map_err(|_| "unserializable_manifest")?,
+        ))
     }
 
     /// The preprocessor directives of `path`, without their `#`.
@@ -802,6 +882,8 @@ impl Coverage<'_> {
             roots: vec![format!("{}/", root.to_ascii_lowercase())],
             trusted: Vec::new(),
             invocation: String::new(),
+            membership: None,
+            wide_membership: None,
             owned: Box::new(|_| true),
         }
     }
@@ -1115,6 +1197,22 @@ fn definition(directive: &str) -> Option<(&str, &str)> {
     Some((&rest[..end], &rest[end..]))
 }
 
+/// The MSVC STL selects its intrinsic header through this object macro.
+fn stl_intrin_headers<'a>(directives: impl Iterator<Item = &'a String>) -> Option<Vec<Directive>> {
+    let headers = directives
+        .filter_map(|directive| {
+            let (name, body) = definition(directive)?;
+            (name == "_STL_INTRIN_HEADER").then_some(body)
+        })
+        .map(|body| {
+            let literal = body.trim();
+            let name = literal.strip_prefix('<')?.strip_suffix('>')?;
+            matches!(name, "intrin.h" | "intrin0.h").then(|| (false, Some(name.to_string())))
+        })
+        .collect::<Option<Vec<_>>>()?;
+    (!headers.is_empty()).then_some(headers)
+}
+
 /// Macros whose definition probes with `__has_include`, such as
 /// `#define HAS_FILE(x) __has_include(x)`, directly or through another
 /// such macro.
@@ -1174,9 +1272,14 @@ fn include_directives(directives: &[String], wrappers: &BTreeSet<String>) -> Vec
                 (body, Some(parameters))
             }
             None => {
-                for keyword in ["include_next", "include", "import"] {
+                if directive.starts_with("/*") {
+                    lookups.push((false, None));
+                }
+                for keyword in ["include_next", "include", "import", "embed"] {
                     if let Some(rest) = directive.strip_prefix(keyword)
-                        && rest.starts_with([' ', '\t', '"', '<'])
+                        && (rest.starts_with(char::is_whitespace)
+                            || rest.starts_with(['"', '<'])
+                            || rest.starts_with("/*"))
                     {
                         lookups.push(operand(rest));
                         break;
@@ -1185,7 +1288,9 @@ fn include_directives(directives: &[String], wrappers: &BTreeSet<String>) -> Vec
                 (directive.as_str(), None)
             }
         };
-        let probes = std::iter::once("__has_include").chain(wrappers.iter().map(String::as_str));
+        let probes = ["__has_include", "__has_embed"]
+            .into_iter()
+            .chain(wrappers.iter().map(String::as_str));
         for probe in probes {
             let mut rest = body;
             while let Some(at) = rest.find(probe) {
@@ -2110,6 +2215,63 @@ mod tests {
         recorder.revalidate().unwrap();
         std::fs::remove_file(fixture.root.join("repo/libs/a.h")).unwrap();
         assert!(recorder.revalidate().is_err());
+    }
+
+    #[test]
+    fn literal_lookup_proof_tracks_generated_shadowing_and_arbitrary_extensions() {
+        let fixture = Fixture::new(&["/Igenerated /I../../external"]);
+        fixture.write(
+            "repo/libs/a.cpp",
+            "#include <ext.h>\n#if __has_include(\"probe.json\")\n#endif\n",
+        );
+        let roots = BTreeSet::from([
+            fixture.path("repo/libs"),
+            fixture.path("repo/build/generated"),
+            fixture.path("external"),
+        ]);
+        let evaluate = |record| {
+            let membership =
+                super::super::input_identity::lookup_membership(&fixture.root.join("repo"), &roots)
+                    .unwrap();
+            let coverage = Coverage {
+                membership: Some(&membership),
+                wide_membership: Some(membership.0.clone()),
+                ..Coverage::under(&super::super::normalize_root(&fixture.root))
+            };
+            let mut recorder = Recorder::new(
+                &fixture.repository,
+                &fixture.build,
+                "19.1.5",
+                &fixture.entries,
+                &fixture.identities,
+                coverage,
+                SystemTime::now() + Duration::from_secs(60),
+            );
+            if record {
+                recorder.record(
+                    &fixture.cache,
+                    Some(KEY),
+                    &fixture.source,
+                    Some(vec![fixture.path("external/ext.h")]),
+                    None,
+                    VERDICT,
+                    0,
+                );
+                assert_eq!(recorder.summary.recorded, 1, "{:?}", recorder.summary);
+            }
+            recorder
+                .lookup(&fixture.cache, KEY, &fixture.source)
+                .is_some()
+        };
+        assert!(evaluate(true));
+        fixture.write("repo/libs/unrelated.h", "\n");
+        assert!(evaluate(false));
+        fixture.write("repo/build/generated/ext.h", "int shadow;\n");
+        assert!(!evaluate(false));
+        std::fs::remove_file(fixture.root.join("repo/build/generated/ext.h")).unwrap();
+        assert!(evaluate(false));
+        fixture.write("repo/libs/probe.json", "{}\n");
+        assert!(!evaluate(false));
     }
 
     #[test]

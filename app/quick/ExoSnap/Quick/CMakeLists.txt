@@ -18,6 +18,10 @@
 # grew Qt6QuickTest.dll, Qt6Test.dll and a qml/QtTest module: the Qt test
 # framework, inside the product. Keep this directory free of any QML that is not
 # part of the application.
+
+# QuickTest executables share this directory's staging target and can also be
+# started outside CTest, so retain their complete local runtime.
+set(EXOSNAP_TEST_USE_SDK_RUNTIME OFF)
 set(EXOSNAP_QUICK_TESTS_DIR "${PROJECT_SOURCE_DIR}/app/quick/tests")
 
 exosnap_add_gtest(

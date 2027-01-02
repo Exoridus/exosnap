@@ -103,17 +103,14 @@ A requested but missing analysis tool yields exit 3 from the quality runner. `ca
 
 clang-tidy caches successful analysis output in two levels, like a direct-mode compiler cache.
 A unit's lookup key covers every compile-command variant, the source content and a global salt.
-The salt covers analyzer flags, tool version, cache schema, every `.clang-tidy` that can configure a project unit,
-repository header membership, include lookup directory membership and the toolchain identity.
+The salt covers analyzer flags, analyzer executable and resource files, cache schema, every `.clang-tidy` that can configure a project unit, and the toolchain identity.
 The lookup key selects stored [dependency manifests](#dependency-manifests).
 A manifest lists every file clang opened for the unit with its content digest and physical target.
 A verdict replays only through a manifest whose files all still match.
 A header content edit therefore re-analyzes exactly the units that opened that header,
 while every other unit keeps its verdict. Ninja's records are no longer part of any key.
 
-Header contents leave the global identity, but which files exist does not.
-A `__has_include` probe, a failed lookup or a shadowing file in an earlier search directory
-can change the analysis without opening a file that was opened before.
+A `__has_include` probe, a failed lookup or a shadowing file in an earlier search directory can change the analysis without opening a file that was opened before. The runner captures directory membership and projects each unit's lookup candidates from its directives, its compile commands and the directories of its opened files. The projection includes absent names and possible earlier matches.
 Repository header membership covers names and directory/file links in
 `app`, `apps`, `libs`, `tools`, `tests` and `third_party`, including untracked headers.
 Lookup membership covers every name and link below the directories an include lookup searches:
@@ -129,9 +126,7 @@ The CI job initializes that environment before building and analysing.
 Every `.clang-tidy` in a directory between a project translation unit and the repository root
 belongs to the global configuration identity, so adding, editing or removing one invalidates earlier verdicts.
 
-Any membership change invalidates every lookup key, as a header content change did before.
-Added, removed or renamed files below a lookup directory and a new search directory, such as a new target's
-generated include directory, therefore re-analyze the full selection once.
+An addition, removal or rename invalidates a literal lookup proof only if it changes a candidate. The runner conservatively takes a superset of search locations for each name, including possible includer directories for quoted lookups. A change to a unit's include path still changes its compile-command identity. Unmodeled compiler arguments supplied through the environment or clang-tidy configuration disable replay.
 A unit whose command adds a response file, an environment include option, `/X`, `-nostdinc`,
 a sysroot, a VFS overlay or another lookup option outside the search directories is not keyed.
 A manifest is refused, and an existing one rejected, when an opened file lies outside every covered
@@ -142,7 +137,7 @@ probe outside the covered roots: an absolute name outside them, or a parent-rela
 found beside its includer and leaves the roots from any directory it is searched in.
 A macro that wraps `__has_include`, directly or through another such macro, is followed to its invocations
 in every opened file, and each invocation is checked like the builtin probe.
-An include name computed from a macro is refused unless the file belongs to the toolchain identity.
+An include name computed from a macro is refused unless the file belongs to the toolchain identity. The MSVC STL intrinsic-header macro uses its known literal alternatives when all observed definitions agree with that contract. Other admitted computed lookups retain the broad membership check.
 The exception is a computed `#include` in a branch no run can enter: the first branch of `#ifdef NAME` or a later branch of `#ifndef NAME`, where `NAME` starts with an upper-case letter, is named by no compile command, analysis flag, `.clang-tidy` file (`ExtraArgs` included), `CL` or `_CL_` value, or other opened file, is not defined earlier in its own file, and is defined later only when `#pragma once` rules out a second entry.
 A `#define` that mentions `NAME` anywhere, including its parameters and body, counts as a definition.
 Such a line is decided by the manifest's own files, the command and the keyed configuration, so a later definition of `NAME` changes one of those and misses.
@@ -159,8 +154,7 @@ A disabled cache prints the unavailable evidence category.
 
 A scoped run selects changed translation units, the canary units for analysis configuration
 changes and the units below a changed nested `.clang-tidy`. A changed header anywhere, or any other
-changed file below a lookup directory, is an include input. Resource files such as QML, images, JSON
-and Markdown are not, so editing them selects nothing. Ninja's records cannot bound its effect,
+changed file below a lookup directory, is an include input regardless of extension. Ninja's records cannot bound its effect,
 because they miss includes only clang takes, such as headers behind `#ifdef __clang__`.
 With a usable cache, such a change selects every unit, and only those whose manifests no longer match
 run again. Without one, the scope falls back to Ninja's recorded consumers, and to the full tree when
@@ -185,7 +179,7 @@ from starting and discards every result not yet checkpointed. Earlier checkpoint
 under their original keys. A changed input produces a different key.
 Full toolchain revalidation is retained, including selected cache hits, rather than trusting an old
 snapshot across analysis. This deliberately costs additional reads to detect persistent input drift.
-Schema 6 rejects verdicts and manifests produced under earlier include-admission rules, including previous direct-cache and schema-5 entries. The first run after the upgrade is cold once.
+Schema 8 rejects earlier verdicts and manifests. The first run after the upgrade is cold. An all-hit run also revalidates its inputs before returning a verdict.
 Keep analysis inputs stable throughout the run. Build locks do not prevent editor changes.
 Before/after checks detect persistent drift but cannot detect an edit and restoration during
 analysis, or make sequential file reads immutable. A copy that preserves modification times
@@ -270,7 +264,7 @@ how it was reached (`source`, `include` or `forced`), and the physical target wh
 Short 8.3 spellings do not count as a different target.
 It also records its own schema, the lookup and verdict keys, cache schema, tool version, observation flags,
 roots, compile-command count and command-identity digest.
-The verdict key is the SHA-256 of the lookup key and every file's root, path, digest and target.
+The verdict key binds the lookup key, the digest of the candidate membership proof and every opened file's root, path, digest and target. Repository and build-tree paths in the proofs are relative to their roots. Verdict reuse also checks command and source spellings, which can affect preprocessor macros and diagnostics.
 One lookup key can hold manifests for several header states, such as a pull request and `next`.
 
 A lookup reads each manifest under the unit's lookup key. It rejects the manifest when any recorded field
@@ -280,7 +274,7 @@ A manifest is written only when complete. A noted file that is missing, unreadab
 an include lookup that could probe outside the covered roots,
 an unresolvable forced include, a response file, an ambiguous relative note or a unit without include notes
 leaves the fresh verdict uncached and is counted by reason.
-A probe for a missing file, such as `__has_include`, opens nothing. Membership covers it instead.
+A probe for a missing file opens nothing. The candidate membership proof covers its appearance.
 
 The profile's `dependency_manifests` object counts lookup candidates, rejected candidates by reason,
 recorded, incomplete and unkeyed units, and compares clang's files with each unit's Ninja record.

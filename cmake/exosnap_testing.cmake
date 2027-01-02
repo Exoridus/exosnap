@@ -125,10 +125,14 @@ function(exosnap_add_gtest)
     # (0xC0000135), which on an interactive desktop is a modal "Qt6Quickd.dll not
     # found" dialog and a process that hangs until CTest gives up. Guarded by
     # if(TARGET) like the rest, so a build without Qt Declarative stages nothing.
-    foreach(_qt_target IN ITEMS Qt6::Core Qt6::Gui Qt6::Widgets Qt6::Svg Qt6::Qml Qt6::QmlMeta Qt6::QmlModels
-                                Qt6::QmlWorkerScript Qt6::Quick Qt6::QuickControls2 Qt6::QuickControls2Impl
-                                Qt6::QuickLayouts Qt6::QuickTemplates2 Qt6::QuickTest Qt6::Test Qt6::OpenGL
-                                Qt6::Network)
+    if(NOT EXOSNAP_TEST_USE_SDK_RUNTIME)
+      set(_exosnap_qt_runtime_targets
+        Qt6::Core Qt6::Gui Qt6::Widgets Qt6::Svg Qt6::Qml Qt6::QmlMeta Qt6::QmlModels
+        Qt6::QmlWorkerScript Qt6::Quick Qt6::QuickControls2 Qt6::QuickControls2Impl
+        Qt6::QuickLayouts Qt6::QuickTemplates2 Qt6::QuickTest Qt6::Test Qt6::OpenGL Qt6::Network)
+      set(_exosnap_qt_platforms Qt6::QWindowsIntegrationPlugin Qt6::QOffscreenIntegrationPlugin)
+    endif()
+    foreach(_qt_target IN LISTS _exosnap_qt_runtime_targets)
       if(TARGET ${_qt_target})
         list(APPEND _exosnap_stage_commands
           COMMAND ${CMAKE_COMMAND} -E copy_if_different
@@ -141,7 +145,7 @@ function(exosnap_add_gtest)
     # plugin could be initialized"; interactively that is a modal dialog plus a
     # hung process). Stage the windows + offscreen platform plugins alongside.
     set(_exosnap_platforms_dir_created FALSE)
-    foreach(_qt_plugin IN ITEMS Qt6::QWindowsIntegrationPlugin Qt6::QOffscreenIntegrationPlugin)
+    foreach(_qt_plugin IN LISTS _exosnap_qt_platforms)
       if(TARGET ${_qt_plugin})
         if(NOT _exosnap_platforms_dir_created)
           list(APPEND _exosnap_stage_commands
@@ -155,7 +159,7 @@ function(exosnap_add_gtest)
       endif()
     endforeach()
     add_custom_target(${_exosnap_stage_target} ${_exosnap_stage_commands}
-      COMMENT "Staging FFmpeg + Qt runtime DLLs for tests in ${CMAKE_CURRENT_BINARY_DIR}"
+      COMMENT "Preparing test runtime in ${CMAKE_CURRENT_BINARY_DIR}"
       VERBATIM)
     set_target_properties(${_exosnap_stage_target} PROPERTIES FOLDER "exosnap/build-support")
   endif()
@@ -189,6 +193,10 @@ function(exosnap_add_gtest)
   set(_exosnap_test_name "${ARG_TEST_PREFIX}${ARG_NAME}")
   if(NOT ARG_NO_CTEST)
     add_test(NAME "${_exosnap_test_name}" COMMAND ${ARG_NAME})
+    if(EXOSNAP_TEST_USE_SDK_RUNTIME AND TARGET Qt6::Core)
+      set_property(TEST "${_exosnap_test_name}" APPEND PROPERTY ENVIRONMENT_MODIFICATION
+        "PATH=path_list_prepend:$<TARGET_FILE_DIR:Qt6::Core>")
+    endif()
   endif()
 
   # Per-binary timeout. Default 300 s is comfortably above any current binary

@@ -183,8 +183,17 @@ if(NOT EXISTS "${rnnoise_SOURCE_DIR}/src/rnnoise_data.c")
     # raises a hard FATAL_ERROR that STATUS cannot catch, which would defeat the
     # upstream fallback. Instead download plainly, then verify the SHA256 of the
     # downloaded bytes ourselves and fall through to the next source on mismatch.
-    set(_rnnoise_dl_ok FALSE)
+    if(WIN32 AND NOT "$ENV{EXOSNAP_SHARED_CACHE_DIR}" STREQUAL "")
+        include("${PROJECT_SOURCE_DIR}/cmake/exosnap_shared_archive.cmake")
+        exosnap_shared_archive("${_rnnoise_model_dl}" "${_rnnoise_model_hash}" ${_rnnoise_model_urls})
+        set(_rnnoise_dl_ok TRUE)
+    else()
+        set(_rnnoise_dl_ok FALSE)
+    endif()
     foreach(_rnnoise_url IN LISTS _rnnoise_model_urls)
+        if(_rnnoise_dl_ok)
+            break()
+        endif()
         message(STATUS "RNNoise: fetching model weights from ${_rnnoise_url}")
         file(DOWNLOAD "${_rnnoise_url}" "${_rnnoise_model_dl}" STATUS _rnnoise_dl_status)
         list(GET _rnnoise_dl_status 0 _rnnoise_dl_code)
@@ -208,6 +217,9 @@ if(NOT EXISTS "${rnnoise_SOURCE_DIR}/src/rnnoise_data.c")
 
     file(ARCHIVE_EXTRACT INPUT "${_rnnoise_model_dl}"
          DESTINATION "${rnnoise_SOURCE_DIR}")
+    if(WIN32 AND NOT "$ENV{EXOSNAP_SHARED_CACHE_DIR}" STREQUAL "")
+        file(REMOVE "${_rnnoise_model_dl}")
+    endif()
     if(NOT EXISTS "${rnnoise_SOURCE_DIR}/src/rnnoise_data.c")
         message(FATAL_ERROR
             "RNNoise: model extraction did not produce src/rnnoise_data.c")

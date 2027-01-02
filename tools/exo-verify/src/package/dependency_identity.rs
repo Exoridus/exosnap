@@ -270,10 +270,15 @@ fn ffmpeg_entry(ffmpeg_text: &str) -> Result<DependencyEntry> {
     static UPSTREAM: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r#"(?i)set\(\s*EXOSNAP_FFMPEG_UPSTREAM_TAG\s+"([^"$]+)""#).unwrap()
     });
-    static URL: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r#"(?im)^\s*URL\s+"([^"]+)""#).unwrap());
-    static HASH: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r#"(?i)URL_HASH\s+"?SHA256=([0-9a-fA-F]{64})"?"#).unwrap());
+    // Older checkouts pin the archive directly in FetchContent. The named
+    // pin keeps the metadata upstream URL independent of local cache paths.
+    static URL: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"(?im)^\s*(?:set\(\s*EXOSNAP_FFMPEG_ARCHIVE_URL\s+|URL\s+)"(https://[^"]+)""#)
+            .unwrap()
+    });
+    static HASH: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"(?im)^\s*(?:set\(\s*EXOSNAP_FFMPEG_ARCHIVE_SHA256\s+"|URL_HASH\s+"?SHA256=)([0-9a-f]{64})(?:"|\s)"#).unwrap()
+    });
 
     let tag = TAG.captures(ffmpeg_text);
     let upstream = UPSTREAM.captures(ffmpeg_text);

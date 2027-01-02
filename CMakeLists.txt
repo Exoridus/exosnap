@@ -175,6 +175,16 @@ enable_testing()
 include(cmake/exosnap_asan.cmake)
 
 include(cmake/exosnap_warnings.cmake)
+option(EXOSNAP_TEST_USE_SDK_RUNTIME "Run eligible Windows Ninja GoogleTests with Qt from the SDK" OFF)
+if(EXOSNAP_TEST_USE_SDK_RUNTIME)
+    if(NOT WIN32 OR NOT CMAKE_GENERATOR MATCHES "^Ninja")
+        message(FATAL_ERROR "EXOSNAP_TEST_USE_SDK_RUNTIME requires a Windows Ninja build.")
+    endif()
+    if(EXISTS "${CMAKE_BINARY_DIR}/build.ninja" AND NOT EXOSNAP_TEST_SDK_RUNTIME_CONFIGURED)
+        message(FATAL_ERROR "Enable EXOSNAP_TEST_USE_SDK_RUNTIME in a fresh build directory. Windows loads DLLs next to the executable before searching PATH.")
+    endif()
+endif()
+set(EXOSNAP_TEST_SDK_RUNTIME_CONFIGURED "${EXOSNAP_TEST_USE_SDK_RUNTIME}" CACHE INTERNAL "Recorded test runtime layout")
 include(cmake/exosnap_testing.cmake)
 
 # Pins the sccache 0.19 `cache_location` shape the isolation check relies on.

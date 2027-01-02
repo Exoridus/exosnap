@@ -73,7 +73,7 @@ use crate::lint::{
 /// validated or stored. A change to the dependency manifest format bumps
 /// `dependency_manifest::MANIFEST_SCHEMA` instead. Nothing else enforces the
 /// bump.
-pub const CACHE_SCHEMA: u32 = 7;
+pub const CACHE_SCHEMA: u32 = 8;
 
 /// Canary translation units, analysed whenever the analysis configuration
 /// itself changes rather than the code it inspects. A change to `.clang-tidy`
@@ -325,20 +325,47 @@ pub fn run_blocking(
     let header_configuration = inventory
         .as_ref()
         .and_then(|inventory| inventory.configuration_hash(repo_root, &all_sources));
-    let include_membership = search.as_ref().map(|(hash, _)| hash.clone());
-    let configuration_hash =
+    let include_membership = search.as_ref().map(|search| search.0.clone());
+    let run_configuration =
         with_search_membership(header_configuration.clone(), include_membership.clone());
     let toolchain_started = Instant::now();
     let toolchain = toolchain_identity::identity_with_overrides(build_dir, environment);
     timing.toolchain_identity_seconds = toolchain_started.elapsed().as_secs_f64();
     let toolchain_hash = toolchain.as_ref().map(|(hash, _)| hash.clone());
-    let configuration_hash =
-        combine_configuration_identity(configuration_hash, toolchain_hash.clone());
-    let salt = compute_salt(&banner, &flags, configuration_hash.as_deref())
-        .filter(|_| foreign_roots.is_some());
+    let run_configuration =
+        combine_configuration_identity(run_configuration, toolchain_hash.clone());
+    let configuration_hash = combine_configuration_identity(
+        input_identity::HeaderInventory::analyzer_configuration_hash(repo_root, &all_sources),
+        toolchain_hash.clone(),
+    );
+    let tool_digest = toolchain_identity::analyzer_digest(&tool);
+    let configuration_text = input_identity::configuration_text(repo_root, &all_sources);
+    let lookups_modeled = configuration_text
+        .as_deref()
+        .is_some_and(known_analysis_args)
+        && [
+            "CL",
+            "_CL_",
+            "CPATH",
+            "CPLUS_INCLUDE_PATH",
+            "C_INCLUDE_PATH",
+            "OBJC_INCLUDE_PATH",
+        ]
+        .iter()
+        .all(|name| analyzer_env(name, environment).is_empty());
+    let salt = tool_digest
+        .as_ref()
+        .and_then(|digest| {
+            compute_salt(
+                &format!("{banner}\n{digest}"),
+                &flags,
+                configuration_hash.as_deref(),
+            )
+        })
+        .filter(|_| foreign_roots.is_some() && run_configuration.is_some() && lookups_modeled);
     let cache_identity = CacheIdentitySummary {
-        header_configuration_sha256: header_configuration,
-        include_membership_sha256: include_membership,
+        header_configuration_sha256: header_configuration.clone(),
+        include_membership_sha256: include_membership.clone(),
         toolchain_sha256: toolchain_hash,
         combined_configuration_sha256: configuration_hash.clone(),
         salt_sha256: salt.as_deref().map(|value| sha256_hex(value.as_bytes())),
@@ -405,8 +432,10 @@ pub fn run_blocking(
             "checkout ownership unavailable"
         } else if search.is_none() {
             "include search directory membership unavailable"
+        } else if !lookups_modeled {
+            "analysis configuration adds unmodeled compiler arguments"
         } else if salt.is_none() {
-            "analysis configuration unavailable"
+            "analysis configuration or tool inputs unavailable"
         } else {
             "no complete hashable translation-unit inputs"
         };
@@ -426,39 +455,28 @@ pub fn run_blocking(
     timing.freshness_seconds = ninja.freshness_seconds.get();
 
     let as_root = |root: String| format!("{}/", root.to_ascii_lowercase());
-    // The clang-tidy installation holds clang's own resource headers, which
-    // its version banner identifies.
+    // The analyzer digest covers its executable and default resource tree.
     let trusted: Vec<String> = toolchain
         .iter()
         .flat_map(|(_, roots)| roots.iter().cloned())
         .chain(tool_installation_root(&tool))
         .map(as_root)
         .collect();
-    let mut invocation = flags.join(" ");
-    for name in ["CL", "_CL_"] {
-        let supplied = environment
-            .iter()
-            .rev()
-            .find(|(key, _)| {
-                key.to_str()
-                    .is_some_and(|key| key.eq_ignore_ascii_case(name))
-            })
-            .map(|(_, value)| value.to_string_lossy().into_owned());
-        invocation.push(' ');
-        invocation.push_str(
-            &supplied
-                .or_else(|| std::env::var(name).ok())
-                .unwrap_or_default(),
-        );
-    }
-    invocation.push(' ');
-    invocation
-        .push_str(&input_identity::configuration_text(repo_root, &all_sources).unwrap_or_default());
+    let invocation = format!(
+        "{} {}",
+        flags.join(" "),
+        configuration_text.unwrap_or_default()
+    );
     let coverage = dependency_manifest::Coverage {
         invocation: invocation.to_ascii_lowercase(),
+        membership: search.as_ref(),
+        wide_membership: with_search_membership(
+            header_configuration.clone(),
+            include_membership.clone(),
+        ),
         roots: search
             .iter()
-            .flat_map(|(_, roots)| roots.iter().cloned())
+            .flat_map(|search| search.1.iter().cloned())
             .map(as_root)
             .chain(trusted.iter().cloned())
             .collect(),
@@ -524,6 +542,37 @@ pub fn run_blocking(
     let completed = AtomicUsize::new(0);
     let last_completion = Mutex::new(0.0_f64);
     let total = pending.len();
+    let revalidate = || -> anyhow::Result<()> {
+        let current_configuration = configuration_identity(
+            repo_root,
+            build_dir,
+            &all_sources,
+            &lookup_directories,
+            environment,
+        );
+        anyhow::ensure!(
+            toolchain_identity::analyzer_digest(&tool) == tool_digest,
+            "clang-tidy executable changed during analysis"
+        );
+        revalidate_cache_inputs(
+            &compile_db_path,
+            &compile_db_text,
+            run_configuration
+                .as_deref()
+                .context("missing captured cache configuration")?,
+            current_configuration.as_deref(),
+            &sources,
+            &commands,
+            salt.as_deref().context("missing captured cache salt")?,
+            &cache_keys,
+        )
+    };
+    if cache_enabled && pending.is_empty() {
+        let phase = Instant::now();
+        revalidate()?;
+        manifests.revalidate()?;
+        revalidation_seconds += phase.elapsed().as_secs_f64();
+    }
     let fresh = analyze_continuously(
         &pending,
         jobs,
@@ -555,25 +604,7 @@ pub fn run_blocking(
             }
             timing::progress_phase("input_revalidation", started);
             let phase = Instant::now();
-            let current_configuration = configuration_identity(
-                repo_root,
-                build_dir,
-                &all_sources,
-                &lookup_directories,
-                environment,
-            );
-            revalidate_cache_inputs(
-                &compile_db_path,
-                &compile_db_text,
-                configuration_hash
-                    .as_deref()
-                    .context("missing captured cache configuration")?,
-                current_configuration.as_deref(),
-                &sources,
-                &commands,
-                salt.as_deref().context("missing captured cache salt")?,
-                &cache_keys,
-            )?;
+            revalidate()?;
             manifests.revalidate()?;
             revalidation_seconds += phase.elapsed().as_secs_f64();
             let phase = Instant::now();
@@ -780,22 +811,6 @@ fn is_header(path: &str) -> bool {
         || lower.ends_with(".hpp")
         || lower.ends_with(".hxx")
         || lower.ends_with(".inl")
-}
-
-/// Files that live below a lookup directory, such as `-I app`, but that no
-/// translation unit includes. An unlisted extension stays an include input, so
-/// the list can only err towards analysing more.
-fn is_resource_asset(path: &str) -> bool {
-    const EXTENSIONS: &[&str] = &[
-        "qml", "qrc", "js", "mjs", "ts", "ui", "md", "json", "yml", "yaml", "toml", "png", "jpg",
-        "jpeg", "svg", "ico", "gif", "webp", "ttf", "otf", "woff", "woff2", "wav", "mp3", "ogg",
-        "rc", "po",
-    ];
-    path.rsplit_once('.').is_some_and(|(_, extension)| {
-        EXTENSIONS
-            .iter()
-            .any(|known| extension.eq_ignore_ascii_case(known))
-    })
 }
 
 fn is_source_or_header(path: &str) -> bool {
@@ -1271,9 +1286,7 @@ fn scope_for_base(
         .filter(|path| {
             let absolute = format!("{repo_root_norm}/{path}").to_ascii_lowercase();
             !unit_sources.contains(&absolute)
-                && (is_header(path)
-                    || (!is_resource_asset(path)
-                        && lookup_roots.iter().any(|root| absolute.starts_with(root))))
+                && (is_header(path) || lookup_roots.iter().any(|root| absolute.starts_with(root)))
         })
         .cloned()
         .collect();
@@ -1462,6 +1475,44 @@ fn compute_salt(
     ))
 }
 
+fn analyzer_env(
+    name: &str,
+    environment: &[(std::ffi::OsString, std::ffi::OsString)],
+) -> std::ffi::OsString {
+    environment
+        .iter()
+        .rev()
+        .find(|(key, _)| {
+            key.to_str()
+                .is_some_and(|key| key.eq_ignore_ascii_case(name))
+        })
+        .map(|(_, value)| value.clone())
+        .or_else(|| std::env::var_os(name))
+        .unwrap_or_default()
+}
+
+fn known_analysis_args(configuration: &str) -> bool {
+    // YAML can add search paths outside the compilation database. Admit only
+    // the repository's existing exception and preprocessor definition.
+    let config: Vec<&str> = configuration
+        .lines()
+        .filter(|line| !line.trim().is_empty() && !line.trim_start().starts_with('#'))
+        .collect();
+    config.iter().enumerate().all(|(index, line)| {
+        !line.contains("extraargs")
+            || (*line == "extraargs:"
+                && config.get(index + 1..index + 4)
+                    == Some(&[
+                        "  - '-xclang'",
+                        "  - '-fcxx-exceptions'",
+                        "  - '-d_xm_no_intrinsics_'",
+                    ])
+                && config
+                    .get(index + 4)
+                    .is_none_or(|next| !next.starts_with(char::is_whitespace)))
+    })
+}
+
 fn combine_configuration_identity(
     configuration: Option<String>,
     toolchain: Option<String>,
@@ -1488,7 +1539,7 @@ fn configuration_identity(
 ) -> Option<String> {
     let configuration = with_search_membership(
         input_identity::HeaderInventory::read(repo, build)?.configuration_hash(repo, sources),
-        input_identity::lookup_membership(repo, lookup_directories).map(|(hash, _)| hash),
+        input_identity::lookup_membership(repo, lookup_directories).map(|search| search.0),
     );
     combine_configuration_identity(
         configuration,
@@ -2797,7 +2848,7 @@ mod tests {
                     with_search_membership(
                         input_identity::HeaderInventory::read(repo, &build)
                             .and_then(|inventory| inventory.configuration_hash(repo, &sources)),
-                        input_identity::lookup_membership(repo, &search).map(|(hash, _)| hash),
+                        input_identity::lookup_membership(repo, &search).map(|search| search.0),
                     ),
                     hash_file(&normalize_root(&repo.join("compiler-input"))),
                 )
@@ -3626,8 +3677,8 @@ mod tests {
         assert_eq!(scope("docs/notes.md"), None);
         assert_eq!(
             scope("libs/view.qml"),
-            None,
-            "a resource below a lookup directory is no include input"
+            Some((2, true)),
+            "a path's extension cannot prove it is absent from preprocessor lookups"
         );
         assert_eq!(scope("libs/b.cpp"), Some((1, false)), "a unit source only");
     }
@@ -4273,12 +4324,20 @@ mod tests {
             "a header only clang opened, which Ninja never recorded"
         );
 
+        write("libs/unrelated.json", Some("{}\n"));
+        let unrelated = analyze();
+        assert_eq!((unrelated.analyzed, unrelated.replayed), (2, 2));
+        assert_ne!(
+            unrelated.cache_identity.include_membership_sha256,
+            replayed.cache_identity.include_membership_sha256,
+        );
+
         write("libs/absent.h", Some("\n"));
         let membership = analyze();
         assert_eq!(
             (membership.analyzed, membership.replayed),
-            (2, 0),
-            "a new header that a __has_include probe could find"
+            (2, 1),
+            "only the unit that names the previously absent candidate runs again"
         );
         std::fs::remove_file(repo.join("libs/absent.h")).unwrap();
         let restored = analyze();
