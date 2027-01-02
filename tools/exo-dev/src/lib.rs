@@ -1,6 +1,8 @@
 //! ExoSnap repository verification: which checks run for a change, in what order,
 //! what each depends on, and what a run may claim afterwards.
 
+#[cfg(windows)]
+pub mod artifact_cache;
 pub mod automation_policy;
 pub mod av_sync;
 pub mod benchmark;

@@ -40,7 +40,11 @@ env:
 jobs:
   cache-warm-debug:
     name: cache-warm (windows-x64-ninja-debug)
+    if: github.ref == 'refs/heads/next'
     runs-on: windows-2022
+    permissions:
+      contents: read
+      actions: read
     # First complete clang-tidy seed can take over two hours. Later runs
     # replay unchanged per-TU verdicts and refresh only invalidated inputs.
     # The initial uncached full-tree analysis can exceed 180 minutes once
@@ -72,19 +76,11 @@ jobs:
       - name: Build (windows-x64-ninja-debug)
         run: cmake --build --preset windows-x64-ninja-debug
 
-      # Pull requests can read next's cache scope, but their merge-ref caches
-      # are not shared with other PRs. Keep a full-tree verdict seed in next's
-      # branch scope so a PR's first run can replay unchanged TUs. The same
-      # per-TU input/toolchain validation as the required Debug gate is used.
-      - name: Restore blocking clang-tidy verdict cache
-        id: tidy-cache
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        # zizmor: ignore[cache-poisoning] -- only the protected next branch writes these validated verdicts
+      - name: Restore previous blocking clang-tidy generation
+        uses: ./.github/actions/restore-clang-tidy-generation
         with:
-          path: ${{ runner.temp }}/clang-tidy-cache
-          key: clang-tidy-blocking-${{ runner.os }}-${{ github.run_id }}-${{ github.run_attempt }}
-          restore-keys: |
-            clang-tidy-blocking-${{ runner.os }}-
+          base: ${{ github.sha }}
+          token: ${{ github.token }}
 
       - name: Warm blocking clang-tidy verdicts (full tree)
         shell: pwsh
@@ -99,15 +95,15 @@ jobs:
           --cache-dir $env:TIDY_CACHE --jobs 4
           --profile-path $env:TIDY_PROFILE
 
-      # Cache keys are immutable. A run-unique key retains the restored verdicts
-      # plus newly validated TUs even if a subset reports findings or fails.
-      # The next writer and PR restore by prefix without weakening any checks.
-      - name: Save blocking clang-tidy verdict cache
-        if: always() && steps.tidy-cache.outputs.cache-primary-key != '' && steps.tidy-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      # Only a completed full-tree run publishes a generation for this revision.
+      # Older protected generations remain available while this one is built.
+      - name: Publish blocking clang-tidy generation
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
+          name: clang-tidy-blocking-v15-${{ runner.os }}-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/clang-tidy-cache
-          key: ${{ steps.tidy-cache.outputs.cache-primary-key }}
+          retention-days: 7
+          if-no-files-found: warn
 
       - name: Retain full-tree clang-tidy warmup profile
         if: always()

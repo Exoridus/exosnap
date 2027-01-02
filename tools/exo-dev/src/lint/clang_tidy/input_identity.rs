@@ -245,8 +245,15 @@ impl HeaderInventory {
     /// clang-tidy can select for one of `sources`, and the header inventory.
     /// `None` when a configuration file exists but cannot be read.
     pub(super) fn configuration_hash(&self, repo: &Path, sources: &[String]) -> Option<String> {
+        let configuration = Self::analyzer_configuration_hash(repo, sources)?;
+        Some(super::sha256_hex(
+            format!("{configuration}\nheaders={}", self.hash).as_bytes(),
+        ))
+    }
+
+    pub(super) fn analyzer_configuration_hash(repo: &Path, sources: &[String]) -> Option<String> {
         let config = super::hash_file(&repo.join(".clang-tidy").to_string_lossy())?;
-        let mut identity = format!(".clang-tidy={config}\nheaders={}", self.hash);
+        let mut identity = format!(".clang-tidy={config}");
         // Appended only when present, so a tree without nested files keeps
         // the identity, and the cached verdicts, it had before they counted.
         for (directory, hash) in nested_configurations(repo, sources)? {
@@ -360,6 +367,13 @@ fn git_metadata_component(component: &str) -> bool {
 pub(super) fn is_git_metadata(path: &str) -> bool {
     path.split(['/', '\\']).any(git_metadata_component)
 }
+pub(super) fn unmodeled_dos_spelling(path: &str) -> bool {
+    cfg!(windows)
+        && path.split('/').any(|part| {
+            part.contains('~') || (!matches!(part, "." | "..") && part.ends_with(['.', ' ']))
+        })
+}
+
 fn lookup_name(name: &str) -> bool {
     !is_build_artifact(name)
 }
@@ -375,7 +389,7 @@ fn lookup_name(name: &str) -> bool {
 pub(super) fn lookup_membership(
     repo: &Path,
     directories: &BTreeSet<String>,
-) -> Option<(String, Vec<String>)> {
+) -> Option<SearchMembership> {
     let repository = super::normalize_root(repo).to_ascii_lowercase();
     let within =
         |path: &str, parent: &str| path == parent || path.starts_with(&format!("{parent}/"));
@@ -409,7 +423,35 @@ pub(super) fn lookup_membership(
     let hash = super::sha256_hex(
         &serde_json::to_vec(&(&selected, &absent, &walk.names, &walk.links)).ok()?,
     );
-    Some((hash, selected))
+    let mut names: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let unicode_names = cfg!(windows) && walk.names.iter().any(|name| !name.is_ascii());
+    for path in walk.names {
+        let path_key = if cfg!(windows) {
+            path.to_ascii_lowercase()
+        } else {
+            path.clone()
+        };
+        names.entry(path_key).or_default().push(path);
+    }
+    Some(SearchMembership(hash, selected, names, unicode_names))
+}
+
+pub(super) struct SearchMembership(
+    pub(super) String,
+    pub(super) Vec<String>,
+    BTreeMap<String, Vec<String>>,
+    pub(super) bool,
+);
+
+impl SearchMembership {
+    pub(super) fn spellings(&self, path: &str) -> Option<&[String]> {
+        let key = if cfg!(windows) {
+            path.to_ascii_lowercase()
+        } else {
+            path.to_string()
+        };
+        self.2.get(&key).map(Vec::as_slice)
+    }
 }
 
 #[cfg(test)]
@@ -634,7 +676,7 @@ mod tests {
             "build/missing",
         ]);
         let membership = || lookup_membership(root, &search).unwrap();
-        let (before, walked) = membership();
+        let SearchMembership(before, walked, ..) = membership();
         assert_eq!(
             walked,
             Vec::from_iter(directories(&[
@@ -677,7 +719,7 @@ mod tests {
             crate::test_support::write_files(root, &[(path, text)]);
             assert_ne!(membership().0, previous, "{path}");
         }
-        let (current, _) = membership();
+        let SearchMembership(current, ..) = membership();
         std::fs::remove_file(root.join("external/include/QtCore/QString")).unwrap();
         assert_ne!(membership().0, current, "removed extensionless header");
 

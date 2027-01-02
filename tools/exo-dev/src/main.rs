@@ -25,6 +25,22 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Copy a pinned dependency archive from the opt-in Windows shared cache.
+    #[cfg(windows)]
+    CacheArchive {
+        #[arg(long)]
+        store: PathBuf,
+        #[arg(long)]
+        sha256: String,
+        #[arg(long)]
+        output: PathBuf,
+        /// Seed from a local archive with the same pin.
+        #[arg(long, conflicts_with = "url")]
+        seed: Option<PathBuf>,
+        /// HTTPS sources in fallback order.
+        #[arg(long)]
+        url: Vec<String>,
+    },
     /// Apply a dependency patch, accepting an already patched source tree.
     ApplyDependencyPatch {
         #[arg(long)]
@@ -514,8 +530,11 @@ enum PrCommand {
 struct TestArgs {
     /// Build only these CMake targets before testing. Repeat for multiple
     /// targets. Pass `auto` to build the executables of the selected tests.
-    #[arg(long = "build-target")]
+    #[arg(long = "build-target", conflicts_with = "full_build")]
     build_targets: Vec<String>,
+    /// Build the complete tree even when a test filter is provided.
+    #[arg(long)]
+    full_build: bool,
     /// Existing CMake build tree configured in this checkout, relative to its root.
     #[arg(long, default_value = "build/windows-x64-ninja-debug")]
     build_dir: PathBuf,
@@ -671,8 +690,8 @@ enum LintCommand {
         /// debug preset.
         #[arg(long, default_value = "build/windows-x64-ninja-debug")]
         build_dir: PathBuf,
-        /// Git revision to diff against. When given, only the affected
-        /// translation units are analysed. Omit for a full-tree pass.
+        /// Git revision used by the quick preflight and for change-specific
+        /// checks. The blocking pass always covers the complete database.
         #[arg(long)]
         base: Option<String>,
         /// Check direct changed sources without global cache preparation.
@@ -939,6 +958,17 @@ fn run_cli() -> anyhow::Result<ExitCode> {
     let cwd = std::env::current_dir()?;
     let repo_root = Git::discover(&cwd).context("not inside a git work tree")?;
     match cli.command {
+        #[cfg(windows)]
+        Command::CacheArchive {
+            store,
+            sha256,
+            output,
+            seed,
+            url,
+        } => {
+            exo_dev::artifact_cache::materialize(&store, &sha256, &output, seed.as_deref(), &url)?;
+            Ok(ExitCode::SUCCESS)
+        }
         Command::ApplyDependencyPatch {
             source,
             patch,
@@ -1615,6 +1645,12 @@ fn test(repo_root: &std::path::Path, args: TestArgs) -> anyhow::Result<ExitCode>
         );
     }
 
+    let build_targets =
+        if args.build_targets.is_empty() && !args.full_build && !args.filter.is_empty() {
+            vec![runner::AUTO_BUILD_TARGETS.to_string()]
+        } else {
+            args.build_targets
+        };
     let options = runner::Options {
         build_dir: args.build_dir,
         config: args.config,
@@ -1624,7 +1660,7 @@ fn test(repo_root: &std::path::Path, args: TestArgs) -> anyhow::Result<ExitCode>
         jobs: args.jobs,
         no_build: args.no_build,
         allow_stale: args.allow_stale,
-        build_targets: args.build_targets,
+        build_targets,
         ..runner::Options::new(repo_root)
     };
     let result = runner::run(&options, &RealHost::default(), &mut Console::live());

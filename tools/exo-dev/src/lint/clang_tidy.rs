@@ -14,17 +14,9 @@
 //! build tree and outside `third_party/` (`app/`, `apps/`, `libs/`, `tools/`,
 //! `tests/`).
 //!
-//! `base` restricts that set to what a change actually affects: the changed
-//! translation units themselves, plus every translation unit that includes a
-//! changed header (resolved from Ninja's recorded dependency graph, so a
-//! header edit still reaches its consumers), plus the canary units below when
-//! the analysis configuration itself is what changed. A full-tree pass
-//! measures hours of CPU time, nearly all of it clang re-parsing Qt headers,
-//! which is why CI runs the change-scoped form and the full form is a local /
-//! on-demand operation.
-//!
-//! CMake and preset changes select the full tree because compiler definitions,
-//! options and include paths can change findings without changing sources.
+//! The blocking pass covers the complete database. `base` checks change-specific
+//! prerequisites such as canary registration. Per-unit proofs restrict fresh
+//! analysis to units whose verdicts cannot be replayed.
 //!
 //! Analyser note. clang-tidy registers the entire clang-analyzer core package
 //! as soon as any `clang-analyzer-*` check is requested;
@@ -73,7 +65,7 @@ use crate::lint::{
 /// validated or stored. A change to the dependency manifest format bumps
 /// `dependency_manifest::MANIFEST_SCHEMA` instead. Nothing else enforces the
 /// bump.
-pub const CACHE_SCHEMA: u32 = 7;
+pub const CACHE_SCHEMA: u32 = 15;
 
 /// Canary translation units, analysed whenever the analysis configuration
 /// itself changes rather than the code it inspects. A change to `.clang-tidy`
@@ -168,9 +160,9 @@ impl ClangTidyReport {
 /// manifest still matches is not analysed again; its stored diagnostics are
 /// replayed instead. The lookup key covers the source content, the complete
 /// command identities, every `.clang-tidy`, [`CACHE_SCHEMA`], the check list,
-/// the tool version banner, header and include lookup directory membership,
-/// and the toolchain identity. The manifest covers the content and physical
-/// target of every file clang opened for any of the unit's commands.
+/// the analyzer and the toolchain. The manifest covers the content and
+/// physical target of every file clang opened for any of the unit's commands
+/// and the possible outcomes of its include lookups.
 /// Unhashable or uncovered inputs are cache misses.
 /// Keep inputs stable throughout analysis. Completed results are revalidated
 /// in periodic checkpoints before they are cached. Drift aborts the run and
@@ -261,6 +253,14 @@ pub fn run_blocking(
     };
 
     let (lookup_directories, unsearchable) = lookup_directories(&entries, &all_sources);
+    let scope_directories = if unsearchable.is_empty() {
+        std::borrow::Cow::Borrowed(&lookup_directories)
+    } else {
+        // An unknown search option can expose a repository file of any extension.
+        let mut roots = lookup_directories.clone();
+        roots.insert(repo_root_norm.clone());
+        std::borrow::Cow::Owned(roots)
+    };
     let mut already_read_graph: Option<HashMap<String, Vec<String>>> = None;
     let mut captured_identity = None;
     let mut include_inputs_changed = false;
@@ -273,17 +273,13 @@ pub fn run_blocking(
                 &build_dir_norm,
                 base,
                 &all_sources,
-                &lookup_directories,
+                &scope_directories,
                 &obj_to_source,
                 &ninja,
                 &mut timing,
             )? {
                 BaseScope::Nothing(message) => {
-                    timing.scope_seconds = phase.elapsed().as_secs_f64();
-                    timing.wall_seconds = started.elapsed().as_secs_f64();
-                    let mut report = ClangTidyReport::skipped(&message, cache_dir);
-                    report.timing = timing;
-                    return Ok(report);
+                    (all_sources.clone(), format!("full tree: {message}"))
                 }
                 BaseScope::Scoped {
                     sources,
@@ -325,20 +321,47 @@ pub fn run_blocking(
     let header_configuration = inventory
         .as_ref()
         .and_then(|inventory| inventory.configuration_hash(repo_root, &all_sources));
-    let include_membership = search.as_ref().map(|(hash, _)| hash.clone());
-    let configuration_hash =
+    let include_membership = search.as_ref().map(|search| search.0.clone());
+    let run_configuration =
         with_search_membership(header_configuration.clone(), include_membership.clone());
     let toolchain_started = Instant::now();
     let toolchain = toolchain_identity::identity_with_overrides(build_dir, environment);
     timing.toolchain_identity_seconds = toolchain_started.elapsed().as_secs_f64();
     let toolchain_hash = toolchain.as_ref().map(|(hash, _)| hash.clone());
-    let configuration_hash =
-        combine_configuration_identity(configuration_hash, toolchain_hash.clone());
-    let salt = compute_salt(&banner, &flags, configuration_hash.as_deref())
-        .filter(|_| foreign_roots.is_some());
+    let run_configuration =
+        combine_configuration_identity(run_configuration, toolchain_hash.clone());
+    let configuration_hash = combine_configuration_identity(
+        input_identity::HeaderInventory::analyzer_configuration_hash(repo_root, &all_sources),
+        toolchain_hash.clone(),
+    );
+    let analyzer_identity = toolchain_identity::analyzer_identity(&tool);
+    let configuration_text = input_identity::configuration_text(repo_root, &all_sources);
+    let lookups_modeled = configuration_text
+        .as_deref()
+        .is_some_and(known_analysis_args)
+        && [
+            "CL",
+            "_CL_",
+            "CPATH",
+            "CPLUS_INCLUDE_PATH",
+            "C_INCLUDE_PATH",
+            "OBJC_INCLUDE_PATH",
+        ]
+        .iter()
+        .all(|name| analyzer_env(name, environment).is_empty());
+    let salt = analyzer_identity
+        .as_ref()
+        .and_then(|(digest, _)| {
+            compute_salt(
+                &format!("{banner}\n{digest}"),
+                &flags,
+                configuration_hash.as_deref(),
+            )
+        })
+        .filter(|_| foreign_roots.is_some() && run_configuration.is_some() && lookups_modeled);
     let cache_identity = CacheIdentitySummary {
-        header_configuration_sha256: header_configuration,
-        include_membership_sha256: include_membership,
+        header_configuration_sha256: header_configuration.clone(),
+        include_membership_sha256: include_membership.clone(),
         toolchain_sha256: toolchain_hash,
         combined_configuration_sha256: configuration_hash.clone(),
         salt_sha256: salt.as_deref().map(|value| sha256_hex(value.as_bytes())),
@@ -351,13 +374,11 @@ pub fn run_blocking(
     }));
     timing.configuration_identity_seconds = configuration_started.elapsed().as_secs_f64();
 
-    // Ninja's records miss what only clang includes, so they cannot prove
-    // which units a changed include input reaches. Every unit is looked up
-    // instead, and only those whose manifests no longer match run again.
-    if include_inputs_changed && salt.is_some() && sources.len() < all_sources.len() {
+    // Ninja cannot bound clang-only lookups. Even a source with no tracked
+    // changes may have different generated inputs or compiler options.
+    if include_inputs_changed && sources.len() < all_sources.len() {
         sources = all_sources.clone();
-        scope_desc =
-            format!("full tree with manifest replay: {scope_desc}, include inputs changed");
+        scope_desc = format!("full tree: {scope_desc}, include inputs changed");
     }
 
     let hashing = Instant::now();
@@ -405,8 +426,10 @@ pub fn run_blocking(
             "checkout ownership unavailable"
         } else if search.is_none() {
             "include search directory membership unavailable"
+        } else if !lookups_modeled {
+            "analysis configuration adds unmodeled compiler arguments"
         } else if salt.is_none() {
-            "analysis configuration unavailable"
+            "analysis configuration or tool inputs unavailable"
         } else {
             "no complete hashable translation-unit inputs"
         };
@@ -426,39 +449,32 @@ pub fn run_blocking(
     timing.freshness_seconds = ninja.freshness_seconds.get();
 
     let as_root = |root: String| format!("{}/", root.to_ascii_lowercase());
-    // The clang-tidy installation holds clang's own resource headers, which
-    // its version banner identifies.
+    // The analyzer digest covers its executable and default resource tree.
     let trusted: Vec<String> = toolchain
         .iter()
         .flat_map(|(_, roots)| roots.iter().cloned())
-        .chain(tool_installation_root(&tool))
+        .chain(
+            analyzer_identity
+                .iter()
+                .filter_map(|(_, resources)| resources.clone()),
+        )
         .map(as_root)
         .collect();
-    let mut invocation = flags.join(" ");
-    for name in ["CL", "_CL_"] {
-        let supplied = environment
-            .iter()
-            .rev()
-            .find(|(key, _)| {
-                key.to_str()
-                    .is_some_and(|key| key.eq_ignore_ascii_case(name))
-            })
-            .map(|(_, value)| value.to_string_lossy().into_owned());
-        invocation.push(' ');
-        invocation.push_str(
-            &supplied
-                .or_else(|| std::env::var(name).ok())
-                .unwrap_or_default(),
-        );
-    }
-    invocation.push(' ');
-    invocation
-        .push_str(&input_identity::configuration_text(repo_root, &all_sources).unwrap_or_default());
+    let invocation = format!(
+        "{} {}",
+        flags.join(" "),
+        configuration_text.unwrap_or_default()
+    );
     let coverage = dependency_manifest::Coverage {
         invocation: invocation.to_ascii_lowercase(),
+        membership: search.as_ref(),
+        wide_membership: with_search_membership(
+            header_configuration.clone(),
+            include_membership.clone(),
+        ),
         roots: search
             .iter()
-            .flat_map(|(_, roots)| roots.iter().cloned())
+            .flat_map(|search| search.1.iter().cloned())
             .map(as_root)
             .chain(trusted.iter().cloned())
             .collect(),
@@ -524,6 +540,37 @@ pub fn run_blocking(
     let completed = AtomicUsize::new(0);
     let last_completion = Mutex::new(0.0_f64);
     let total = pending.len();
+    let revalidate = || -> anyhow::Result<()> {
+        let current_configuration = configuration_identity(
+            repo_root,
+            build_dir,
+            &all_sources,
+            &lookup_directories,
+            environment,
+        );
+        anyhow::ensure!(
+            toolchain_identity::analyzer_identity(&tool) == analyzer_identity,
+            "clang-tidy executable changed during analysis"
+        );
+        revalidate_cache_inputs(
+            &compile_db_path,
+            &compile_db_text,
+            run_configuration
+                .as_deref()
+                .context("missing captured cache configuration")?,
+            current_configuration.as_deref(),
+            &sources,
+            &commands,
+            salt.as_deref().context("missing captured cache salt")?,
+            &cache_keys,
+        )
+    };
+    if cache_enabled && pending.is_empty() {
+        let phase = Instant::now();
+        revalidate()?;
+        manifests.revalidate()?;
+        revalidation_seconds += phase.elapsed().as_secs_f64();
+    }
     let fresh = analyze_continuously(
         &pending,
         jobs,
@@ -555,25 +602,7 @@ pub fn run_blocking(
             }
             timing::progress_phase("input_revalidation", started);
             let phase = Instant::now();
-            let current_configuration = configuration_identity(
-                repo_root,
-                build_dir,
-                &all_sources,
-                &lookup_directories,
-                environment,
-            );
-            revalidate_cache_inputs(
-                &compile_db_path,
-                &compile_db_text,
-                configuration_hash
-                    .as_deref()
-                    .context("missing captured cache configuration")?,
-                current_configuration.as_deref(),
-                &sources,
-                &commands,
-                salt.as_deref().context("missing captured cache salt")?,
-                &cache_keys,
-            )?;
+            revalidate()?;
             manifests.revalidate()?;
             revalidation_seconds += phase.elapsed().as_secs_f64();
             let phase = Instant::now();
@@ -782,22 +811,6 @@ fn is_header(path: &str) -> bool {
         || lower.ends_with(".inl")
 }
 
-/// Files that live below a lookup directory, such as `-I app`, but that no
-/// translation unit includes. An unlisted extension stays an include input, so
-/// the list can only err towards analysing more.
-fn is_resource_asset(path: &str) -> bool {
-    const EXTENSIONS: &[&str] = &[
-        "qml", "qrc", "js", "mjs", "ts", "ui", "md", "json", "yml", "yaml", "toml", "png", "jpg",
-        "jpeg", "svg", "ico", "gif", "webp", "ttf", "otf", "woff", "woff2", "wav", "mp3", "ogg",
-        "rc", "po",
-    ];
-    path.rsplit_once('.').is_some_and(|(_, extension)| {
-        EXTENSIONS
-            .iter()
-            .any(|known| extension.eq_ignore_ascii_case(known))
-    })
-}
-
 fn is_source_or_header(path: &str) -> bool {
     let lower = path.to_ascii_lowercase();
     lower.ends_with(".cpp")
@@ -876,17 +889,14 @@ fn normalize_root(path: &Path) -> String {
     normalize_segments(&path).trim_end_matches('/').to_string()
 }
 
-/// The installation root of `tool`, spelled as clang prints the resource
-/// headers below it. A Visual Studio environment can hand over the tool in
-/// 8.3 short names or through a link, so the path is resolved first.
-fn tool_installation_root(tool: &Path) -> Option<String> {
-    tool.parent()
-        .and_then(Path::parent)
-        .map(normalize_directory)
-}
-
 fn normalize_directory(path: &Path) -> String {
     normalize_root(&std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()))
+}
+
+#[cfg(test)]
+fn manifest_fixture_tempdir() -> std::io::Result<tempfile::TempDir> {
+    // These fixtures exercise replay. The DOS alias refusal has its own tests.
+    tempfile::tempdir_in(std::fs::canonicalize(std::env::temp_dir())?)
 }
 
 fn is_rooted(path: &str) -> bool {
@@ -1183,8 +1193,8 @@ enum BaseScope {
         /// cache-key step does not pay to read it again.
         dep_graph: Option<HashMap<String, Vec<String>>>,
         identity: Option<Box<input_identity::Snapshot>>,
-        /// Whether a changed file other than a unit source lies where an include
-        /// lookup can find it. Ninja-recorded consumers cannot bound its effect.
+        /// Whether a changed file may be opened by another unit, even if it
+        /// also has its own compile command. Ninja cannot bound its effect.
         includes_changed: bool,
     },
 }
@@ -1206,7 +1216,7 @@ fn scope_for_base(
     let (code, stdout) = git.run(&[
         "diff",
         "--name-status",
-        "--diff-filter=ACMRD",
+        "--diff-filter=ACMRDT",
         base,
         "--",
         ".",
@@ -1256,12 +1266,8 @@ fn scope_for_base(
             includes_changed: false,
         });
     }
-    // Any file an include lookup can reach is an analysis input, whatever its
-    // extension: a header anywhere, or any file below a lookup directory.
-    let unit_sources: HashSet<String> = all_sources
-        .iter()
-        .map(|source| source.to_ascii_lowercase())
-        .collect();
+    // A unit's own compile command cannot rule out other units opening it
+    // through #include or #embed.
     let lookup_roots: Vec<String> = lookup_directories
         .iter()
         .map(|directory| format!("{}/", directory.to_ascii_lowercase()))
@@ -1270,13 +1276,13 @@ fn scope_for_base(
         .iter()
         .filter(|path| {
             let absolute = format!("{repo_root_norm}/{path}").to_ascii_lowercase();
-            !unit_sources.contains(&absolute)
-                && (is_header(path)
-                    || (!is_resource_asset(path)
-                        && lookup_roots.iter().any(|root| absolute.starts_with(root))))
+            is_header(path) || lookup_roots.iter().any(|root| absolute.starts_with(root))
         })
         .cloned()
         .collect();
+    let unmodeled_file_change = changed_all
+        .iter()
+        .any(|path| !include_inputs.contains(path));
     let changed: Vec<String> = changed_all
         .iter()
         .filter(|f| is_source_or_header(f) || include_inputs.contains(f))
@@ -1299,9 +1305,13 @@ fn scope_for_base(
         .map(|directory| format!("{repo_root_norm}/{directory}").to_ascii_lowercase())
         .collect();
 
-    if changed.is_empty() && canary_hit.is_empty() && configured_directories.is_empty() {
+    if !unmodeled_file_change
+        && changed.is_empty()
+        && canary_hit.is_empty()
+        && configured_directories.is_empty()
+    {
         return Ok(BaseScope::Nothing(format!(
-            "No C/C++ sources or headers changed since {base} - nothing to analyse."
+            "no tracked changes since {base}"
         )));
     }
 
@@ -1336,6 +1346,18 @@ fn scope_for_base(
                 );
             }
         }
+    }
+
+    if unmodeled_file_change {
+        // Absolute and parent-relative lookups, including #embed, can
+        // access a tracked resource outside the known search directories.
+        return Ok(BaseScope::Scoped {
+            sources: all_sources.to_vec(),
+            description: format!("full tree: unmodeled input changed since {base}"),
+            dep_graph: None,
+            identity: None,
+            includes_changed: true,
+        });
     }
 
     let changed_headers: Vec<&String> = include_inputs.iter().collect();
@@ -1413,7 +1435,7 @@ fn scope_for_base(
     if affected.is_empty() {
         if include_inputs.is_empty() {
             return Ok(BaseScope::Nothing(format!(
-                "No analysable translation unit is affected by the changes since {base}."
+                "no direct consumers in the compilation database for changes since {base}"
             )));
         }
         // A changed include input without a Ninja-recorded consumer may still
@@ -1462,6 +1484,44 @@ fn compute_salt(
     ))
 }
 
+fn analyzer_env(
+    name: &str,
+    environment: &[(std::ffi::OsString, std::ffi::OsString)],
+) -> std::ffi::OsString {
+    environment
+        .iter()
+        .rev()
+        .find(|(key, _)| {
+            key.to_str()
+                .is_some_and(|key| key.eq_ignore_ascii_case(name))
+        })
+        .map(|(_, value)| value.clone())
+        .or_else(|| std::env::var_os(name))
+        .unwrap_or_default()
+}
+
+fn known_analysis_args(configuration: &str) -> bool {
+    // YAML can add search paths outside the compilation database. Admit only
+    // the repository's existing exception and preprocessor definition.
+    let config: Vec<&str> = configuration
+        .lines()
+        .filter(|line| !line.trim().is_empty() && !line.trim_start().starts_with('#'))
+        .collect();
+    config.iter().enumerate().all(|(index, line)| {
+        !line.contains("extraargs")
+            || (*line == "extraargs:"
+                && config.get(index + 1..index + 4)
+                    == Some(&[
+                        "  - '-xclang'",
+                        "  - '-fcxx-exceptions'",
+                        "  - '-d_xm_no_intrinsics_'",
+                    ])
+                && config
+                    .get(index + 4)
+                    .is_none_or(|next| !next.starts_with(char::is_whitespace)))
+    })
+}
+
 fn combine_configuration_identity(
     configuration: Option<String>,
     toolchain: Option<String>,
@@ -1488,7 +1548,7 @@ fn configuration_identity(
 ) -> Option<String> {
     let configuration = with_search_membership(
         input_identity::HeaderInventory::read(repo, build)?.configuration_hash(repo, sources),
-        input_identity::lookup_membership(repo, lookup_directories).map(|(hash, _)| hash),
+        input_identity::lookup_membership(repo, lookup_directories).map(|search| search.0),
     );
     combine_configuration_identity(
         configuration,
@@ -1519,7 +1579,19 @@ fn lookup_directories(
         .filter(|entry| sources.contains(entry.file.as_str()))
     {
         match dependency_manifest::search_directories(&entry.command_line) {
-            Ok(found) => directories.extend(found),
+            Ok(found) => {
+                if found
+                    .iter()
+                    .any(|path| input_identity::unmodeled_dos_spelling(path))
+                {
+                    unsearchable.insert(entry.file.clone());
+                }
+                directories.extend(
+                    found
+                        .into_iter()
+                        .filter(|path| !input_identity::unmodeled_dos_spelling(path)),
+                );
+            }
             Err(_) => {
                 unsearchable.insert(entry.file.clone());
             }
@@ -2015,16 +2087,46 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    fn the_tool_root_is_the_physical_installation_clang_reports() {
+    fn scope_keeps_other_roots_from_a_command_with_an_unsupported_alias() {
+        let sources = vec!["C:/repo/src.cpp".to_string()];
+        let entries = parse_compile_db(
+            &serde_json::json!([{
+                "directory": "C:/repo/build",
+                "file": sources[0],
+                "command": "cl.exe /I../assets /I../LONGFO~1 /c"
+            }])
+            .to_string(),
+        )
+        .unwrap();
+        let (directories, unsearchable) = lookup_directories(&entries, &sources);
+        assert!(directories.contains("C:/repo/assets"));
+        assert!(!directories.contains("C:/repo/LONGFO~1"));
+        assert!(unsearchable.contains(&sources[0]));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn only_the_fingerprinted_analyzer_resource_tree_is_trusted() {
         let dir = tempfile::tempdir().unwrap();
         let physical = dir.path().join("physical-llvm");
-        std::fs::create_dir_all(physical.join("bin")).unwrap();
+        let binary = physical.join("bin/clang-tidy.exe");
+        let resources = physical.join("lib/clang");
+        std::fs::create_dir_all(binary.parent().unwrap()).unwrap();
+        std::fs::write(&binary, b"executable").unwrap();
         let alias = dir.path().join("llvm-alias");
         crate::test_support::create_junction(&alias, &physical);
-        let root = tool_installation_root(&alias.join("bin/clang-tidy.exe")).unwrap();
+        let tool = alias.join("bin/clang-tidy.exe");
+        assert!(
+            toolchain_identity::analyzer_identity(&tool)
+                .unwrap()
+                .1
+                .is_none()
+        );
+        std::fs::create_dir_all(&resources).unwrap();
+        let (_, root) = toolchain_identity::analyzer_identity(&tool).unwrap();
         assert_eq!(
-            root.to_ascii_lowercase(),
-            normalize_directory(&physical).to_ascii_lowercase()
+            root.as_deref(),
+            Some(normalize_directory(&resources).as_str())
         );
     }
 
@@ -2752,7 +2854,7 @@ mod tests {
             "nested-configuration-changed",
             "nested-configuration-removed",
         ] {
-            let dir = tempfile::tempdir().unwrap();
+            let dir = manifest_fixture_tempdir().unwrap();
             let repo = dir.path();
             let build = repo.join("build");
             std::fs::create_dir_all(repo.join("libs")).unwrap();
@@ -2797,7 +2899,7 @@ mod tests {
                     with_search_membership(
                         input_identity::HeaderInventory::read(repo, &build)
                             .and_then(|inventory| inventory.configuration_hash(repo, &sources)),
-                        input_identity::lookup_membership(repo, &search).map(|(hash, _)| hash),
+                        input_identity::lookup_membership(repo, &search).map(|search| search.0),
                     ),
                     hash_file(&normalize_root(&repo.join("compiler-input"))),
                 )
@@ -3567,6 +3669,7 @@ mod tests {
             ("libs/table.inc", "old\n"),
             ("libs/b.cpp", "old\n"),
             ("docs/notes.md", "old\n"),
+            ("assets/resource.bin", "old\n"),
             ("libs/view.qml", "old\n"),
         ]);
         let root = normalize_root(dir.path());
@@ -3623,13 +3726,18 @@ mod tests {
             Some((2, true)),
             "an include input without a header extension"
         );
-        assert_eq!(scope("docs/notes.md"), None);
+        assert_eq!(scope("docs/notes.md"), Some((2, true)));
+        assert_eq!(scope("assets/resource.bin"), Some((2, true)));
         assert_eq!(
             scope("libs/view.qml"),
-            None,
-            "a resource below a lookup directory is no include input"
+            Some((2, true)),
+            "a path's extension cannot prove it is absent from preprocessor lookups"
         );
-        assert_eq!(scope("libs/b.cpp"), Some((1, false)), "a unit source only");
+        assert_eq!(
+            scope("libs/b.cpp"),
+            Some((1, true)),
+            "other units may open a file that has its own compile command"
+        );
     }
 
     #[test]
@@ -3854,7 +3962,7 @@ mod tests {
     }
 
     #[test]
-    fn scope_for_base_selects_the_units_a_nested_configuration_change_can_affect() {
+    fn scope_for_base_checks_unmodeled_nested_configuration_inputs() {
         for (setup, change) in [
             (None, Some("WarningsAsErrors: '*'\n")),
             (
@@ -3910,7 +4018,7 @@ mod tests {
             let BaseScope::Scoped { sources, .. } = scope else {
                 panic!("a nested configuration change must not skip analysis");
             };
-            assert_eq!(sources, all_sources[..2].to_vec());
+            assert_eq!(sources, all_sources);
         }
     }
 
@@ -4273,12 +4381,20 @@ mod tests {
             "a header only clang opened, which Ninja never recorded"
         );
 
+        write("libs/unrelated.json", Some("{}\n"));
+        let unrelated = analyze();
+        assert_eq!((unrelated.analyzed, unrelated.replayed), (2, 2));
+        assert_ne!(
+            unrelated.cache_identity.include_membership_sha256,
+            replayed.cache_identity.include_membership_sha256,
+        );
+
         write("libs/absent.h", Some("\n"));
         let membership = analyze();
         assert_eq!(
             (membership.analyzed, membership.replayed),
-            (2, 0),
-            "a new header that a __has_include probe could find"
+            (2, 1),
+            "only the unit that names the previously absent candidate runs again"
         );
         std::fs::remove_file(repo.join("libs/absent.h")).unwrap();
         let restored = analyze();
@@ -4308,6 +4424,34 @@ mod tests {
             (scoped.analyzed, scoped.replayed),
             (2, 1),
             "the clang-only consumer runs again and the other unit replays"
+        );
+
+        let status = std::process::Command::new("cmake")
+            .arg("--build")
+            .arg(&build)
+            .envs(environment.iter().map(|(name, value)| (name, value)))
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let mut uncached_environment = environment.clone();
+        uncached_environment.push(("CL".into(), "/DEXO_DEV_SCOPE_PROBE".into()));
+        let uncached = run_blocking(
+            repo,
+            &build,
+            Some("HEAD"),
+            &cache,
+            1,
+            None,
+            false,
+            Some(&tool),
+            &uncached_environment,
+        )
+        .unwrap();
+        assert!(!uncached.cache_enabled && uncached.ok(), "{uncached:?}");
+        assert_eq!(
+            (uncached.analyzed, uncached.replayed),
+            (2, 0),
+            "the clang-only consumer must still run"
         );
     }
 

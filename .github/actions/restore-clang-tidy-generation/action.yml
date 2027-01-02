@@ -1,0 +1,61 @@
+name: Restore clang-tidy generation
+description: Restore verdicts from a successful protected next warmup run
+inputs:
+  base:
+    description: Revision to prefer when a matching generation exists
+    required: true
+  token:
+    description: Repository token with Actions read access
+    required: true
+outputs:
+  cache-hit:
+    description: True when the restored generation matches the preferred revision
+    value: ${{ steps.restore.outputs.cache-hit }}
+  cache-matched-key:
+    description: Name of the restored artifact if any
+    value: ${{ steps.restore.outputs.cache-matched-key }}
+  cache-primary-key:
+    description: Preferred generation prefix
+    value: ${{ steps.restore.outputs.cache-primary-key }}
+runs:
+  using: composite
+  steps:
+    - id: restore
+      shell: pwsh
+      env:
+        GH_TOKEN: ${{ inputs.token }}
+        TIDY_BASE: ${{ inputs.base }}
+        TIDY_PREFIX: clang-tidy-blocking-v15-${{ runner.os }}
+      run: |
+        "cache-primary-key=$env:TIDY_PREFIX-$env:TIDY_BASE" >> $env:GITHUB_OUTPUT
+        $endpoint = "repos/$env:GITHUB_REPOSITORY/actions/workflows/cache-warm.yml/runs?branch=next&status=success&per_page=6"
+        $json = gh api $endpoint
+        if ($LASTEXITCODE -ne 0) {
+          Write-Warning 'Could not list next warmups. Analysis will run with a cold cache.'
+          exit 0
+        }
+
+        $runs = (($json -join [Environment]::NewLine) | ConvertFrom-Json).workflow_runs |
+          Where-Object {
+            $_.head_branch -ceq 'next' -and $_.head_repository.full_name -ieq $env:GITHUB_REPOSITORY -and
+              $_.conclusion -eq 'success' -and $_.event -in @('push', 'workflow_dispatch')
+          } |
+          Sort-Object -Stable -Descending { $_.head_sha -eq $env:TIDY_BASE }
+
+        foreach ($run in $runs) {
+          $name = "$env:TIDY_PREFIX-$($run.head_sha)-$($run.id)-$($run.run_attempt)"
+          $stage = Join-Path $env:RUNNER_TEMP "tidy-generation-$($run.id)-$($run.run_attempt)"
+          gh run download $run.id --repo $env:GITHUB_REPOSITORY --name $name --dir $stage
+          if ($LASTEXITCODE -ne 0) { continue }
+
+          # Run identity comes from the repository API. Only a completed download
+          # from that run becomes visible to the analyzer.
+          Move-Item -LiteralPath $stage -Destination (Join-Path $env:RUNNER_TEMP 'clang-tidy-cache')
+          "cache-matched-key=$name" >> $env:GITHUB_OUTPUT
+          "cache-hit=$($run.head_sha -eq $env:TIDY_BASE)".ToLowerInvariant() >> $env:GITHUB_OUTPUT
+          exit 0
+        }
+
+        Write-Host 'No compatible next warmup artifact found. Analysis will run with a cold cache.'
+        # The pwsh step wrapper otherwise propagates the last gh exit status.
+        exit 0

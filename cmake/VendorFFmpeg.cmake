@@ -40,13 +40,28 @@ set(EXOSNAP_FFMPEG_SWRESAMPLE_MAJOR 7)
 
 # IMPORTANT: pin an immutable release tag, never a rolling one. Assets under a
 # versioned release tag are immutable, so the SHA256 pin is stable.
+set(EXOSNAP_FFMPEG_ARCHIVE_URL "https://github.com/Exoridus/exosnap-ffmpeg-build/releases/download/${EXOSNAP_FFMPEG_PACKAGE_TAG}/ffmpeg-${EXOSNAP_FFMPEG_UPSTREAM_TAG}-win64-lgpl-shared.zip")
+set(EXOSNAP_FFMPEG_ARCHIVE_SHA256 "3E5319F8086D18A09540C1ADDA0E8EEFC1A44CCFE028745B21EA6111E1212125")
+set(_ffmpeg_url "${EXOSNAP_FFMPEG_ARCHIVE_URL}")
+if(WIN32 AND NOT "$ENV{EXOSNAP_SHARED_CACHE_DIR}" STREQUAL ""
+        AND NOT FETCHCONTENT_SOURCE_DIR_FFMPEG_PREBUILT AND NOT FETCHCONTENT_FULLY_DISCONNECTED)
+    include("${CMAKE_CURRENT_LIST_DIR}/exosnap_shared_archive.cmake")
+    file(MAKE_DIRECTORY "${CMAKE_BINARY_DIR}/CMakeFiles")
+    get_filename_component(_ffmpeg_name "${EXOSNAP_FFMPEG_ARCHIVE_URL}" NAME)
+    set(_ffmpeg_staged "${CMAKE_BINARY_DIR}/CMakeFiles/${_ffmpeg_name}")
+    exosnap_shared_archive("${_ffmpeg_staged}" "${EXOSNAP_FFMPEG_ARCHIVE_SHA256}" "${EXOSNAP_FFMPEG_ARCHIVE_URL}")
+    set(_ffmpeg_url "${_ffmpeg_staged}")
+endif()
 FetchContent_Declare(
     ffmpeg_prebuilt
-    URL      "https://github.com/Exoridus/exosnap-ffmpeg-build/releases/download/${EXOSNAP_FFMPEG_PACKAGE_TAG}/ffmpeg-${EXOSNAP_FFMPEG_UPSTREAM_TAG}-win64-lgpl-shared.zip"
-    URL_HASH "SHA256=3E5319F8086D18A09540C1ADDA0E8EEFC1A44CCFE028745B21EA6111E1212125"
+    URL "${_ffmpeg_url}"
+    URL_HASH "SHA256=${EXOSNAP_FFMPEG_ARCHIVE_SHA256}"
     DOWNLOAD_EXTRACT_TIMESTAMP TRUE
 )
 FetchContent_MakeAvailable(ffmpeg_prebuilt)
+if(DEFINED _ffmpeg_staged)
+    file(REMOVE "${_ffmpeg_staged}")
+endif()
 FetchContent_GetProperties(ffmpeg_prebuilt SOURCE_DIR _ffmpeg_src)
 
 # CMake's FetchContent URL download strips the single top-level directory that

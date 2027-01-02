@@ -132,6 +132,22 @@ fn identity_with_environment(
     ))
 }
 
+pub(super) fn analyzer_identity(tool: &Path) -> Option<(String, Option<String>)> {
+    let binary = std::fs::canonicalize(tool).ok()?;
+    let resources = binary.parent()?.parent()?.join("lib/clang");
+    let mut inputs = vec![(String::new(), super::hash_file(binary.to_str()?)?)];
+    let root = match std::fs::symlink_metadata(&resources) {
+        Ok(_) => {
+            collect(&resources, &mut inputs)?;
+            Some(super::normalize_root(&resources))
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(_) => return None,
+    };
+    inputs.sort();
+    Some((super::sha256_hex(&serde_json::to_vec(&inputs).ok()?), root))
+}
+
 fn select_roots(roots: Vec<PathBuf>) -> Vec<PathBuf> {
     let mut roots: Vec<PathBuf> = roots
         .into_iter()
