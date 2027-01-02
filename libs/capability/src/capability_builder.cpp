@@ -194,7 +194,8 @@ CapabilitySet CapabilityBuilder::BuildEffectiveCapabilities(const RuntimeCapabil
 
 void ApplyNvencFormatSupport(CapabilitySet& caps, const NvidiaRuntimeFacts& facts) {
     const auto apply = [&caps, &facts](VideoCodec codec, bool advertised, CodecFormatCapabilities formats) {
-        if (!facts.nvenc_dll_present || !facts.nvenc_api_version_valid) {
+        // An adapter session can prove format support without reporting the runtime API version.
+        if (!facts.nvenc_dll_present || (!facts.nvenc_api_version_valid && !facts.nvenc_codec_probed)) {
             formats = {EncoderFormatSupport::Unavailable, EncoderFormatSupport::Unavailable,
                        EncoderFormatSupport::Unavailable};
         } else if (!facts.nvenc_codec_probed) {

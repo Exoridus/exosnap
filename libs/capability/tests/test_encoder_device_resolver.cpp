@@ -279,6 +279,8 @@ TEST(EncoderDeviceCapabilityView, SuccessfulAdapterProbeReplacesAnEarlierUnavail
     capability.adapter_luid = 1;
     const auto recovered =
         CapabilitySetForAdapter(unavailable, MakeAdapter("NVIDIA", AdapterVendor::Nvidia, 1), capability);
+    EXPECT_TRUE(recovered.runtime.nvidia.nvenc_codec_probed);
+    EXPECT_FALSE(recovered.runtime.nvidia.nvenc_api_version_valid);
     EXPECT_TRUE(IsSelectable(recovered.QueryCombo(Container::Matroska, VideoCodec::Av1, AudioCodec::Aac,
                                                   ChromaSubsampling::Cs420, BitDepth::Bit8)));
 }

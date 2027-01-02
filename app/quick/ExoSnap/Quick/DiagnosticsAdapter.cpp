@@ -51,10 +51,12 @@ QString Trimmed(double value) {
     return text;
 }
 
-QString Measured(double value, const std::string& unit) {
+QString Measured(std::optional<double> value, const std::string& unit) {
+    if (!value)
+        return QCoreApplication::translate("DiagnosticsAdapter", "Unavailable");
     if (unit.empty())
-        return Trimmed(value);
-    return Trimmed(value) + QLatin1Char(' ') + QString::fromStdString(unit);
+        return Trimmed(*value);
+    return Trimmed(*value) + QLatin1Char(' ') + QString::fromStdString(unit);
 }
 
 QString DurationText(double seconds) {
@@ -250,7 +252,7 @@ bool DiagnosticsAdapter::paused() const noexcept {
 }
 
 QString DiagnosticsAdapter::verdictHeadline() const {
-    if (paused())
+    if (paused() && verdict_state_ != diagnostics::VerdictState::Neutral)
         return verdict_state_ == diagnostics::VerdictState::Ready ? tr("PAUSED · HEALTHY SO FAR")
                                                                   : tr("PAUSED · Problems observed");
     return checking_ ? QStringLiteral("Checking\xe2\x80\xa6") : verdict_headline_;

@@ -214,6 +214,33 @@ TestCase {
         mouseRelease(strip, 380, 80, Qt.LeftButton);
         keyRelease(Qt.Key_Space);
     }
+    Component {
+        id: invalidDraft
+        EditDraftField {
+            session: testSession
+            parseValue: text => ({valid: false, error: "Invalid"})
+            formatValue: value => String(value)
+            applyValue: () => false
+            width: 100
+            y: 205
+        }
+    }
+    function test_invalid_draft_blocks_ruler_scrub() {
+        const strip = make();
+        const field = createTemporaryObject(invalidDraft, testCase);
+        field.forceActiveFocus();
+        field.selectAll();
+        keyClick("-");
+        const ruler = findChild(strip, "editTimelineRuler");
+        try {
+            mouseClick(ruler, 100, 8, Qt.LeftButton);
+            compare(testSession.positionUs, 0);
+            compare(field.text, "-");
+            verify(field.activeFocus);
+        } finally {
+            field.cancelPendingDraft("");
+        }
+    }
     function test_focus_and_seek() {
         const strip = make();
         compare(strip.activeFocusOnTab, true);

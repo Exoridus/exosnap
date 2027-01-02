@@ -3580,6 +3580,7 @@ RecordingCoordinator::BuildSessionReportJob(const UiRecordingResult& result) {
     }
 
     inputs.window_capture_stall_episodes = WindowCaptureStallEpisodes();
+    inputs.last_audio_meters = LatestAudioRoutingMeters();
 
     inputs.app_version = QString::fromLatin1(build::kVersion);
     inputs.started_at = std::exchange(recording_started_at_, QString{});

@@ -94,7 +94,6 @@ RecommendationEngine::RecommendationEngine(const capability::CapabilitySet& caps
     if (live_snapshot != nullptr && live_snapshot->valid &&
         live_snapshot->av_drift_availability == exosnap::engine::MetricAvailability::Available) {
         live_clock_saturated_ = live_snapshot->clock_slaving_saturated;
-        live_clock_ppm_ = live_snapshot->clock_slaving_ppm;
     }
     if (live_snapshot != nullptr && live_snapshot->valid && live_snapshot->audio.active) {
         live_audio_available_ = true;
@@ -144,7 +143,8 @@ DiagnosticChecklist RecommendationEngine::Generate() const {
     checkOutputDriveSpace(checklist);
     checkOutputFilesystem(checklist);
     checkProfileSupport(checklist);
-    checkAudioContainerCompat(checklist);
+    if (record_audio_)
+        checkAudioContainerCompat(checklist);
     checkVideoBitDepthContainerCompat(checklist);
     checkDpcLatency(checklist);
     checkDiskWriteStall(checklist);
@@ -162,7 +162,7 @@ void RecommendationEngine::checkRefreshRateMismatch(DiagnosticChecklist& checkli
     if (!live_cfr_)
         return;
     if (live_pacing_.recent_affected_slots == 0) {
-        if (live_pacing_.selection_samples > 0 && live_present_jitter_ms_ > 8.0) {
+        if (live_pacing_.selection_residual.samples > 0 && live_present_jitter_ms_ > 8.0) {
             auto fact = MakeResult(
                 "rec.pacing.compensated", DiagnosticGroup::Recommendation, DiagnosticSeverity::Pass,
                 DiagnosticTier::Fact,
@@ -268,10 +268,21 @@ void RecommendationEngine::checkMp4CrashResilience(DiagnosticChecklist& checklis
     }
 }
 
+bool CanSwitchCodec(const capability::CapabilitySet& caps, const capability::UserRecorderConfig& config,
+                    capability::VideoCodec video, capability::AudioCodec audio) {
+    const bool hdr = config.hdr_mode == exosnap::engine::HdrMode::Hdr10;
+    const auto depth = hdr ? capability::BitDepth::Bit10 : config.bit_depth;
+    return capability::IsSelectable(caps.QueryCombo(config.container, video, audio, config.chroma, depth)) &&
+           capability::IsSelectable(caps.QueryVideoCodec(video)) &&
+           capability::IsSelectable(caps.QueryAudioCodec(audio)) &&
+           (!hdr || capability::IsSelectable(caps.QueryHdr10Native(video))) &&
+           capability::IsContainerCompatSelectable(
+               capability::ContainerCompatRegistry::Query(config.container, video, audio).level);
+}
+
 void RecommendationEngine::checkCodecAvailability(DiagnosticChecklist& checklist) const {
     const auto& v_ann = caps_.QueryVideoCodec(config_.video_codec);
     if (!capability::IsSelectable(v_ann.level)) {
-        std::string fallback = "H.264 (NVENC)";
         DiagnosticResult r = MakeResult(
             "rec.003", DiagnosticGroup::Recommendation, DiagnosticSeverity::Blocker, DiagnosticTier::Blocker,
             QCoreApplication::translate("Diagnostics", "Selected video codec is unavailable").toStdString(),
@@ -280,25 +291,24 @@ void RecommendationEngine::checkCodecAvailability(DiagnosticChecklist& checklist
             QCoreApplication::translate("Diagnostics", "Codec: ").toStdString() +
                 std::string(capability::ToString(config_.video_codec)) +
                 QCoreApplication::translate("Diagnostics", ". Reason: ").toStdString() + v_ann.reason,
-            "Unavailable",
-            QCoreApplication::translate("Diagnostics", "Switch to ").toStdString() + fallback + " which is available.");
-        FixAction fa;
-        fa.id = "fix.codec.video.default";
-        fa.label = QCoreApplication::translate("Diagnostics", "Switch to H.264 (NVENC)").toStdString();
-        fa.safety = FixAction::Safety::Auto;
-        fa.reversible = true;
-        fa.changes_summary =
-            QCoreApplication::translate("Diagnostics",
-                                        "Switches the video codec to H.264 (NVENC), which is available on this system.")
-                .toStdString();
-        r.fix_action = fa;
+            "Unavailable");
+        const auto best = capability::BestAvailableVideoCodec(caps_, config_.container);
+        if (best && CanSwitchCodec(caps_, config_, *best, config_.audio_codec)) {
+            const std::string label(capability::VisibleVideoCodecLabel(*best));
+            const auto fix = *best == capability::VideoCodec::Av1    ? "fix.codec.video.av1"
+                             : *best == capability::VideoCodec::Hevc ? "fix.codec.video.hevc"
+                                                                     : "fix.codec.video.default";
+            r.recommendation = QCoreApplication::translate("Diagnostics", "Switch to ").toStdString() + label;
+            r.fix_action = FixAction{fix, r.recommendation, FixAction::Safety::Auto, true, r.recommendation};
+        }
         checklist.has_blocker = true;
         checklist.results.push_back(std::move(r));
     }
 
+    if (!record_audio_)
+        return;
     const auto& a_ann = caps_.QueryAudioCodec(config_.audio_codec);
     if (!capability::IsSelectable(a_ann.level)) {
-        std::string fallback = "AAC";
         DiagnosticResult r = MakeResult(
             "rec.004", DiagnosticGroup::Recommendation, DiagnosticSeverity::Blocker, DiagnosticTier::Blocker,
             QCoreApplication::translate("Diagnostics", "Selected audio codec is unavailable").toStdString(),
@@ -307,26 +317,18 @@ void RecommendationEngine::checkCodecAvailability(DiagnosticChecklist& checklist
             QCoreApplication::translate("Diagnostics", "Codec: ").toStdString() +
                 std::string(capability::ToString(config_.audio_codec)) +
                 QCoreApplication::translate("Diagnostics", ". Reason: ").toStdString() + a_ann.reason,
-            "Unavailable",
-            QCoreApplication::translate("Diagnostics", "Switch to ").toStdString() + fallback + " which is available.");
-        FixAction fa;
-        fa.id = "fix.codec.audio.default";
-        fa.label = QCoreApplication::translate("Diagnostics", "Switch to AAC").toStdString();
-        fa.safety = FixAction::Safety::Auto;
-        fa.reversible = true;
-        fa.changes_summary = QCoreApplication::translate(
-                                 "Diagnostics", "Switches the audio codec to AAC, which is available on this system.")
-                                 .toStdString();
-        r.fix_action = fa;
+            "Unavailable");
+        if (CanSwitchCodec(caps_, config_, config_.video_codec, capability::AudioCodec::Aac)) {
+            r.recommendation = QCoreApplication::translate("Diagnostics", "Switch to AAC").toStdString();
+            r.fix_action =
+                FixAction{"fix.codec.audio.default", r.recommendation, FixAction::Safety::Auto, true, r.recommendation};
+        }
         checklist.has_blocker = true;
         checklist.results.push_back(std::move(r));
     }
 }
 
 void RecommendationEngine::checkRecommendedCodec(DiagnosticChecklist& checklist) const {
-    // Capability-truthful "use the best codec your GPU supports" recommendation.
-    // Shares the ONE resolver (BestAvailableVideoCodec) with the MainWindow FixAction
-    // handler so the recommended codec can never drift from the applied one.
     const std::optional<capability::VideoCodec> best = capability::BestAvailableVideoCodec(caps_, config_.container);
     if (!best.has_value()) {
         return; // nothing GPU-supported + container-valid — the availability checks own this case
@@ -345,7 +347,8 @@ void RecommendationEngine::checkRecommendedCodec(DiagnosticChecklist& checklist)
         }
         return 99;
     };
-    if (*best == config_.video_codec || rank(*best) >= rank(config_.video_codec)) {
+    if (!capability::IsSelectable(caps_.QueryVideoCodec(config_.video_codec)) ||
+        rank(*best) >= rank(config_.video_codec) || !CanSwitchCodec(caps_, config_, *best, config_.audio_codec)) {
         return;
     }
 
@@ -363,7 +366,7 @@ void RecommendationEngine::checkRecommendedCodec(DiagnosticChecklist& checklist)
         QCoreApplication::translate("Diagnostics", "Video codec: ").toStdString() + current_label,
         QCoreApplication::translate("Diagnostics", "Switch the video codec to ").toStdString() + best_label + ".");
     FixAction fa;
-    fa.id = "fix.profile.codec.best";
+    fa.id = *best == capability::VideoCodec::Av1 ? "fix.codec.video.av1" : "fix.codec.video.hevc";
     fa.label = QCoreApplication::translate("Diagnostics", "Switch to ").toStdString() + best_label;
     fa.safety = FixAction::Safety::Auto; // config-only, reversible
     fa.reversible = true;
@@ -434,32 +437,27 @@ void RecommendationEngine::checkHdrH264Blocker(DiagnosticChecklist& checklist) c
         return; // SDR desktop — HDR10-native path does not engage
     }
 
-    // Prefer AV1 (best quality/efficiency); fall back to HEVC when AV1 is not a real
-    // fix here. Both are hdr10_native-capable per the QueryHdr10Native gate above, so
-    // either resolves the HDR conflict — but AV1 only qualifies when it is BOTH
-    //   (a) GPU-selectable — otherwise applying it just lands the user in the
-    //       codec-unavailable blocker (rec.003), and
-    //   (b) a working combo in the current container — Recommended/Allowed, the same
-    //       criterion ContainerCompatRegistry::ReconcileCodecs enforces. Without this,
-    //       MP4 (where AV1+AAC is Experimental) confirms "H.264 -> AV1" and the
-    //       MainWindow handler's ReconcileContainerCodecs silently reverts it to
-    //       H.264 — the fix self-reverts and the blocker re-fires.
-    const capability::ContainerCompatLevel av1_combo =
-        capability::ContainerCompatRegistry::Query(config_.container, capability::VideoCodec::Av1, config_.audio_codec)
-            .level;
-    const bool av1_is_working_combo = av1_combo == capability::ContainerCompatLevel::Recommended ||
-                                      av1_combo == capability::ContainerCompatLevel::Allowed;
-    const capability::VideoCodec proposed_codec =
-        capability::IsSelectable(caps_.QueryVideoCodec(capability::VideoCodec::Av1)) && av1_is_working_combo
-            ? capability::VideoCodec::Av1
-            : capability::VideoCodec::Hevc;
+    const auto supported = [&](capability::VideoCodec codec) {
+        return CanSwitchCodec(caps_, config_, codec, config_.audio_codec);
+    };
+    const auto proposed_codec =
+        supported(capability::VideoCodec::Av1) ? capability::VideoCodec::Av1 : capability::VideoCodec::Hevc;
     const std::string current_label(capability::VisibleVideoCodecLabel(config_.video_codec));
+    const auto title = QCoreApplication::translate("Diagnostics", "%1 cannot record HDR10")
+                           .arg(QString::fromStdString(current_label))
+                           .toStdString();
+    if (!supported(proposed_codec)) {
+        checklist.has_blocker = true;
+        checklist.results.push_back(MakeResult(
+            "rec.hdr.h264", DiagnosticGroup::Recommendation, DiagnosticSeverity::Blocker, DiagnosticTier::Blocker,
+            title, QCoreApplication::translate("Diagnostics", "Check the output format or use SDR.").toStdString()));
+        return;
+    }
     const std::string proposed_label(capability::VisibleVideoCodecLabel(proposed_codec));
     const std::string fix_id =
         proposed_codec == capability::VideoCodec::Av1 ? "fix.hdr.codec.av1" : "fix.hdr.codec.hevc";
     DiagnosticResult r = MakeResult(
-        "rec.hdr.h264", DiagnosticGroup::Recommendation, DiagnosticSeverity::Blocker, DiagnosticTier::Blocker,
-        current_label + " cannot record HDR10",
+        "rec.hdr.h264", DiagnosticGroup::Recommendation, DiagnosticSeverity::Blocker, DiagnosticTier::Blocker, title,
         current_label +
             QCoreApplication::translate("Diagnostics", " has no 10-bit/HDR10 path. Switch to ").toStdString() +
             proposed_label + " to record the HDR signal.",
@@ -723,7 +721,10 @@ void RecommendationEngine::checkAudioContainerCompat(DiagnosticChecklist& checkl
             QCoreApplication::translate("Diagnostics",
                                         "Switches the audio codec to AAC for better compatibility with MP4 containers.")
                 .toStdString();
-        r.fix_action = fa;
+        if (CanSwitchCodec(caps_, config_, config_.video_codec, capability::AudioCodec::Aac))
+            r.fix_action = fa;
+        else
+            r.recommendation.clear();
         checklist.has_notice = true;
         checklist.results.push_back(std::move(r));
     }
@@ -1174,30 +1175,17 @@ void RecommendationEngine::checkAudioClockSaturated(DiagnosticChecklist& checkli
     if (!live_clock_saturated_) {
         return;
     }
-    // ppm is parts per million of playback rate: 1 ppm is 3.6 ms per hour.
-    const double ms_per_hour = std::abs(live_clock_ppm_) * 3.6;
-    const std::string rate = std::to_string(static_cast<long>(ms_per_hour + 0.5));
+    // The largest residual and the current correction limit can belong to different tracks.
     DiagnosticResult r = MakeResult(
         "rec.audio.clock_saturated", DiagnosticGroup::Audio, DiagnosticSeverity::Notice,
         DiagnosticTier::MeasuredProblem,
-        QCoreApplication::translate("Diagnostics", "Audio clock drifts faster than correction can absorb")
+        QCoreApplication::translate("Diagnostics", "Audio clock correction reached its limit").toStdString(),
+        QCoreApplication::translate("Diagnostics",
+                                    "At least one audio source reached the correction limit during this recording.")
             .toStdString(),
-        QCoreApplication::translate(
-            "Diagnostics",
-            "The audio device's clock runs away from the system clock by more than the recorder can compensate.")
+        QCoreApplication::translate("Diagnostics", "Check the remaining audio offset before changing devices.")
             .toStdString(),
-        QCoreApplication::translate("Diagnostics", "Clock correction is at its limit (about ").toStdString() + rate +
-            QCoreApplication::translate(
-                "Diagnostics",
-                " ms per hour) and the remaining offset keeps growing, so audio and video separate over a long "
-                "recording. This is the device's clock, not the recording settings.")
-                .toStdString(),
-        QCoreApplication::translate("Diagnostics", "Clock slaving saturated at ").toStdString() + rate + " ms/h",
-        QCoreApplication::translate(
-            "Diagnostics",
-            "Keep recordings shorter, or use a different audio device (USB and Bluetooth devices with their own "
-            "clock are the usual cause).")
-            .toStdString());
+        QCoreApplication::translate("Diagnostics", "Correction limit reached").toStdString());
     checklist.has_notice = true;
     checklist.results.push_back(std::move(r));
 }
@@ -1402,7 +1390,7 @@ bool RecommendationEngine::IsLiveMeasuredCheck(std::string_view id) noexcept {
         "rec.capture.exclusive_window", // captured window taken over by exclusive fullscreen
         "rec.audio.degraded",           // audio device lost mid-recording
         "rec.audio.endpoint_taken",     // audio device taken mid-recording
-        "rec.audio.clock_saturated",    // audio clock drifting faster than correction
+        "rec.audio.clock_saturated",    // correction limit reached during this recording
         "rec.pacing.duplication",       // source delivering fewer frames than the rate
     };
     for (const std::string_view live : kLiveMeasuredIds) {

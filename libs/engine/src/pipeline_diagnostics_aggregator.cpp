@@ -1,4 +1,5 @@
 #include "pipeline_diagnostics_aggregator.h"
+#include "clock_slaving.h"
 #include "exosnap/engine/codec_types.h"
 #include "exosnap/engine/pipeline_diagnostics.h"
 #include "exosnap/engine/recorder_session.h"
@@ -96,6 +97,7 @@ void PipelineDiagnosticsAggregator::Reset(uint64_t generation, const Diagnostics
     affected_slots_window_.Clear();
     frame_loss_window_.Clear();
     producer_wait_window_.Clear();
+    peak_wait_since_publish_ms_ = 0.0;
     last_slot_stalls_ = 0;
     have_output_time_ = false;
     first_output_slot_ns_ = 0;
@@ -107,7 +109,6 @@ void PipelineDiagnosticsAggregator::Reset(uint64_t generation, const Diagnostics
     dropped_ring_eviction_ = 0;
     last_progress_frames_ = 0;
     have_progress_time_ = false;
-    audio_clock_saturated_.fill(false);
     audio_endpoint_in_use_.fill(false);
     dropped_processing_failure_ = 0;
     interval_observed_ = false;
@@ -232,11 +233,7 @@ void PipelineDiagnosticsAggregator::Reset(uint64_t generation, const Diagnostics
     last_dropped_total_ = 0;
     last_audio_disc_ = 0;
 
-    audio_clock_raw_ms_.fill(0.0);
-    audio_clock_residual_ms_.fill(0.0);
-    audio_clock_ppm_.fill(0.0);
-    audio_clock_valid_.fill(false);
-    audio_clock_faulted_.fill(false);
+    track_clocks_ = {};
     peak_av_drift_ms_ = 0.0;
     peak_av_drift_valid_ = false;
     encoder_init_ = EncoderInitInfo{};
@@ -446,6 +443,7 @@ void PipelineDiagnosticsAggregator::SetEncoderAdapter(int64_t luid, uint32_t ven
 void PipelineDiagnosticsAggregator::OnMuxProducerWait(time_point now, double milliseconds) noexcept {
     std::lock_guard lk(mutex_);
     producer_wait_window_.Add(now, milliseconds);
+    peak_wait_since_publish_ms_ = std::max(peak_wait_since_publish_ms_, milliseconds);
 }
 
 void PipelineDiagnosticsAggregator::OnPacingResumed() noexcept {
@@ -453,6 +451,11 @@ void PipelineDiagnosticsAggregator::OnPacingResumed() noexcept {
     have_output_time_ = false;
     first_output_slot_ns_ = 0;
     pacing_.duplicate_run = 0;
+    affected_slots_window_.Clear();
+    residual_window_.Clear();
+    absolute_residual_window_.Clear();
+    selected_age_window_.Clear();
+    peak_wait_since_publish_ms_ = 0.0;
     output_cadence_window_.Clear();
     worker_lateness_window_.Clear();
 }
@@ -640,17 +643,12 @@ void PipelineDiagnosticsAggregator::OnAudioSourceHealth(uint32_t track_id, uint3
                                                         bool endpoint_in_use) noexcept {
     std::lock_guard lk(mutex_);
     if (track_id < audio_degraded_sources_.size()) {
+        if (degraded_sources && track_clocks_[track_id].availability == MetricAvailability::Available)
+            track_clocks_[track_id].availability = MetricAvailability::Unavailable;
         audio_degraded_sources_[track_id] = degraded_sources;
         audio_degraded_source_kinds_[track_id] = degraded_source_kinds;
         audio_total_sources_[track_id] = total_sources;
         audio_endpoint_in_use_[track_id] = degraded_sources > 0 && endpoint_in_use;
-    }
-}
-
-void PipelineDiagnosticsAggregator::OnAudioClockSlavingSaturated(uint32_t track_id) noexcept {
-    std::lock_guard lk(mutex_);
-    if (track_id < audio_clock_saturated_.size()) {
-        audio_clock_saturated_[track_id] = true;
     }
 }
 
@@ -768,19 +766,27 @@ void PipelineDiagnosticsAggregator::SetSplitPending(bool pending) noexcept {
     split_pending_ = pending;
 }
 
+void PipelineDiagnosticsAggregator::OnAudioClockUnavailable(uint32_t track_id) noexcept {
+    std::lock_guard lk(mutex_);
+    if (track_id < track_clocks_.size() && track_clocks_[track_id].availability == MetricAvailability::Available)
+        track_clocks_[track_id].availability = MetricAvailability::Unavailable;
+}
+
 void PipelineDiagnosticsAggregator::OnAudioClockSlaving(uint32_t track_id, double raw_drift_ms, double residual_ms,
                                                         double applied_ppm, bool measurement_faulted) noexcept {
     std::lock_guard lk(mutex_);
-    if (track_id >= audio_clock_valid_.size()) {
+    if (track_id >= track_clocks_.size())
+        return;
+    auto& track = track_clocks_[track_id];
+    if (measurement_faulted || track.availability == MetricAvailability::Faulted || !std::isfinite(raw_drift_ms) ||
+        !std::isfinite(residual_ms) || !std::isfinite(applied_ppm)) {
+        track.availability = MetricAvailability::Faulted;
         return;
     }
-    audio_clock_raw_ms_[track_id] = raw_drift_ms;
-    audio_clock_residual_ms_[track_id] = residual_ms;
-    audio_clock_ppm_[track_id] = applied_ppm;
-    audio_clock_valid_[track_id] = true;
-    if (measurement_faulted) {
-        audio_clock_faulted_[track_id] = true;
-    }
+    track.availability = MetricAvailability::Available;
+    track.last_valid = AudioClockReading{raw_drift_ms, residual_ms, applied_ppm,
+                                         ClockSlavingController::AtCorrectionLimit(applied_ppm, residual_ms)};
+    track.ever_at_limit |= track.last_valid->at_limit;
 }
 
 void PipelineDiagnosticsAggregator::SetEncoderInitInfo(const EncoderInitInfo& info) noexcept {
@@ -1109,39 +1115,38 @@ RecordingDiagnosticsSnapshot PipelineDiagnosticsAggregator::BuildSnapshot(time_p
     // current compensation ppm. With several device-backed tracks the
     // largest-|residual| track is surfaced (and its raw drift + ppm alongside);
     // multi-source merges never report, so the metric stays Unavailable rather
-    // than guessing. clock_slaving_active latches from any engaged track.
+    // than guessing. clock_slaving_active covers any engaged track.
     s.av_drift_ms = 0.0;
     s.av_drift_raw_ms = 0.0;
     s.clock_slaving_ppm = 0.0;
     s.clock_slaving_active = false;
     s.clock_slaving_saturated = false;
-    for (const bool saturated : audio_clock_saturated_) {
-        s.clock_slaving_saturated = s.clock_slaving_saturated || saturated;
-    }
+    s.track_clocks = track_clocks_;
     s.av_drift_availability = MetricAvailability::Unavailable;
     // A track whose measurement is known-invalid is excluded from the choice
     // rather than competing for it: it carries the largest magnitude by
     // construction, so ranking it would let one broken source define the number
     // for every healthy one.
     bool any_faulted = false;
-    for (std::size_t i = 0; i < audio_clock_valid_.size(); ++i) {
-        if (!audio_clock_valid_[i]) {
-            continue;
-        }
-        if (audio_clock_faulted_[i]) {
+    for (const auto& track : s.track_clocks) {
+        if (track.availability == MetricAvailability::Faulted) {
             any_faulted = true;
             continue;
         }
+        if (track.availability != MetricAvailability::Available || !track.last_valid)
+            continue;
+        const auto& reading = *track.last_valid;
+        s.clock_slaving_saturated |= reading.at_limit;
         if (s.av_drift_availability == MetricAvailability::Unavailable ||
-            std::abs(audio_clock_residual_ms_[i]) > std::abs(s.av_drift_ms)) {
-            s.av_drift_ms = audio_clock_residual_ms_[i];
-            s.av_drift_raw_ms = audio_clock_raw_ms_[i];
-            s.clock_slaving_ppm = audio_clock_ppm_[i];
+            std::abs(reading.residual_ms) > std::abs(s.av_drift_ms)) {
+            s.av_drift_ms = reading.residual_ms;
+            s.av_drift_raw_ms = reading.raw_ms;
+            s.clock_slaving_ppm = reading.ppm;
         }
         s.av_drift_availability = MetricAvailability::Available;
         // A track is actively slaved if it commands a rate or has already shifted
         // the timeline (raw != residual, i.e. some compensation was applied).
-        if (audio_clock_ppm_[i] != 0.0 || std::abs(audio_clock_raw_ms_[i] - audio_clock_residual_ms_[i]) > 1e-9) {
+        if (reading.ppm != 0.0 || std::abs(reading.raw_ms - reading.residual_ms) > 1e-9) {
             s.clock_slaving_active = true;
         }
     }
@@ -1278,6 +1283,9 @@ PipelineBottleneck PipelineDiagnosticsAggregator::Classify(const RecordingDiagno
     // faster than target) and CFR pacing before the first frame exists.
     const uint64_t problem_drops = s.capture.frames_dropped_problem();
 
+    // A rolling p99 can cover the same wait across several publications.
+    const double new_wait_ms = peak_wait_since_publish_ms_;
+    peak_wait_since_publish_ms_ = 0.0;
     if (!recording) {
         sustain_capture_ = sustain_compositor_ = sustain_encoder_ = 0;
         sustain_audio_ = sustain_muxer_ = sustain_disk_ = 0;
@@ -1300,14 +1308,13 @@ PipelineBottleneck PipelineDiagnosticsAggregator::Classify(const RecordingDiagno
     const bool audio_disc_rising = s.audio.discontinuities > last_audio_disc_;
 
     const bool downstream_saturated = s.video_queue.current_depth >= thresholds_.mux_queue_warn;
-    const bool producer_pressure =
-        s.video_queue.producer_wait.samples > 0 && s.video_queue.producer_wait.p99_ms > budget_ms;
+    const bool producer_pressure = new_wait_ms > budget_ms && s.video_queue.producer_wait.p99_ms > budget_ms;
     const bool slot_pressure = slot_stalls_ > last_slot_stalls_;
     last_slot_stalls_ = slot_stalls_;
     const bool output_affected = drops_rising || s.pacing.recent_affected_slots > 0;
-    const bool cap_cond = output_affected && s.capture.target_fps > 0.0 && s.capture.actual_fps > 0.0 &&
-                          s.capture.actual_fps < s.capture.target_fps * thresholds_.capture_fps_ratio &&
-                          !downstream_saturated;
+    const bool cap_cond =
+        s.video_encoder.cfr && output_affected && s.capture.target_fps > 0.0 && s.capture.actual_fps > 0.0 &&
+        s.capture.actual_fps < s.capture.target_fps * thresholds_.capture_fps_ratio && !downstream_saturated;
     const bool comp_cond = output_affected && s.compositor.active &&
                            s.compositor.average_ms > budget_ms * thresholds_.compositor_budget_ratio;
     const bool enc_cond =

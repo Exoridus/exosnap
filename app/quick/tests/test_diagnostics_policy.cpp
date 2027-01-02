@@ -1,9 +1,4 @@
-// Policy extracted out of the Qt Widgets DiagnosticsPage and MainWindow. These
-// tests pin the behaviour that used to be buried inside widget code: the verdict
-// rail, the tier -> card/tip split, the readiness tile text, the self-test rollup,
-// the FixAction dispatch table, and — most importantly — the frame-drop delta
-// accounting the live pipeline cards depend on.
-
+#include "diagnostics/ConfigSummary.h"
 #include "diagnostics/DiagnosticsController.h"
 #include "diagnostics/DiagnosticsProbe.h"
 #include "diagnostics/FixActionDispatcher.h"
@@ -13,6 +8,7 @@
 #include "visual_tests/CanonicalMachine.h"
 #include "visual_tests/DiagnosticsLiveScenario.h"
 
+#include <capability/capability_builder.h>
 #include <gtest/gtest.h>
 
 #include <algorithm>
@@ -382,7 +378,7 @@ TEST(DiagnosticsEnvironment, ConfigRowsMirrorTheSummaryEntries) {
     EXPECT_EQ(rows[1].value, "AV1");
 }
 
-// ── Pipeline: the frame-drop delta accounting ───────────────────────────────────
+// ── Pipeline: source attribution ───────────────────────────────────
 
 namespace {
 
@@ -399,20 +395,29 @@ exosnap::engine::RecordingDiagnosticsSnapshot MakeLiveSnapshot(uint64_t generati
 
 } // namespace
 
-TEST(PipelineCards, FirstSampleReportsNoRecentDrops) {
-    PipelineCardBuilder builder;
-    const auto stages = builder.BuildLive(MakeLiveSnapshot(1, 40));
-    EXPECT_EQ(stages.size(), 6U);
-    EXPECT_EQ(builder.lastRecentDropsForTesting(), 0U);
+TEST(PipelineCards, OutputLossAndVariableRateDoNotImplicateSourceCapture) {
+    auto snapshot = MakeLiveSnapshot(1, 0);
+    snapshot.capture.frames_dropped_processing_failure = 1;
+    EXPECT_EQ(PipelineCardBuilder::BuildLive(snapshot).front().status, StageStatus::Ok);
+    snapshot.video_encoder.cfr = false;
+    snapshot.capture.actual_fps = 15.0;
+    EXPECT_EQ(PipelineCardBuilder::BuildLive(snapshot).front().value.find('/'), std::string::npos);
+    EXPECT_EQ(PipelineCardBuilder::BuildLive(snapshot).front().status, StageStatus::Ok);
+    snapshot.capture.actual_fps = 0.0;
+    EXPECT_EQ(PipelineCardBuilder::BuildLive(snapshot).front().status, StageStatus::Unavailable);
+    snapshot.disk.latency_availability = exosnap::engine::MetricAvailability::Available;
+    snapshot.disk.average_write_ms = 9.0;
+    EXPECT_EQ(PipelineCardBuilder::BuildLive(snapshot).back().status, StageStatus::Hotspot);
+    snapshot.bottleneck = exosnap::engine::PipelineBottleneck::Disk;
+    EXPECT_EQ(PipelineCardBuilder::BuildLive(snapshot).back().status, StageStatus::Over);
 }
 
 TEST(PipelineCards, DistinguishesMeasuredZeroFromMissingStageTimings) {
     using exosnap::engine::MetricAvailability;
-    PipelineCardBuilder builder;
     auto snapshot = MakeLiveSnapshot(1, 0);
     snapshot.compositor.active = true;
     snapshot.video_encoder.frames_encoded = 100;
-    const auto unavailable = builder.BuildLive(snapshot);
+    const auto unavailable = PipelineCardBuilder::BuildLive(snapshot);
     ASSERT_EQ(unavailable.size(), 6U);
     EXPECT_EQ(unavailable[3].tip.find("0 ms"), std::string::npos);
     EXPECT_EQ(unavailable[4].tip.find("0 ms"), std::string::npos);
@@ -422,7 +427,7 @@ TEST(PipelineCards, DistinguishesMeasuredZeroFromMissingStageTimings) {
     snapshot.video_encoder.timing_availability = MetricAvailability::Available;
     snapshot.mux.process_availability = MetricAvailability::Available;
     snapshot.disk.latency_availability = MetricAvailability::Available;
-    const auto measured = builder.BuildLive(snapshot);
+    const auto measured = PipelineCardBuilder::BuildLive(snapshot);
     ASSERT_EQ(measured.size(), unavailable.size());
     for (const auto index : {2U, 3U, 4U, 5U}) {
         EXPECT_NE(unavailable[index].value, "0.0 ms") << unavailable[index].key;
@@ -432,34 +437,13 @@ TEST(PipelineCards, DistinguishesMeasuredZeroFromMissingStageTimings) {
         EXPECT_NE(measured[index].tip.find("0 ms"), std::string::npos) << measured[index].key;
 }
 
-// The counter is session-cumulative; the capture stage needs drops SINCE THE LAST
-// SAMPLE. Losing this baseline reports every drop since session start as "recent".
-TEST(PipelineCards, RecentDropsAreADeltaNotACumulativeTotal) {
-    PipelineCardBuilder builder;
-    (void)builder.BuildLive(MakeLiveSnapshot(1, 40));
-    (void)builder.BuildLive(MakeLiveSnapshot(1, 43));
-    EXPECT_EQ(builder.lastRecentDropsForTesting(), 3U);
-    (void)builder.BuildLive(MakeLiveSnapshot(1, 43));
-    EXPECT_EQ(builder.lastRecentDropsForTesting(), 0U);
-}
-
-TEST(PipelineCards, NewSessionGenerationRebaselinesTheDelta) {
-    PipelineCardBuilder builder;
-    (void)builder.BuildLive(MakeLiveSnapshot(1, 900));
-    (void)builder.BuildLive(MakeLiveSnapshot(2, 5));
-    // Without the generation reset this would underflow or report 0 by luck; the
-    // rebaseline makes the new session's first sample a clean zero.
-    EXPECT_EQ(builder.lastRecentDropsForTesting(), 0U);
-    (void)builder.BuildLive(MakeLiveSnapshot(2, 9));
-    EXPECT_EQ(builder.lastRecentDropsForTesting(), 4U);
-}
-
-TEST(PipelineCards, ResetClearsTheBaselineWhenRecordingStops) {
-    PipelineCardBuilder builder;
-    (void)builder.BuildLive(MakeLiveSnapshot(1, 100));
-    builder.Reset();
-    (void)builder.BuildLive(MakeLiveSnapshot(1, 100));
-    EXPECT_EQ(builder.lastRecentDropsForTesting(), 0U);
+TEST(PipelineCards, RepeatedSnapshotAndNewSessionDoNotTurnBackpressureIntoCaptureLoss) {
+    for (const auto& snapshot :
+         {MakeLiveSnapshot(1, 40), MakeLiveSnapshot(1, 43), MakeLiveSnapshot(1, 43), MakeLiveSnapshot(2, 5)}) {
+        const auto stages = PipelineCardBuilder::BuildLive(snapshot);
+        ASSERT_EQ(stages.size(), 6u);
+        EXPECT_EQ(stages.front().status, StageStatus::Ok);
+    }
 }
 
 TEST(PipelineCards, StaticStagesNameTheProbeThatIsMissing) {
@@ -525,10 +509,12 @@ TEST(FixActionDispatch, ColorRangeFixSwitchesToLimited) {
 // The engine keys the HDR fix id off whichever codec is actually selectable, so the
 // handler must apply exactly that codec rather than a blind AV1.
 TEST(FixActionDispatch, HdrFixAppliesTheCodecTheActionNamed) {
-    capability::CapabilitySet caps;
+    const auto caps = capability::CapabilityBuilder::BuildStaticValidatedBaseline();
     OutputSettingsModel output;
     VideoSettingsModel video;
     output.video_codec = capability::VideoCodec::H264;
+    EXPECT_FALSE(ApplyAutoFix("fix.hdr.codec.hevc", caps, output, video).handled());
+    output.hdr_mode = engine::HdrMode::Hdr10;
     (void)ApplyAutoFix("fix.hdr.codec.hevc", caps, output, video);
     EXPECT_EQ(output.video_codec, capability::VideoCodec::Hevc);
 
@@ -537,13 +523,40 @@ TEST(FixActionDispatch, HdrFixAppliesTheCodecTheActionNamed) {
     EXPECT_EQ(output.video_codec, capability::VideoCodec::Av1);
 }
 
-TEST(FixActionDispatch, VideoCodecDefaultFallsBackToH264WhenNothingIsSupported) {
+TEST(FixActionDispatch, RechecksAudioRoutingAndFormatWithoutChangingOtherSettings) {
+    const auto caps = capability::CapabilityBuilder::BuildStaticValidatedBaseline();
+    OutputSettingsModel output;
+    VideoSettingsModel video;
+    output.container = capability::Container::Mp4;
+    output.video_codec = capability::VideoCodec::H264;
+    output.audio_codec = capability::AudioCodec::Opus;
+    engine::TrackGraph1Intent graph;
+    graph.tracks.emplace_back().record_enabled = false;
+    graph.routes.emplace_back().enabled = true;
+    const capability::AudioUiState audio;
+    EXPECT_FALSE(HasRecordingAudio(audio, graph));
+    EXPECT_FALSE(ApplyAutoFix("fix.audio.opus_to_aac", caps, output, video, HasRecordingAudio(audio, graph)).handled());
+    EXPECT_EQ(output.audio_codec, capability::AudioCodec::Opus);
+    graph.tracks.front().record_enabled = true;
+    EXPECT_TRUE(HasRecordingAudio(audio, graph));
+    EXPECT_TRUE(ApplyAutoFix("fix.audio.opus_to_aac", caps, output, video, HasRecordingAudio(audio, graph)).handled());
+    EXPECT_EQ(output.audio_codec, capability::AudioCodec::Aac);
+    output.bit_depth = capability::BitDepth::Bit10;
+    output.video_codec = capability::VideoCodec::Hevc;
+    EXPECT_FALSE(ApplyAutoFix("fix.codec.video.default", caps, output, video).handled());
+    EXPECT_EQ(output.video_codec, capability::VideoCodec::Hevc);
+}
+
+TEST(FixActionDispatch, UnavailableCodecsCannotBeAppliedAfterConfirmation) {
     capability::CapabilitySet caps;
     OutputSettingsModel output;
     VideoSettingsModel video;
     output.video_codec = capability::VideoCodec::Av1;
-    (void)ApplyAutoFix("fix.codec.video.default", caps, output, video);
-    EXPECT_EQ(output.video_codec, capability::VideoCodec::H264);
+    for (const auto* id : {"fix.codec.video.default", "fix.codec.audio.default", "fix.audio.opus_to_aac",
+                           "fix.profile.codec.best", "fix.hdr.codec.hevc"}) {
+        EXPECT_FALSE(ApplyAutoFix(id, caps, output, video).handled());
+        EXPECT_EQ(output.video_codec, capability::VideoCodec::Av1);
+    }
 }
 
 TEST(FixActionDispatch, CaptureRetargetIsAHostActionNotASettingsChange) {
@@ -696,6 +709,7 @@ TEST(DiagnosticsController, EvaluateFeedsTheLedgerOnlyWhileRecording) {
     DiagnosticsSnapshot first = controller.Evaluate();
     // One evaluation is a spike, and a spike is not a problem.
     EXPECT_EQ(FindEntry(first.ledger, "rec.001"), nullptr);
+    EXPECT_NE(first.verdict.state, VerdictState::Ready);
 
     controller.SetLiveSnapshot(JudderSnapshot(10.5));
     DiagnosticsSnapshot second = controller.Evaluate();
@@ -806,11 +820,14 @@ TEST(DiagnosticsLastSession, FramesDroppedIsTheOneFactAChecksOwnsOutright) {
     EXPECT_EQ(BuildLastSession(MakeResultFor(60), clean, {}).facts[0].tone, ValueTone::Ok);
 
     exosnap::engine::RecordingDiagnosticsSnapshot lossy = clean;
+    lossy.health = exosnap::engine::PipelineHealth::Good;
+    lossy.bottleneck = exosnap::engine::PipelineBottleneck::None;
     lossy.capture.frames_dropped_processing_failure = 12;
     const LastSession session = BuildLastSession(MakeResultFor(60), lossy, {});
     // A dropped frame is missing from the file. That is not a matter of degree.
     EXPECT_EQ(session.facts[0].tone, ValueTone::Critical);
     EXPECT_EQ(session.facts[0].value, "12");
+    EXPECT_EQ(session.outcome, "Degraded");
 }
 
 TEST(DiagnosticsLastSession, TheFrozenLedgerBecomesTheProblemCountAndTheTimelineMarks) {

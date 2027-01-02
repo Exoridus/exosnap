@@ -494,6 +494,19 @@ struct PreviewTapDiagnostics {
     uint64_t published_edges = 0;
 };
 
+struct AudioClockReading {
+    double raw_ms = 0;
+    double residual_ms = 0;
+    double ppm = 0;
+    bool at_limit = false;
+};
+
+struct TrackClockEvidence {
+    MetricAvailability availability = MetricAvailability::Unavailable;
+    std::optional<AudioClockReading> last_valid;
+    bool ever_at_limit = false;
+};
+
 struct RecordingDiagnosticsSnapshot {
     [[nodiscard]] uint64_t real_frame_loss() const noexcept {
         return capture.frames_dropped_problem() + video_encoder.undrained_frames;
@@ -564,9 +577,9 @@ struct RecordingDiagnosticsSnapshot {
     // Current clock-slaving compensation rate of that same track, in ppm. 0.0 =
     // not compensating (below the engage threshold, or between quantized steps).
     double clock_slaving_ppm = 0.0;
-    // The slaving controller is at its rate limit and the residual keeps
-    // growing: drift the correction cannot absorb, so audio and video separate
-    // over a long recording.
+    // Indexed by recording track, not endpoint. A mixed track has no single clock.
+    std::array<TrackClockEvidence, kMaxAudioTracks> track_clocks{};
+    // Any currently valid track at its limit, independent of the largest residual.
     bool clock_slaving_saturated = false;
 
     // True while any audio track's clock slaving has engaged (is actively pulling

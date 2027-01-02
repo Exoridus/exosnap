@@ -332,7 +332,7 @@ struct TimelineMark {
     double end_s = 0.0;
     std::string id;
     std::string title;
-    double worst = 0.0;
+    std::optional<double> worst;
     std::string tone;
 
     friend bool operator==(const TimelineMark&, const TimelineMark&) = default;
@@ -423,34 +423,15 @@ struct PipelineStage {
     friend bool operator==(const PipelineStage&, const PipelineStage&) = default;
 };
 
-// Builds the six pipeline health cards and carries the ONLY piece of state on the
-// diagnostics view side: the frame-drop delta baseline.
-//
-// s.capture.frames_dropped_problem() is a session-cumulative counter, but the
-// capture stage's health verdict needs drops SINCE THE LAST SAMPLE. The baseline is
-// therefore carried across snapshots and reset whenever session_generation changes
-// (a new recording restarts the counter). Losing this state silently reports every
-// drop since session start as "recent", which reads as a permanent bottleneck.
 class PipelineCardBuilder {
   public:
-    [[nodiscard]] std::vector<PipelineStage> BuildLive(const exosnap::engine::RecordingDiagnosticsSnapshot& snapshot);
+    [[nodiscard]] static std::vector<PipelineStage>
+    BuildLive(const exosnap::engine::RecordingDiagnosticsSnapshot& snapshot);
 
     // Idle / pre-check readiness. Stages 0-2 are only meaningful while recording;
     // 3-5 report the static encoder / muxer / output-path probes.
     [[nodiscard]] static std::vector<PipelineStage> BuildStatic(bool data_ready, bool encoder_ok, bool muxer_ok,
                                                                 std::optional<bool> disk_ok);
-
-    // Called when the pipeline leaves the recording/paused lifecycle so the next
-    // session starts from a clean baseline rather than inheriting the old one.
-    void Reset() noexcept;
-
-    [[nodiscard]] uint32_t lastRecentDropsForTesting() const noexcept;
-
-  private:
-    uint64_t last_generation_ = 0;
-    uint64_t last_problem_drops_ = 0;
-    uint32_t last_recent_drops_ = 0;
-    bool seeded_ = false;
 };
 
 // Rate limiter for the live re-check rail. The live snapshot arrives at ~5 Hz but
@@ -534,6 +515,7 @@ class DiagnosticsController {
     struct Config {
         capability::CapabilitySet caps;
         capability::AudioUiState audio;
+        bool record_audio = true;
         capability::UserRecorderConfig user_config{};
         capability::ResolveResult profile_validation;
         CapabilitySummary cap_summary;
@@ -687,7 +669,6 @@ class DiagnosticsController {
     // The lifecycle edge the freeze hangs off. Without it, an idle snapshot that
     // arrives twice would close occurrences a second time at a later timestamp.
     bool was_recording_ = false;
-    PipelineCardBuilder pipeline_;
 };
 
 } // namespace exosnap::diagnostics

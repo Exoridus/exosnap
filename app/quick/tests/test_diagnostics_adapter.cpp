@@ -1443,6 +1443,16 @@ TEST(DiagnosticsAdapterTest, PauseFreezesCopyAndResumeRestoresLiveSemantics) {
     config.profile_validation.succeeded = true;
     adapter.setDiagnosticConfig(config);
     adapter.applyProbeResultForTest(MakeProbe());
+    auto live = visual::MakeDiagnosticsLiveSnapshot(QStringLiteral("healthy"));
+    live.video_encoder.frames_encoded = 0;
+    adapter.applyLiveDiagnostics(live);
+    adapter.refreshForTest();
+    EXPECT_EQ(adapter.verdictHeadline(), QStringLiteral("Recording health pending"));
+    live.video_encoder.frames_encoded = 1;
+    live.health = exosnap::engine::PipelineHealth::Critical;
+    adapter.applyLiveDiagnostics(live);
+    adapter.refreshForTest();
+    EXPECT_EQ(adapter.verdictState(), QStringLiteral("warn"));
     adapter.applyLiveDiagnostics(visual::MakeDiagnosticsLiveSnapshot(QStringLiteral("healthy")));
     adapter.refreshForTest();
     adapter.applyLiveDiagnostics(visual::MakeDiagnosticsLiveSnapshot(QStringLiteral("paused")));

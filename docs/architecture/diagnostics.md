@@ -4,6 +4,12 @@ This document owns measurement provenance, diagnosis, aggregation and support ar
 
 ## Measurement before diagnosis
 
+The diagnostic result export keeps measuredValue, budgetValue, valueUnit and impact separate from formatted card text. Missing fields are null. A terminal health sample describes the last interval. Cumulative loss and the frozen ledger determine whether an otherwise successful session was degraded.
+
+The audio worker publishes raw device-clock drift, residual and correction rate together for each attributable track. A current correction-limit warning requires a valid reading at the rate cap beyond the control horizon. The snapshot keeps the last valid tuple and whether the track ever reached its limit separately from current availability. A fault excludes that track from the largest-residual selection. Mixed tracks have no single device clock. The session report retains the last physical meter poll as separate, anonymous input readings. Zero-based source indices refer only to that poll and group logical sources sharing the same physical clock. These estimates do not measure decoded A/V alignment.
+
+A positive affected-slot count is evidence even without selection samples. A zero count without samples is unavailable. The live tile uses the current window for selection coverage. The report and snapshot export use cumulative coverage.
+
 Every live metric has a producer, meaning, cadence, presentation consumer and log consumer. Hot-path instrumentation is bounded; aggregation and UI updates are lower frequency. Per-frame image-quality analysis does not belong in ordinary recording diagnostics.
 
 Keep source progress, emitted CFR cadence, GPU elapsed time and CPU submission time distinct. A CPU bracket around a GPU command is not GPU execution time. A repeated held picture is not necessarily lost video. Drift measured from a device clock is not queue delay. A missing/stopped/refused producer withdraws its reading instead of leaving a stale number labeled live.
@@ -21,7 +27,7 @@ Mux failures include rejected packets and container errors. At writer teardown, 
 
 ## Measurement-domain providers
 
-Engine snapshots own capture, selection/pacing, recorder GPU passes, encoder, audio, mux/storage and preview measurements. `IPresentProvider`, `IDpcLatencyProvider`, `IGpuTelemetryProvider` and `IVideoMemoryProvider` are separate domain boundaries. Optional facts carry monotonic receipt time, source and adapter/process identity where meaningful. Missing fields remain unavailable. Background probes poll GPU/memory on the diagnostics probe cadence. Polling targets are the unique physical adapters derived from the pipeline role assignment, each tagged with the roles it serves, so one adapter carrying capture, processing and encoder roles is polled once rather than three times. Consumers reject another session/adapter and samples older than 15 seconds (three polling intervals).
+Engine snapshots own capture, selection/pacing, recorder GPU passes, encoder, audio, mux/storage and preview measurements. `IPresentProvider`, `IDpcLatencyProvider`, `IGpuTelemetryProvider` and `IVideoMemoryProvider` are separate domain boundaries. Optional facts carry monotonic receipt time, source and adapter/process identity where meaningful. Missing fields remain unavailable. Background probes poll GPU/memory on the diagnostics probe cadence. Polling targets are the unique physical adapters derived from the pipeline role assignment, each tagged with the roles it serves, so one adapter carrying capture, processing and encoder roles is polled once rather than three times. Consumers reject another session/adapter and samples older than 15 seconds.
 
 The NVIDIA provider dynamically loads read-only NVML entry points from the system directory. It never adjusts clocks, fans, power limits or driver settings. PCI device/subsystem matching must uniquely identify the DXGI adapter; ambiguous identical adapters remain unavailable, and NVML is queried only for NVIDIA targets. DXGI `IDXGIAdapter3::QueryVideoMemoryInfo` reports this process's local/nonlocal usage, budget, reservation and headroom, not total device VRAM usage, and is collected per unique relevant physical adapter regardless of vendor. AMD/Intel providers can implement the same fact contracts. NVAPI is not required.
 
@@ -78,7 +84,7 @@ DPC/ISR attribution is best effort. An unresolved driver remains unidentified ra
 
 ## Session ledger and reports
 
-The session ledger records persistent measured problems from distinct consecutive observations, not a single transient spike. Active entries retain duration and worst values; quiet entries remain available until the session ends. Configuration properties already true before start do not become runtime incidents just because they are still true.
+The session ledger admits confirmed output frame loss on the first observation. Transient signals require consecutive distinct observations. Active entries retain duration and worst values; quiet entries remain available until the session ends. Configuration properties already true before start do not become runtime incidents just because they are still true.
 
 A finished session freezes its ledger into the report. Individual frame-drop counts do not imply a timestamped drop-event history; only measured ledger occurrences can be located on its timeline. Use media duration when linking a session observation into Edit and clamp a tail observation to the actual file.
 

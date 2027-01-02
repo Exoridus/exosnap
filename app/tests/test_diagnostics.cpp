@@ -879,6 +879,7 @@ TEST(RecommendationEngineTest, Generate_CodecUnavailable_Blocker) {
         if (r.id == "rec.003") {
             found_blocker = true;
             EXPECT_EQ(r.severity, DiagnosticSeverity::Blocker);
+            EXPECT_FALSE(r.fix_action.has_value());
         }
     }
     EXPECT_TRUE(found_blocker);
@@ -913,8 +914,22 @@ TEST(RecommendationEngineTest, Generate_Rec009_FlacMp4_Blocker) {
     EXPECT_TRUE(checklist.has_blocker);
 }
 
+TEST(RecommendationEngineTest, InactiveAudioHasNoCodecAction) {
+    auto caps = capability::CapabilityBuilder::BuildStaticValidatedBaseline();
+    caps.audio_codecs.clear();
+    capability::UserRecorderConfig config;
+    config.container = capability::Container::Mp4;
+    config.audio_codec = capability::AudioCodec::Opus;
+    RecommendationEngine engine(caps, config);
+    engine.SetRecordingAudio(false);
+    const auto list = engine.Generate();
+    EXPECT_FALSE(std::any_of(list.results.begin(), list.results.end(),
+                             [](const auto& result) { return result.id == "rec.004" || result.id == "rec.009"; }));
+}
+
 TEST(RecommendationEngineTest, Generate_Rec009_OpusMp4_Notice) {
-    capability::CapabilitySet caps;
+    auto caps = capability::CapabilityBuilder::BuildStaticValidatedBaseline();
+    caps.audio_codecs[capability::AudioCodec::Aac] = {capability::SupportLevel::Available, ""};
     caps.audio_codecs[capability::AudioCodec::Opus] = {capability::SupportLevel::Available, ""};
     caps.video_codecs[capability::VideoCodec::H264] = {capability::SupportLevel::Available, ""};
     caps.containers[capability::Container::Mp4] = {capability::SupportLevel::Available, ""};
@@ -1077,7 +1092,7 @@ TEST(RecommendationEngineTest, Generate_UnsupportedProfile_Blocker) {
 // --- rec.profile.codec: recommend the best GPU-supported codec ---
 
 TEST(RecommendationEngineTest, RecProfileCodec_H264WithAv1Available_FiresNamingAv1) {
-    capability::CapabilitySet caps;
+    auto caps = capability::CapabilityBuilder::BuildStaticValidatedBaseline();
     caps.video_codecs[capability::VideoCodec::Av1] = {capability::SupportLevel::Available, ""};
     caps.video_codecs[capability::VideoCodec::Hevc] = {capability::SupportLevel::Available, ""};
     caps.video_codecs[capability::VideoCodec::H264] = {capability::SupportLevel::Available, ""};
@@ -1097,7 +1112,7 @@ TEST(RecommendationEngineTest, RecProfileCodec_H264WithAv1Available_FiresNamingA
         << "rec.profile.codec must fire when AV1 is available but H.264 is configured";
     EXPECT_EQ(it->severity, DiagnosticSeverity::Notice);
     ASSERT_TRUE(it->fix_action.has_value());
-    EXPECT_EQ(it->fix_action->id, "fix.profile.codec.best");
+    EXPECT_EQ(it->fix_action->id, "fix.codec.video.av1");
     EXPECT_EQ(it->fix_action->safety, FixAction::Safety::Auto);
     EXPECT_TRUE(it->fix_action->reversible);
     EXPECT_NE(it->fix_action->label.find("AV1"), std::string::npos) << "fix label must name the recommended AV1 codec";
@@ -1865,6 +1880,20 @@ capability::UserRecorderConfig MakeH264Config() {
 }
 } // namespace
 
+TEST(RecommendationEngineTest, NoHdrActionWithoutASelectableTenBitCodec) {
+    auto caps = capability::CapabilityBuilder::BuildStaticValidatedBaseline();
+    caps.hdr10_native.clear();
+    auto config = MakeH264Config();
+    config.hdr_mode = exosnap::engine::HdrMode::Hdr10;
+    RecommendationEngine engine(caps, config);
+    engine.SetCaptureTargetHdrActive(true);
+    const auto list = engine.Generate();
+    const auto it = std::find_if(list.results.begin(), list.results.end(),
+                                 [](const auto& result) { return result.id == "rec.hdr.h264"; });
+    ASSERT_NE(it, list.results.end());
+    EXPECT_FALSE(it->fix_action.has_value());
+}
+
 TEST(RecommendationEngineTest, Hdr10PlusH264OnActiveHdrDisplayRaisesBlocker) {
     const capability::CapabilitySet caps = capability::CapabilityBuilder::BuildStaticValidatedBaseline();
     capability::UserRecorderConfig config = MakeH264Config();
@@ -2408,7 +2437,7 @@ TEST(RecommendationEngineTest, SaturatedClockSlavingRaisesNotice) {
     const auto it = std::find_if(list.results.begin(), list.results.end(),
                                  [](const DiagnosticResult& r) { return r.id == "rec.audio.clock_saturated"; });
     ASSERT_NE(it, list.results.end());
-    EXPECT_NE(it->current_value.find("360 ms/h"), std::string::npos) << it->current_value;
+    EXPECT_EQ(it->current_value.find("ms/h"), std::string::npos) << it->current_value;
 }
 
 TEST(RecommendationEngineTest, EndpointInUseGetsItsOwnCardNotTheReconnectOne) {

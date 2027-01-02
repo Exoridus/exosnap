@@ -5628,42 +5628,10 @@ end_encode_loop:
                          std::span<const logging::LogField>(fields, std::size(fields)));
         }
 
-        for (auto& pkt : drainPkts) {
-            if (pkt.bytes.empty())
-                continue;
-
-            const size_t drain_bytes = pkt.bytes.size();
-
-            captureCodecPrivateFromKeyframe(pkt);
-
-            {
-                const auto route = m_state.premux.Route(pkt, m_state.config.video_codec, m_state.audio_track_count);
-                if (route == PremuxRoute::Mux) {
-                    MuxItem mi;
-                    mi.payload = std::move(pkt);
-                    // Bounded steady-state queue (same policy as the live loop):
-                    // wait for room, then fail cleanly rather than grow unbounded.
-                    const MuxQueueWait room = m_state.PushMuxItem(std::move(mi));
-                    if (room != MuxQueueWait::Ready) {
-                        // Only a genuine timeout is backpressure (see the live loop).
-                        if (room == MuxQueueWait::TimedOut) {
-                            m_state.RecordFailure(E_OUTOFMEMORY, ErrorPhase::Mux,
-                                                  "Mux queue limit exceeded while draining the video encoder");
-                        } else if (room == MuxQueueWait::Stopping) {
-                            logging::log(logging::LogLevel::Warn, "video_thread",
-                                         "mux queue still full at stop; the video encoder drain was cut short", {});
-                        }
-                        break;
-                    }
-                }
-            }
-
-            {
-                std::lock_guard slk(m_state.stats_mutex);
-                m_state.stats.encoded_video_packets++;
-                m_state.stats.video_bytes += drain_bytes;
-            }
-        }
+        // A delayed forced keyframe still owns its split, even after a partial flush.
+        std::string route_error;
+        if (!RouteEncoderPackets(true, drainPkts, route_error, routePacket) && !route_error.empty())
+            m_state.RecordFailure(E_OUTOFMEMORY, ErrorPhase::Mux, route_error);
     }
 
     // --- Unregister encoder resources + destroy ---

@@ -268,10 +268,8 @@ CapabilitySet CapabilitySetForAdapter(const CapabilitySet& base, const AdapterIn
         NvidiaRuntimeFacts& facts = result.runtime.nvidia;
         facts.nvenc_codec_probed =
             capability.probed && capability.adapter_luid != 0 && capability.adapter_luid == adapter.luid;
-        if (facts.nvenc_codec_probed) {
+        if (facts.nvenc_codec_probed)
             facts.nvenc_dll_present = true;
-            facts.nvenc_api_version_valid = true;
-        }
         facts.nvenc_h264 = capability.h264;
         facts.nvenc_hevc = capability.hevc;
         facts.nvenc_av1 = capability.av1;

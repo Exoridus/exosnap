@@ -28,6 +28,27 @@ TestCase {
         while (testSession.canUndo) testSession.undo();
         testSession.linkedSelection = true;
     }
+    function test_auto_key_draft_uses_commit_position_after_playhead_moves() {
+        const inspector = createTemporaryObject(inspectorComponent, tests);
+        const field = findChild(inspector, "editVideoProperty0");
+        testSession.autoKey = true;
+        try {
+            const id = testSession.selectedClipDetails.id;
+            testSession.requestSeekUs(1000000);
+            field.forceActiveFocus();
+            field.selectAll();
+            keyClick("1");
+            testSession.requestSeekUs(5000000);
+            compare(field.text, "1");
+            keyClick(Qt.Key_Return);
+            compare(testSession.videoProperties(id, 1000000)[0].key, false);
+            compare(testSession.videoProperties(id, 5000000)[0].key, true);
+            compare(testSession.videoProperties(id, 5000000)[0].value, 1);
+        } finally {
+            testSession.autoKey = false;
+            tests.forceActiveFocus();
+        }
+    }
     function test_auto_key_start_and_midpoint_undo() {
         const inspector = createTemporaryObject(inspectorComponent, tests);
         testSession.autoKey = true;

@@ -2358,6 +2358,7 @@ FocusScope {
             width: scroll.contentWidth - root.labelWidth
             height: root.rangeBandTop
             onPressed: mouse => {
+                if (!root.session.preflightPendingDraft()) { mouse.accepted = false; return; }
                 root.forceActiveFocus();
                 root.player.beginScrub();
                 root.session.requestSeekUs(root.timeAtUs(mouse.x + root.labelWidth));

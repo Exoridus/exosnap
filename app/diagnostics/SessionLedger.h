@@ -17,7 +17,7 @@ namespace exosnap::diagnostics {
 struct LedgerOccurrence {
     double start_s = 0.0; // session-relative seconds
     double end_s = 0.0;
-    double worst = 0.0;
+    std::optional<double> worst;
 
     friend bool operator==(const LedgerOccurrence&, const LedgerOccurrence&) = default;
 };
@@ -51,12 +51,8 @@ struct LedgerEntry {
 
 // The per-session record of every Tier-2 measured problem, keyed by diagnostic id.
 //
-// Two properties make this a ledger rather than a filtered view of the current
-// checklist. A problem must fire on two consecutive evaluations before it enters,
-// so a single spike at the 500 ms cadence never raises a card. And an entry never
-// leaves before the next session: once measured, a problem stays on the record for
-// the rest of the recording even after it goes quiet, because "it happened" is the
-// answer the owner of the finished file needs.
+// Transient signals require two consecutive evaluations. Confirmed frame loss
+// enters immediately. Entries persist until the next session, even after recovery.
 class SessionLedger {
   public:
     // Consecutive firing evaluations an id needs before it earns an entry.

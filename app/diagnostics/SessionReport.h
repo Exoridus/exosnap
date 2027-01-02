@@ -4,6 +4,7 @@
 #include "SessionLedger.h"
 
 #include <exosnap/engine/pipeline_diagnostics.h>
+#include <exosnap/engine/session_stats.h>
 
 #include <QByteArray>
 #include <QString>
@@ -34,6 +35,7 @@ struct SessionReportInputs {
 
     bool has_snapshot = false;
     exosnap::engine::RecordingDiagnosticsSnapshot snapshot;
+    exosnap::engine::MeterSnapshot last_audio_meters;
 
     // Requested config, stringified by the caller so a failed recording (no
     // snapshot) still records what was asked for. Independent of the snapshot.

@@ -252,6 +252,24 @@ QJsonObject AvTimingJson(const exosnap::engine::RecordingDiagnosticsSnapshot& s)
     json.insert(QStringLiteral("rawAvDriftMs"), Metric(s.av_drift_raw_ms, drift_available));
     json.insert(QStringLiteral("peakAvDriftMs"), Metric(s.peak_av_drift_ms, s.peak_av_drift_availability));
     json.insert(QStringLiteral("peakAvailability"), AvailabilityKey(s.peak_av_drift_availability));
+    QJsonArray tracks;
+    for (std::size_t i = 0; i < s.track_clocks.size(); ++i) {
+        const auto& track = s.track_clocks[i];
+        if (!track.last_valid && track.availability == engine::MetricAvailability::Unavailable)
+            continue;
+        QJsonObject row{{QStringLiteral("trackIndex"), Count(i)},
+                        {QStringLiteral("availability"), AvailabilityKey(track.availability)},
+                        {QStringLiteral("everAtLimit"), track.ever_at_limit}};
+        if (track.last_valid) {
+            const auto& last = *track.last_valid;
+            row.insert(QStringLiteral("lastValid"), QJsonObject{{QStringLiteral("rawMs"), last.raw_ms},
+                                                                {QStringLiteral("residualMs"), last.residual_ms},
+                                                                {QStringLiteral("ppm"), last.ppm},
+                                                                {QStringLiteral("atLimit"), last.at_limit}});
+        }
+        tracks.append(row);
+    }
+    json.insert(QStringLiteral("trackClocks"), tracks);
     json.insert(QStringLiteral("clockSlavingActive"), s.clock_slaving_active);
     json.insert(QStringLiteral("clockSlavingPpm"), Metric(s.clock_slaving_ppm, drift_available));
     json.insert(QStringLiteral("durationSkewMs"), Metric(s.duration_skew_ms, s.duration_skew_availability));
@@ -493,7 +511,10 @@ QJsonObject PipelineSnapshotToJson(const RecordingDiagnosticsSnapshot& snapshot)
     json.insert(QStringLiteral("realFrameLoss"), Count(snapshot.real_frame_loss()));
     QJsonObject pacing;
     pacing.insert(QStringLiteral("outputSlots"), Count(snapshot.pacing.output_slots));
-    pacing.insert(QStringLiteral("affectedSlots"), Count(snapshot.pacing.affected_slots));
+    pacing.insert(QStringLiteral("selectionSamples"), Count(snapshot.pacing.selection_samples));
+    pacing.insert(QStringLiteral("affectedSlots"),
+                  Metric(static_cast<double>(snapshot.pacing.affected_slots),
+                         snapshot.pacing.selection_samples || snapshot.pacing.affected_slots));
     pacing.insert(QStringLiteral("skippedSlots"), Count(snapshot.pacing.skipped_output_slots));
     pacing.insert(QStringLiteral("recentFrameLoss"), Count(snapshot.pacing.recent_frame_loss));
     pacing.insert(QStringLiteral("longestDuplicateRun"), Count(snapshot.pacing.longest_duplicate_run));

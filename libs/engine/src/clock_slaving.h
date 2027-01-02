@@ -73,6 +73,11 @@ class ClockSlavingController {
     // Rate cap: <= 0.87 cent pitch shift (JND ~5 cent) — inaudible; covers > 5x
     // typical crystal tolerance.
     static constexpr double kMaxPpm = 500.0;
+
+    [[nodiscard]] static bool AtCorrectionLimit(double ppm, double residual_ms) noexcept {
+        return std::abs(ppm) >= kMaxPpm && std::abs(residual_ms) > kMaxPpm * kControlHorizonS / 1000.0;
+    }
+
     // Slew cap: the rate reaches kMaxPpm no sooner than 4 s, so there is no
     // audible rate step.
     static constexpr double kMaxSlewPpmPerS = 125.0;

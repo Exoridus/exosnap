@@ -39,6 +39,16 @@ DiagnosticResult Tiered(const std::string& id, DiagnosticTier tier) {
     return r;
 }
 
+TEST(SessionLedger, ConfirmedOutputLossSurvivesImmediateStop) {
+    SessionLedger ledger;
+    ledger.Reset(1);
+    ledger.Observe({MeasuredProblem("rec.output.loss", 1.0, 0.0)}, 1.0);
+    ledger.Freeze(1.1);
+    ASSERT_EQ(ledger.entries().size(), 1u);
+    EXPECT_FALSE(ledger.entries().front().active);
+    EXPECT_EQ(ledger.entries().front().worst, 1.0);
+}
+
 TEST(SessionLedger, ASingleSpikeNeverCreatesAnEntry) {
     SessionLedger ledger;
     ledger.Reset(1);

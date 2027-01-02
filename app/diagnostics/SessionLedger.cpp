@@ -87,13 +87,14 @@ void SessionLedger::Observe(const std::vector<DiagnosticResult>& results, double
             if (!entry->active) {
                 entry->active = true;
                 ++entry->count;
-                entry->occurrences.push_back({now_s, now_s, 0.0});
+                entry->occurrences.push_back({now_s, now_s, result.measured_value});
             }
             entry->last_seen_s = now_s;
             RecordWorst(entry->worst, entry->worst_text, result);
             if (result.measured_value.has_value() && !entry->occurrences.empty()) {
                 LedgerOccurrence& open = entry->occurrences.back();
-                open.worst = std::max(open.worst, *result.measured_value);
+                if (!open.worst || *result.measured_value > *open.worst)
+                    open.worst = result.measured_value;
             }
             continue;
         }
@@ -103,7 +104,7 @@ void SessionLedger::Observe(const std::vector<DiagnosticResult>& results, double
             pending.first_seen_s = now_s;
         ++pending.consecutive;
         RecordWorst(pending.worst, pending.worst_text, result);
-        if (pending.consecutive < kEntryEvaluations)
+        if (pending.consecutive < kEntryEvaluations && result.id != "rec.output.loss")
             continue;
 
         LedgerEntry entry;
@@ -126,7 +127,7 @@ void SessionLedger::Observe(const std::vector<DiagnosticResult>& results, double
         entry.first_seen_s = pending.first_seen_s;
         entry.last_seen_s = now_s;
         entry.active = true;
-        entry.occurrences.push_back({pending.first_seen_s, pending.first_seen_s, entry.worst.value_or(0.0)});
+        entry.occurrences.push_back({pending.first_seen_s, pending.first_seen_s, entry.worst});
         entries_.push_back(std::move(entry));
         pending_.erase(result.id);
     }

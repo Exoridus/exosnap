@@ -3,6 +3,7 @@
 #include <capability/codec_selection.h>
 #include <capability/config_types.h>
 
+#include <algorithm>
 #include <sstream>
 
 namespace exosnap::diagnostics {
@@ -148,6 +149,25 @@ std::string FrameRateName(uint32_t num, uint32_t den) {
 }
 
 } // namespace
+
+bool HasRecordingAudio(const capability::AudioUiState& audio, const std::optional<engine::AudioIntent>& intent) {
+    if (!intent)
+        return capability::BuildAudioPlan(audio).record_audio;
+    // Resolve only the topology. Endpoint availability must not change which codecs are requested.
+    const auto recorded = [](const engine::TrackGraph1Intent& graph) {
+        return std::ranges::any_of(graph.tracks, [&](const auto& track) {
+            return track.record_enabled && std::ranges::any_of(graph.routes, [&](const auto& route) {
+                       return route.enabled && route.track_id == track.id;
+                   });
+        });
+    };
+    if (const auto* graph = std::get_if<engine::TrackGraph1Intent>(&*intent))
+        return recorded(*graph);
+    engine::AudioEnvironmentSnapshot environment;
+    environment.window_target = audio.target_kind == capability::CaptureTargetKind::Window;
+    const auto graph = engine::MaterializeLegacyIntent(std::get<engine::LegacyRows25Intent>(*intent), environment);
+    return graph.succeeded() && recorded(*graph.value());
+}
 
 capability::UserRecorderConfig UserConfigFromSettings(const OutputSettingsModel& output,
                                                       const VideoSettingsModel& video) {

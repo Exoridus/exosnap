@@ -366,15 +366,17 @@ LiveTile FramePacingTile(const LiveTileInputs& in) {
     tile.key = "framePacing";
     tile.title = QCoreApplication::translate("Diagnostics", "Frame pacing").toStdString();
     tile.value = Number(s.capture.actual_fps, 2) + " fps";
-    tile.sub = Number(s.pacing.affected_slots) + " affected output slots";
+    const bool measured = s.pacing.selection_residual.samples > 0 || s.pacing.affected_slots > 0;
+    tile.sub = measured ? Number(s.pacing.affected_slots) + " affected output slots" : kDash;
     tile.tone =
         ToneOfStage(s, {exosnap::engine::PipelineBottleneck::Capture, exosnap::engine::PipelineBottleneck::Compositor});
     tile.value_tone = OwnedTone(in.ledger, {"rec.001"}, false);
     if (s.pacing.recent_affected_slots > 0)
         tile.tone = TileTone::Notice;
-    tile.detail = tile.tone == TileTone::Neutral
-                      ? QCoreApplication::translate("Diagnostics", "Healthy").toStdString()
-                      : QCoreApplication::translate("Diagnostics", "Recording pacing affected").toStdString();
+    tile.detail = tile.tone != TileTone::Neutral
+                      ? QCoreApplication::translate("Diagnostics", "Recording pacing affected").toStdString()
+                  : measured ? QCoreApplication::translate("Diagnostics", "Healthy").toStdString()
+                             : QCoreApplication::translate("Diagnostics", "Unavailable").toStdString();
     if (s.elapsed_seconds > 0.0) {
         tile.session_detail =
             "session avg " + Number(static_cast<double>(s.capture.frames_emitted) / s.elapsed_seconds, 2) + " fps";
@@ -457,7 +459,7 @@ LiveTile AudioSyncTile(const LiveTileInputs& in) {
     if (s.peak_av_drift_availability == exosnap::engine::MetricAvailability::Available)
         detail =
             QCoreApplication::translate("Diagnostics", "peak ").toStdString() + Number(s.peak_av_drift_ms, 1) + " ms";
-    if (s.clock_slaving_active)
+    if (s.av_drift_availability == exosnap::engine::MetricAvailability::Available && s.clock_slaving_ppm != 0.0)
         detail = Join(detail, "correcting " + Number(s.clock_slaving_ppm, 0) + " ppm");
     if (s.audio.source_degraded) {
         detail = Join(detail, Number(static_cast<uint64_t>(s.audio.degraded_sources)) + " source(s) silent");
@@ -1104,7 +1106,8 @@ LastSession BuildLastSession(const UiRecordingResult& result, const exosnap::eng
     LastSessionFact pacing;
     pacing.key = "pacing";
     pacing.label = QCoreApplication::translate("Diagnostics", "Affected pacing slots").toStdString();
-    pacing.value = measured && s.pacing.output_slots > 0 ? Number(s.pacing.affected_slots) : kDash;
+    pacing.value =
+        measured && (s.pacing.selection_samples || s.pacing.affected_slots) ? Number(s.pacing.affected_slots) : kDash;
     pacing.tone = measured && s.pacing.affected_slots > 0 ? ValueTone::Warn : ValueTone::Neutral;
     session.facts.push_back(std::move(pacing));
     LastSessionFact interruptions;
@@ -1361,17 +1364,6 @@ std::vector<ReadinessTile> BuildReadinessTiles(const ReadinessTileInputs& in) {
 
 // ── PipelineCardBuilder ─────────────────────────────────────────────────────────
 
-void PipelineCardBuilder::Reset() noexcept {
-    last_generation_ = 0;
-    last_problem_drops_ = 0;
-    last_recent_drops_ = 0;
-    seeded_ = false;
-}
-
-uint32_t PipelineCardBuilder::lastRecentDropsForTesting() const noexcept {
-    return last_recent_drops_;
-}
-
 std::vector<PipelineStage> PipelineCardBuilder::BuildStatic(bool data_ready, bool encoder_ok, bool muxer_ok,
                                                             std::optional<bool> disk_ok) {
     std::vector<PipelineStage> stages;
@@ -1450,21 +1442,6 @@ std::vector<PipelineStage> PipelineCardBuilder::BuildLive(const exosnap::engine:
 
     const double budget_ms = (s.capture.target_fps > 0.0) ? 1000.0 / s.capture.target_fps : (1000.0 / 60.0);
 
-    // Frame-drop DELTA accounting. frames_dropped_problem() is cumulative for the
-    // session; the capture stage's health verdict needs drops since the previous
-    // sample. The baseline resets whenever session_generation changes, because a new
-    // recording restarts the counter from zero.
-    const uint64_t problem_drops = s.real_frame_loss();
-    if (!seeded_ || s.session_generation != last_generation_) {
-        seeded_ = true;
-        last_generation_ = s.session_generation;
-        last_problem_drops_ = problem_drops;
-    }
-    const uint32_t capture_recent_drops =
-        (problem_drops > last_problem_drops_) ? static_cast<uint32_t>(problem_drops - last_problem_drops_) : 0;
-    last_problem_drops_ = problem_drops;
-    last_recent_drops_ = capture_recent_drops;
-
     constexpr uint32_t kQueueBusyDepth = 8;
     constexpr double kDiskBudgetMs = 8.0;
 
@@ -1472,9 +1449,9 @@ std::vector<PipelineStage> PipelineCardBuilder::BuildLive(const exosnap::engine:
     capture.id = StageId::SourceCapture;
     capture.available = s.capture.target_fps > 0.0 && s.capture.actual_fps > 0.0;
     capture.is_duration_stage = false;
-    capture.can_bottleneck = true;
-    capture.fps_ratio = (s.capture.target_fps > 0.0) ? s.capture.actual_fps / s.capture.target_fps : 1.0;
-    capture.recent_drops = capture_recent_drops;
+    capture.can_bottleneck = s.bottleneck == exosnap::engine::PipelineBottleneck::Capture;
+    // Emitted frames are not source presents. VFR has no fixed output target.
+    capture.fps_ratio = capture.available && s.video_encoder.cfr ? s.capture.actual_fps / s.capture.target_fps : 1.0;
 
     StageSignals queue{};
     queue.id = StageId::FrameQueue;
@@ -1509,7 +1486,7 @@ std::vector<PipelineStage> PipelineCardBuilder::BuildLive(const exosnap::engine:
     disk.id = StageId::Disk;
     disk.available = s.disk.latency_availability == MetricAvailability::Available;
     disk.is_duration_stage = true;
-    disk.can_bottleneck = true;
+    disk.can_bottleneck = s.bottleneck == exosnap::engine::PipelineBottleneck::Disk;
     disk.avg_ms = s.disk.average_write_ms;
     disk.budget_ms = kDiskBudgetMs;
 
@@ -1536,10 +1513,10 @@ std::vector<PipelineStage> PipelineCardBuilder::BuildLive(const exosnap::engine:
         stage.key = "capture";
         stage.title = QCoreApplication::translate("Diagnostics", "Source capture").toStdString();
         stage.lane = "CPU";
-        stage.status = StatusOf(health_of(StageId::SourceCapture));
-        stage.value = s.capture.target_fps > 0.0
-                          ? Number(s.capture.actual_fps, 1) + " / " + Number(s.capture.target_fps, 1) + " fps"
-                          : std::string(kDash);
+        stage.status = capture.available ? StatusOf(health_of(StageId::SourceCapture)) : StageStatus::Unavailable;
+        stage.value = capture.available ? Number(s.capture.actual_fps, 1) + " fps" : std::string(kDash);
+        if (capture.available && s.video_encoder.cfr)
+            stage.value = Number(s.capture.actual_fps, 1) + " / " + Number(s.capture.target_fps, 1) + " fps";
         stage.tip = (s.capture.acquire_availability == MetricAvailability::Available)
                         ? QCoreApplication::translate("Diagnostics", "Acquire ").toStdString() +
                               Number(s.capture.acquire_average_ms, 2) + " ms (CPU)"
@@ -1721,8 +1698,6 @@ DiagnosticsController::currentPresentSample(std::chrono::steady_clock::time_poin
 void DiagnosticsController::SetLiveSnapshot(const exosnap::engine::RecordingDiagnosticsSnapshot& snapshot) {
     live_ = snapshot;
     const bool recording = liveRecording();
-    if (!recording)
-        pipeline_.Reset();
     // Freeze on the lifecycle edge rather than on the next Evaluate(): the final
     // snapshot carries the elapsed time the last occurrence must be closed at, and
     // a consumer reading the frozen ledger after Stop may never call Evaluate().
@@ -1825,6 +1800,7 @@ DiagnosticsSnapshot DiagnosticsController::Evaluate() {
         engine.SetDpcLatency(*dpc_);
     if (probe_.output_path_writable.has_value())
         engine.SetOutputPathWritable(*probe_.output_path_writable);
+    engine.SetRecordingAudio(config_.record_audio);
     engine.SetElevated(elevated_);
     engine.SetCaptureTargetHdrActive(capture_target_hdr_active_);
     if (probe_.session_generation == live_.session_generation) {
@@ -1861,6 +1837,25 @@ DiagnosticsSnapshot DiagnosticsController::Evaluate() {
             ledger_.Observe(recommendations.results, live_.elapsed_seconds);
         }
         out.verdict = ComputeRecordingVerdict(recommendations, ledger_, live_.elapsed_seconds);
+        const bool pending = std::any_of(recommendations.results.begin(), recommendations.results.end(),
+                                         [](const DiagnosticResult& result) {
+                                             return result.tier == DiagnosticTier::MeasuredProblem &&
+                                                    RecommendationEngine::IsLiveMeasuredCheck(result.id);
+                                         });
+        if (out.verdict.state == VerdictState::Ready && (live_.health == exosnap::engine::PipelineHealth::Warning ||
+                                                         live_.health == exosnap::engine::PipelineHealth::Critical)) {
+            out.verdict.state = VerdictState::Warn;
+            out.verdict.headline =
+                QCoreApplication::translate("Diagnostics", "Recording performance warning").toStdString();
+            out.verdict.subline.clear();
+        } else if (out.verdict.state == VerdictState::Ready &&
+                   (pending || live_.health != exosnap::engine::PipelineHealth::Good ||
+                    live_.bottleneck == exosnap::engine::PipelineBottleneck::Unknown ||
+                    !live_.video_encoder.frames_encoded)) {
+            out.verdict.state = VerdictState::Neutral;
+            out.verdict.headline = QCoreApplication::translate("Diagnostics", "Recording health pending").toStdString();
+            out.verdict.subline.clear();
+        }
         out.verdict.cap_passes = cap_passes;
     } else {
         // After Stop the band returns to readiness and says nothing about the
@@ -1912,7 +1907,7 @@ DiagnosticsSnapshot DiagnosticsController::Evaluate() {
 
 std::vector<PipelineStage> DiagnosticsController::BuildPipelineStages() {
     if (liveRecording())
-        return pipeline_.BuildLive(live_);
+        return PipelineCardBuilder::BuildLive(live_);
 
     const bool encoder_ok =
         data_ready_ && capability::IsSelectable(config_.caps.QueryVideoCodec(config_.user_config.video_codec).level);

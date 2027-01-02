@@ -396,7 +396,7 @@ class QuickApplication {
     // Called whenever anything the recommendation engine reads has changed.
     void refreshDiagnosticsData();
     void applyDiagnosticsFix(const QString& fix_id);
-    void selectHostingMonitorForSelectedWindow();
+    bool selectHostingMonitorForSelectedWindow();
     // Harness-only, env-configured: seeds deterministic Diagnostics/Logs
     // content so a --visual-test capture never photographs whatever this
     // machine happened to be doing. Never creates or drives a window.

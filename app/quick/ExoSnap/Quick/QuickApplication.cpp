@@ -2736,6 +2736,7 @@ void QuickApplication::refreshDiagnosticsData() {
     diagnostics::DiagnosticsController::Config config;
     config.caps = capabilities_;
     config.audio = record_view_model_.audio_ui_state;
+    config.record_audio = diagnostics::HasRecordingAudio(config.audio, live_config_.audio_intent);
     config.user_config = diagnostics::UserConfigFromSettings(live_config_.output, live_config_.video);
     capability::SettingsResolver resolver(capabilities_);
     config.profile_validation = resolver.ValidateConfig(config.user_config);
@@ -3096,42 +3097,49 @@ void QuickApplication::clearAudioSourceDegradedWarning() {
 // selected window's hosting monitor via MonitorFromWindow and select that monitor
 // target exactly like a manual pick. A user-confirmed retarget drops the APP audio
 // row, which the confirm's changes_summary already stated.
-void QuickApplication::selectHostingMonitorForSelectedWindow() {
+bool QuickApplication::selectHostingMonitorForSelectedWindow() {
     const int selected = record_view_model_.selected_target_index;
     if (selected < 0 || selected >= static_cast<int>(record_view_model_.targets.size()))
-        return;
+        return false;
     const auto& current = record_view_model_.targets[static_cast<std::size_t>(selected)];
     if (current.kind != exosnap::engine::CaptureTarget::Kind::Window || current.native_id == 0) {
         diagnostics::AppLog::info(QStringLiteral("target"),
                                   QStringLiteral("record-the-monitor-instead: no window target selected - no-op"));
-        return;
+        return false;
     }
 
     const HMONITOR monitor = ::MonitorFromWindow(reinterpret_cast<HWND>(current.native_id), MONITOR_DEFAULTTONEAREST);
+    if (!monitor)
+        return false;
     const auto monitor_id = reinterpret_cast<uintptr_t>(monitor);
     for (std::size_t index = 0; index < record_view_model_.targets.size(); ++index) {
         const auto& candidate = record_view_model_.targets[index];
         if (candidate.kind == exosnap::engine::CaptureTarget::Kind::Monitor && candidate.native_id == monitor_id) {
             selectTarget(static_cast<int>(index), CaptureMode::Monitor);
+            if (record_view_model_.selected_target_index != static_cast<int>(index))
+                return false;
             diagnostics::AppLog::info(
                 QStringLiteral("target"),
                 QStringLiteral("record-the-monitor-instead: retargeted window capture to its monitor"));
-            return;
+            return true;
         }
     }
     diagnostics::AppLog::info(
         QStringLiteral("target"),
         QStringLiteral("record-the-monitor-instead: hosting monitor has no capture target - no-op"));
+    return false;
 }
 
 void QuickApplication::applyDiagnosticsFix(const QString& fix_id) {
-    const diagnostics::FixResult result =
-        diagnostics::ApplyAutoFix(fix_id.toStdString(), capabilities_, live_config_.output, live_config_.video);
+    const diagnostics::FixResult result = diagnostics::ApplyAutoFix(
+        fix_id.toStdString(), capabilities_, live_config_.output, live_config_.video,
+        diagnostics::HasRecordingAudio(record_view_model_.audio_ui_state, live_config_.audio_intent));
     if (!result.handled())
         return; // unknown fix id -- no-op, exactly as the Widgets dispatcher did
 
     if (result.outcome == diagnostics::FixOutcome::RetargetToHostingMonitor) {
-        selectHostingMonitorForSelectedWindow();
+        if (!selectHostingMonitorForSelectedWindow())
+            return;
     } else if (result.outcome == diagnostics::FixOutcome::SettingsChanged) {
         settings_adapter_.setConfig(live_config_);
         recording_coordinator_->SetOutputSettings(live_config_.output);
@@ -4704,12 +4712,10 @@ void QuickApplication::applyEditVisualScenario() {
     session.setClipFade(EditVisualClip(session, 0, 90'000), false, 1'500);
 
     if (scenario == QStringLiteral("edit-missing-media")) {
-        // The same timeline after the second recording was moved away: what a
-        // workspace looks like whose source is gone.
         session.addProbedMediaForHarness(
             file("2026-08-09 22-47-10 Practice.mkv"),
             EditVisualProbe({"2026-08-09 22-47-10 Practice.mkv", 2560, 1440, 60, 30'000, {QStringLiteral("Game")}}),
-            true);
+            true, edit::AssetState::Missing);
     }
     if (scenario == QStringLiteral("edit-multitrack")) {
         // The intro as a picture-in-picture on a second video track, dragged

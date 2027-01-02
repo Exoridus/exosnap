@@ -19,6 +19,9 @@
 
 namespace exosnap::diagnostics {
 
+[[nodiscard]] bool CanSwitchCodec(const capability::CapabilitySet& caps, const capability::UserRecorderConfig& config,
+                                  capability::VideoCodec video, capability::AudioCodec audio);
+
 class RecommendationEngine {
   public:
     // output_drive_free_bytes: nullopt when the volume could not be queried, in
@@ -37,6 +40,10 @@ class RecommendationEngine {
     // verdict count — they flow through the DiagnosticResult model but render only
     // in the Expert Environment panel.
     std::vector<DiagnosticResult> GenerateEnvironmentFacts() const;
+
+    void SetRecordingAudio(bool enabled) {
+        record_audio_ = enabled;
+    }
 
     void SetDpcLatency(DpcLatencyReading reading) {
         dpc_ = std::move(reading);
@@ -273,9 +280,8 @@ class RecommendationEngine {
     uint64_t live_frames_emitted_ = 0;
     uint64_t live_frames_duplicated_ = 0;
     double live_target_fps_ = 0.0;
-    // Live audio clock facts: slaving at its rate limit with the residual still growing.
+    bool record_audio_ = true;
     bool live_clock_saturated_ = false;
-    double live_clock_ppm_ = 0.0;
     // A degraded source whose endpoint refused reactivation as in use.
     bool live_audio_endpoint_in_use_ = false;
 
