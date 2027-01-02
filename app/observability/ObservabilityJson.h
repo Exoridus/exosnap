@@ -36,8 +36,9 @@ inline constexpr const char* kAvailable = "available";
 // Measurable in principle, but nothing has been measured yet (warm-up, no
 // session, no sample).
 inline constexpr const char* kUnavailable = "unavailable";
-// Structurally impossible here -- e.g. present cadence under WGC, which exposes
-// no present timestamp at all. Never becomes available by waiting.
+// Structurally impossible here -- e.g. present cadence for WGC Window/Region
+// capture, which exposes no present timestamp at all. Never becomes available
+// by waiting.
 inline constexpr const char* kUnsupported = "unsupported";
 // The measurement exists but this process cannot take it without elevation.
 inline constexpr const char* kRequiresElevation = "requiresElevation";

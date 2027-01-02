@@ -66,9 +66,10 @@ QJsonObject CaptureJson(const exosnap::engine::CaptureDiagnostics& c) {
 // different availability stories, deliberately kept apart:
 //
 //   cadence    -- DXGI Output Duplication only, from LastPresentTime deltas.
-//                 Structurally absent under WGC (window/region capture), which
-//                 exposes no present timestamp at all -- hence `unsupported`
-//                 rather than `unavailable` for a window source.
+//                 Structurally absent under WGC, which exposes no present
+//                 timestamp at all -- hence `unsupported` for Window/Region
+//                 sources. A WGC monitor override remains Display and reports
+//                 `unavailable` with null values.
 //   mode       -- PresentMon ETW, elevation- and opt-in-gated. The pipeline
 //                 snapshot cannot tell WHY it is off; environment.snapshot can,
 //                 and says so there.

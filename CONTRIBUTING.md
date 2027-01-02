@@ -38,7 +38,7 @@ cargo exo-dev test --filter recorder_core.            # one binary
 ## Making a change
 
 1. Work on a branch off `origin/next` for features and general fixes. `next` is the development default. For a Stable patch, branch from `origin/main` and merge the patch back into `next` after it lands. `main` tracks the latest Stable release.
-2. Keep the change scoped to one subsystem where you can. Match the style of the code around you.
+2. Keep the change scoped to one subsystem where you can. Follow the approved [C++ conventions and coding standards](docs/dev/cpp-conventions.md): A01-A15 and C01-C09 are the defaults, and the blanket B01-B06 bans are rejected for this native Windows C++ codebase.
 3. Business and product policy stays in C++. QML owns presentation, layout, and interaction only.
 4. Add or update focused tests for what you changed. `cargo exo-dev test` is the entry point.
 5. Run `cargo exo-dev verify --fast` while iterating and `cargo exo-dev verify --full` before pushing. The git hooks use the same entry point; CI runs the full gate again.

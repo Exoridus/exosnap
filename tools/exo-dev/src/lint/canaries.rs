@@ -253,18 +253,17 @@ fn invoke(tool: &Path, check: &str, path: &Path) -> anyhow::Result<String> {
     Ok(combined)
 }
 
-/// The items of `.clang-tidy`'s `Checks: >` YAML folded block scalar: every
-/// comma-separated entry on the indented lines following it, up to the first
-/// blank line. Not a YAML parser; `.clang-tidy` is not rewritten to fit one,
-/// this only reads the one block it needs to compare against
+/// Items of a `.clang-tidy` YAML folded block scalar: every comma-separated
+/// entry on the indented lines following `key`, up to the first blank line.
+/// Not a YAML parser; this only reads the blocks compared against
 /// `BLOCKING_CHECKS`.
 #[cfg(test)]
-fn parse_checks_block(text: &str) -> Vec<String> {
+fn parse_config_block(text: &str, key: &str) -> Vec<String> {
     let mut items = Vec::new();
     let mut in_block = false;
     for line in text.lines() {
         if !in_block {
-            if line.trim_start().starts_with("Checks:") {
+            if line.trim_start().starts_with(key) {
                 in_block = true;
             }
             continue;
@@ -281,6 +280,11 @@ fn parse_checks_block(text: &str) -> Vec<String> {
         }
     }
     items
+}
+
+#[cfg(test)]
+fn parse_checks_block(text: &str) -> Vec<String> {
+    parse_config_block(text, "Checks:")
 }
 
 #[cfg(test)]
@@ -441,6 +445,30 @@ mod tests {
                 "{check} is missing from .clang-tidy's Checks: line"
             );
         }
+    }
+
+    #[test]
+    fn clang_tidy_warnings_as_errors_promotes_only_globally_qualified_checks() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let text = std::fs::read_to_string(root.join(".clang-tidy")).unwrap();
+        let promoted: std::collections::BTreeSet<String> =
+            parse_config_block(&text, "WarningsAsErrors:")
+                .into_iter()
+                .collect();
+        assert!(
+            !promoted.contains("*"),
+            "WarningsAsErrors: * would promote every advisory check to an error"
+        );
+        let expected: std::collections::BTreeSet<&str> = BLOCKING_CHECKS
+            .iter()
+            .copied()
+            .filter(|check| *check != "misc-include-cleaner")
+            .collect();
+        assert_eq!(
+            promoted,
+            expected.into_iter().map(str::to_string).collect(),
+            ".clang-tidy WarningsAsErrors must list only the globally qualified blocking checks"
+        );
     }
 
     #[test]

@@ -163,11 +163,12 @@ struct CaptureDiagnostics {
     double seconds_without_capture = 0.0;
     bool capture_starved = false;
 
-    // Present cadence (VRR/CFR judder correlation). DXGI Output
-    // Duplication: derived from DXGI_OUTDUPL_FRAME_INFO.LastPresentTime (QPC) deltas
-    // and AccumulatedFrames. WGC (Window/Region): from the frame's SystemRelativeTime
-    // deltas, a delivery time rather than a present time, so its jitter floor is
-    // higher. Unavailable during warm-up / before enough samples accumulate.
+    // Present cadence (VRR/CFR judder correlation). DXGI Output Duplication
+    // only: derived from DXGI_OUTDUPL_FRAME_INFO.LastPresentTime (QPC) deltas
+    // and AccumulatedFrames. WGC exposes no present timestamp, so this stays
+    // unavailable with null JSON values. A monitor target using the developer
+    // WGC override remains Display and reports unavailable, not Window/Region
+    // unsupported. Unavailable during warm-up / before enough samples accumulate.
     double source_present_interval_ms = 0.0; // mean inter-present interval over the rolling window
     // Spread of the DELIVERING intervals: p95 minus p5, over the intervals no
     // longer than four output periods. Intervals past that are the source having
