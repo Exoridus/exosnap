@@ -73,7 +73,7 @@ use crate::lint::{
 /// validated or stored. A change to the dependency manifest format bumps
 /// `dependency_manifest::MANIFEST_SCHEMA` instead. Nothing else enforces the
 /// bump.
-pub const CACHE_SCHEMA: u32 = 8;
+pub const CACHE_SCHEMA: u32 = 9;
 
 /// Canary translation units, analysed whenever the analysis configuration
 /// itself changes rather than the code it inspects. A change to `.clang-tidy`
@@ -338,7 +338,7 @@ pub fn run_blocking(
         input_identity::HeaderInventory::analyzer_configuration_hash(repo_root, &all_sources),
         toolchain_hash.clone(),
     );
-    let tool_digest = toolchain_identity::analyzer_digest(&tool);
+    let analyzer_identity = toolchain_identity::analyzer_identity(&tool);
     let configuration_text = input_identity::configuration_text(repo_root, &all_sources);
     let lookups_modeled = configuration_text
         .as_deref()
@@ -353,9 +353,9 @@ pub fn run_blocking(
         ]
         .iter()
         .all(|name| analyzer_env(name, environment).is_empty());
-    let salt = tool_digest
+    let salt = analyzer_identity
         .as_ref()
-        .and_then(|digest| {
+        .and_then(|(digest, _)| {
             compute_salt(
                 &format!("{banner}\n{digest}"),
                 &flags,
@@ -381,10 +381,9 @@ pub fn run_blocking(
     // Ninja's records miss what only clang includes, so they cannot prove
     // which units a changed include input reaches. Every unit is looked up
     // instead, and only those whose manifests no longer match run again.
-    if include_inputs_changed && salt.is_some() && sources.len() < all_sources.len() {
+    if include_inputs_changed && sources.len() < all_sources.len() {
         sources = all_sources.clone();
-        scope_desc =
-            format!("full tree with manifest replay: {scope_desc}, include inputs changed");
+        scope_desc = format!("full tree: {scope_desc}, include inputs changed");
     }
 
     let hashing = Instant::now();
@@ -459,7 +458,11 @@ pub fn run_blocking(
     let trusted: Vec<String> = toolchain
         .iter()
         .flat_map(|(_, roots)| roots.iter().cloned())
-        .chain(tool_installation_root(&tool))
+        .chain(
+            analyzer_identity
+                .iter()
+                .filter_map(|(_, resources)| resources.clone()),
+        )
         .map(as_root)
         .collect();
     let invocation = format!(
@@ -551,7 +554,7 @@ pub fn run_blocking(
             environment,
         );
         anyhow::ensure!(
-            toolchain_identity::analyzer_digest(&tool) == tool_digest,
+            toolchain_identity::analyzer_identity(&tool) == analyzer_identity,
             "clang-tidy executable changed during analysis"
         );
         revalidate_cache_inputs(
@@ -889,15 +892,6 @@ fn normalize_root(path: &Path) -> String {
         path.strip_prefix("//?/").unwrap_or(&path).to_string()
     };
     normalize_segments(&path).trim_end_matches('/').to_string()
-}
-
-/// The installation root of `tool`, spelled as clang prints the resource
-/// headers below it. A Visual Studio environment can hand over the tool in
-/// 8.3 short names or through a link, so the path is resolved first.
-fn tool_installation_root(tool: &Path) -> Option<String> {
-    tool.parent()
-        .and_then(Path::parent)
-        .map(normalize_directory)
 }
 
 fn normalize_directory(path: &Path) -> String {
@@ -2066,16 +2060,27 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    fn the_tool_root_is_the_physical_installation_clang_reports() {
+    fn only_the_fingerprinted_analyzer_resource_tree_is_trusted() {
         let dir = tempfile::tempdir().unwrap();
         let physical = dir.path().join("physical-llvm");
-        std::fs::create_dir_all(physical.join("bin")).unwrap();
+        let binary = physical.join("bin/clang-tidy.exe");
+        let resources = physical.join("lib/clang");
+        std::fs::create_dir_all(binary.parent().unwrap()).unwrap();
+        std::fs::write(&binary, b"executable").unwrap();
         let alias = dir.path().join("llvm-alias");
         crate::test_support::create_junction(&alias, &physical);
-        let root = tool_installation_root(&alias.join("bin/clang-tidy.exe")).unwrap();
+        let tool = alias.join("bin/clang-tidy.exe");
+        assert!(
+            toolchain_identity::analyzer_identity(&tool)
+                .unwrap()
+                .1
+                .is_none()
+        );
+        std::fs::create_dir_all(&resources).unwrap();
+        let (_, root) = toolchain_identity::analyzer_identity(&tool).unwrap();
         assert_eq!(
-            root.to_ascii_lowercase(),
-            normalize_directory(&physical).to_ascii_lowercase()
+            root.as_deref(),
+            Some(normalize_directory(&resources).as_str())
         );
     }
 
@@ -4367,6 +4372,34 @@ mod tests {
             (scoped.analyzed, scoped.replayed),
             (2, 1),
             "the clang-only consumer runs again and the other unit replays"
+        );
+
+        let status = std::process::Command::new("cmake")
+            .arg("--build")
+            .arg(&build)
+            .envs(environment.iter().map(|(name, value)| (name, value)))
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let mut uncached_environment = environment.clone();
+        uncached_environment.push(("CL".into(), "/DEXO_DEV_SCOPE_PROBE".into()));
+        let uncached = run_blocking(
+            repo,
+            &build,
+            Some("HEAD"),
+            &cache,
+            1,
+            None,
+            false,
+            Some(&tool),
+            &uncached_environment,
+        )
+        .unwrap();
+        assert!(!uncached.cache_enabled && uncached.ok(), "{uncached:?}");
+        assert_eq!(
+            (uncached.analyzed, uncached.replayed),
+            (2, 0),
+            "the clang-only consumer must still run"
         );
     }
 

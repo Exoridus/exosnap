@@ -101,11 +101,9 @@ fn reader(path: &Path, key: &str) -> anyhow::Result<Option<File>> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error.into()),
     };
-    ensure!(
-        metadata.is_file() && metadata.file_attributes() & REPARSE_POINT == 0,
-        "cache entry is not a regular file: {}",
-        path.display()
-    );
+    if !regular_blob(&metadata) {
+        return Ok(None);
+    }
     // Windows releases this lease on process exit. Eviction cannot unlink it
     // and a second process cannot open it for writing while it is being copied.
     let mut file = match OpenOptions::new()
@@ -120,26 +118,57 @@ fn reader(path: &Path, key: &str) -> anyhow::Result<Option<File>> {
     Ok((digest(&mut file)? == key).then_some(file))
 }
 
-fn writer(path: &Path) -> anyhow::Result<File> {
+fn regular_blob(metadata: &fs::Metadata) -> bool {
+    metadata.is_file() && metadata.file_attributes() & REPARSE_POINT == 0
+}
+
+fn retry_sharing<T>(mut operation: impl FnMut() -> io::Result<T>) -> io::Result<T> {
     let started = Instant::now();
     loop {
-        match OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .share_mode(0)
-            .open(path)
-        {
-            Ok(lock) => return Ok(lock),
+        match operation() {
             Err(error)
                 if error.raw_os_error() == Some(SHARING_VIOLATION)
                     && started.elapsed() < crate::host_lock::timeout() =>
             {
                 std::thread::sleep(Duration::from_millis(100));
             }
-            Err(error) => return Err(error).context("lock shared dependency archive store"),
+            result => return result,
         }
+    }
+}
+
+fn writer(path: &Path) -> anyhow::Result<File> {
+    retry_sharing(|| {
+        OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .share_mode(0)
+            .open(path)
+    })
+    .context("lock shared dependency archive store")
+}
+
+fn retire_damaged(path: &Path) -> anyhow::Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if regular_blob(&metadata) => {
+            retry_sharing(|| fs::remove_file(path)).context("retire damaged cache entry")
+        }
+        Ok(_) => {
+            // A reparse point or a foreign directory is never opened or walked.
+            let quarantine = path.with_extension("invalid");
+            ensure!(
+                fs::symlink_metadata(&quarantine)
+                    .is_err_and(|error| error.kind() == io::ErrorKind::NotFound),
+                "cannot quarantine cache entry at {}",
+                quarantine.display()
+            );
+            retry_sharing(|| fs::rename(path, &quarantine))
+                .context("quarantine malformed cache entry")
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.into()),
     }
 }
 
@@ -194,11 +223,7 @@ fn acquire(
     })();
     drop(file);
     let publication = staged.and_then(|bytes| {
-        match fs::remove_file(&path) {
-            Ok(()) => {}
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error).context("retire damaged cache entry"),
-        }
+        retire_damaged(&path)?;
         evict(directory, budget - bytes)?;
         fs::rename(&pending, &path)?;
         reader(&path, &key)?.context("published cache entry could not be verified")
@@ -219,12 +244,9 @@ fn evict(directory: &Path, remaining: u64) -> anyhow::Result<()> {
             continue;
         }
         let metadata = fs::symlink_metadata(entry.path())?;
-        ensure!(
-            metadata.is_file() && metadata.file_attributes() & REPARSE_POINT == 0,
-            "cache entry is not a regular file: {}",
-            entry.path().display()
-        );
-        entries.push((metadata.modified()?, entry.path(), metadata.len()));
+        if regular_blob(&metadata) {
+            entries.push((metadata.modified()?, entry.path(), metadata.len()));
+        }
     }
     entries.sort_unstable();
     let mut bytes = entries.iter().map(|(_, _, bytes)| *bytes).sum::<u64>();
@@ -307,5 +329,23 @@ mod tests {
         fs::write(path.join(&b), b"tampered").unwrap();
         drop(acquire(path, &b, 4, |file| Ok(file.write_all(b"bbbb")?)).unwrap());
         assert_eq!(fs::read(path.join(&b)).unwrap(), b"bbbb");
+    }
+
+    #[test]
+    fn malformed_entry_does_not_block_other_keys_or_lose_foreign_data() {
+        let dir = tempfile::tempdir().unwrap();
+        let directory = dir.path();
+        let key = hex::encode(Sha256::digest(b"aaaa"));
+        let other = hex::encode(Sha256::digest(b"bbbb"));
+        let malformed = directory.join(&key);
+        fs::create_dir(&malformed).unwrap();
+        fs::write(malformed.join("preserve"), b"foreign").unwrap();
+        drop(acquire(directory, &other, 4, |file| Ok(file.write_all(b"bbbb")?)).unwrap());
+        drop(acquire(directory, &key, 4, |file| Ok(file.write_all(b"aaaa")?)).unwrap());
+        assert_eq!(fs::read(&malformed).unwrap(), b"aaaa");
+        assert_eq!(
+            fs::read(malformed.with_extension("invalid").join("preserve")).unwrap(),
+            b"foreign"
+        );
     }
 }

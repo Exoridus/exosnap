@@ -27,7 +27,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use super::{CompileEntry, TidyUnitResult};
 
-pub(super) const MANIFEST_SCHEMA: u32 = 3;
+pub(super) const MANIFEST_SCHEMA: u32 = 4;
 /// Makes clang print one `Note: including file:` stdout line per opened file,
 /// system headers included. Diagnostics are unaffected, so these flags are
 /// not part of the cache salt.
@@ -663,6 +663,12 @@ impl<'a> Recorder<'a> {
         for (path, _) in opened.values() {
             per_file.push((path.as_str(), self.directives_of(path)?));
         }
+        if includers
+            .iter()
+            .any(|dir| super::input_identity::unmodeled_dos_spelling(dir))
+        {
+            return Err("unmodeled_include_alias");
+        }
         let directives = || {
             per_file
                 .iter()
@@ -720,10 +726,6 @@ impl<'a> Recorder<'a> {
             }
             for (quoted, name) in lookups {
                 let Some(name) = name else {
-                    if trusted {
-                        wide = true;
-                        continue;
-                    }
                     return Err(self.refuse("computed_include", path));
                 };
                 let name = name.replace('\\', "/");
@@ -736,14 +738,11 @@ impl<'a> Recorder<'a> {
                 }
                 let rooted = super::is_rooted(&name);
                 let parent_relative = name.split('/').any(|segment| segment == "..");
-                // Win32 filename aliases and parent traversal through links
-                // cannot be projected from ordinary directory entries.
-                if !name.is_ascii()
-                    || name.contains('~')
-                    || name.split('/').any(|part| part.ends_with(['.', ' ']))
-                {
-                    wide = true;
+                // Short-name assignments are not represented in directory membership.
+                if super::input_identity::unmodeled_dos_spelling(&name) {
+                    return Err(self.refuse("unmodeled_include_alias", &name));
                 }
+                wide |= !name.is_ascii() || parent_relative;
                 if rooted {
                     let candidate = super::normalize_segments(&name);
                     if !self.coverage.covers(&candidate) {
@@ -778,7 +777,7 @@ impl<'a> Recorder<'a> {
         let Some(membership) = self.coverage.membership else {
             return Ok(String::new());
         };
-        if wide {
+        if wide || membership.3 {
             return self
                 .coverage
                 .wide_membership
@@ -942,7 +941,11 @@ fn push_directives(line: &str, result: &mut Vec<String>) {
             result.push("include UNMODELED_DIRECTIVE".to_string());
         }
         if let Some(directive) = trimmed.strip_prefix('#') {
-            result.push(directive.trim_start().to_string());
+            result.push(
+                skip_lookup_trivia(directive)
+                    .unwrap_or("include UNMODELED_COMMENT")
+                    .to_string(),
+            );
         }
     }
 }
@@ -1213,19 +1216,35 @@ fn stl_intrin_headers<'a>(directives: impl Iterator<Item = &'a String>) -> Optio
     (!headers.is_empty()).then_some(headers)
 }
 
+fn skip_lookup_trivia(mut text: &str) -> Option<&str> {
+    loop {
+        text = text.trim_start();
+        let Some(comment) = text.strip_prefix("/*") else {
+            return Some(text);
+        };
+        text = comment.split_once("*/")?.1;
+    }
+}
+
+const BUILTIN_PROBES: &[&str] = &["__has_include", "__has_embed"];
+
 /// Macros whose definition probes with `__has_include`, such as
 /// `#define HAS_FILE(x) __has_include(x)`, directly or through another
 /// such macro.
 fn probe_wrappers<'d>(directives: impl Iterator<Item = &'d String>) -> BTreeSet<String> {
     let definitions: Vec<(&str, &str)> = directives
         .filter_map(|directive| definition(directive))
-        .filter(|(name, _)| !name.starts_with("__has_include"))
+        .filter(|(name, _)| {
+            !BUILTIN_PROBES
+                .iter()
+                .any(|builtin| name.starts_with(builtin))
+        })
         .collect();
     let mut wrappers = BTreeSet::new();
     loop {
         let before = wrappers.len();
         for (name, body) in &definitions {
-            if body.contains("__has_include")
+            if BUILTIN_PROBES.iter().any(|builtin| body.contains(builtin))
                 || wrappers
                     .iter()
                     .any(|wrapper: &String| body.contains(wrapper.as_str()))
@@ -1245,7 +1264,7 @@ fn probe_wrappers<'d>(directives: impl Iterator<Item = &'d String>) -> BTreeSet<
 /// its invocations are.
 fn include_directives(directives: &[String], wrappers: &BTreeSet<String>) -> Vec<Directive> {
     fn operand(rest: &str) -> Directive {
-        let rest = rest.trim_start();
+        let rest = skip_lookup_trivia(rest).unwrap_or("");
         for (open, close, quoted) in [('"', '"', true), ('<', '>', false)] {
             if let Some(inner) = rest.strip_prefix(open) {
                 return (
@@ -1262,7 +1281,13 @@ fn include_directives(directives: &[String], wrappers: &BTreeSet<String>) -> Vec
             continue;
         }
         let (body, parameters) = match definition(directive) {
-            Some((name, _)) if name.starts_with("__has_include") => continue,
+            Some((name, _))
+                if BUILTIN_PROBES
+                    .iter()
+                    .any(|builtin| name.starts_with(builtin)) =>
+            {
+                continue;
+            }
             Some((_, body)) => {
                 let parameters: Vec<&str> = body
                     .strip_prefix('(')
@@ -1272,9 +1297,6 @@ fn include_directives(directives: &[String], wrappers: &BTreeSet<String>) -> Vec
                 (body, Some(parameters))
             }
             None => {
-                if directive.starts_with("/*") {
-                    lookups.push((false, None));
-                }
                 for keyword in ["include_next", "include", "import", "embed"] {
                     if let Some(rest) = directive.strip_prefix(keyword)
                         && (rest.starts_with(char::is_whitespace)
@@ -1288,14 +1310,19 @@ fn include_directives(directives: &[String], wrappers: &BTreeSet<String>) -> Vec
                 (directive.as_str(), None)
             }
         };
-        let probes = ["__has_include", "__has_embed"]
-            .into_iter()
+        let probes = BUILTIN_PROBES
+            .iter()
+            .copied()
             .chain(wrappers.iter().map(String::as_str));
         for probe in probes {
             let mut rest = body;
             while let Some(at) = rest.find(probe) {
                 rest = &rest[at + probe.len()..];
-                let after = rest.strip_prefix("_next").unwrap_or(rest).trim_start();
+                let Some(after) = skip_lookup_trivia(rest.strip_prefix("_next").unwrap_or(rest))
+                else {
+                    lookups.push((false, None));
+                    break;
+                };
                 let Some(argument) = after.strip_prefix('(') else {
                     continue;
                 };
@@ -1504,7 +1531,11 @@ pub(super) fn search_directories(command_line: &str) -> Result<Vec<String>, &'st
         } else {
             value
         };
-        directories.push(resolve(value, &base).ok_or("unparsable_command")?);
+        let resolved = resolve(value, &base).ok_or("unparsable_command")?;
+        if super::input_identity::unmodeled_dos_spelling(&resolved) {
+            return Err("unmodeled_include_alias");
+        }
+        directories.push(resolved);
     }
     Ok(directories)
 }
@@ -2217,12 +2248,22 @@ mod tests {
         assert!(recorder.revalidate().is_err());
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn short_include_roots_do_not_admit_a_lookup_proof() {
+        let fixture = Fixture::new(&["/I../libs /I../libs/LONGFO~1"]);
+        assert_eq!(
+            search_directories(&fixture.entries[0].command_line),
+            Err("unmodeled_include_alias")
+        );
+    }
+
     #[test]
     fn literal_lookup_proof_tracks_generated_shadowing_and_arbitrary_extensions() {
         let fixture = Fixture::new(&["/Igenerated /I../../external"]);
         fixture.write(
             "repo/libs/a.cpp",
-            "#include <ext.h>\n#if __has_include(\"probe.json\")\n#endif\n",
+            "#include <ext.h>\n# /* comment only */\n#if __has_include/**/(\"probe.json\")\n#endif\n",
         );
         let roots = BTreeSet::from([
             fixture.path("repo/libs"),
@@ -2351,9 +2392,12 @@ mod tests {
     }
 
     #[test]
-    fn toolchain_files_may_compute_include_names() {
+    fn only_known_literal_toolchain_macros_can_compute_include_names() {
         let fixture = Fixture::new(&[""]);
-        fixture.write("external/ext.h", "#include _STL_INTRIN_HEADER\n");
+        fixture.write(
+            "external/ext.h",
+            "#define _STL_INTRIN_HEADER <intrin.h>\n#include _STL_INTRIN_HEADER\n",
+        );
         let record = |coverage: Coverage<'_>| {
             let mut recorder = Recorder::new(
                 &fixture.repository,
@@ -2380,12 +2424,19 @@ mod tests {
             record(Coverage::under(&root)).incomplete,
             BTreeMap::from([("computed_include", 1)])
         );
-        let mut trusting = Coverage::under(&root);
-        trusting.trusted = vec![format!(
-            "{}/",
-            fixture.path("external").to_ascii_lowercase()
-        )];
-        assert_eq!(record(trusting).recorded, 1);
+        let trusting = || Coverage {
+            trusted: vec![format!(
+                "{}/",
+                fixture.path("external").to_ascii_lowercase()
+            )],
+            ..Coverage::under(&root)
+        };
+        assert_eq!(record(trusting()).recorded, 1);
+        fixture.write("external/ext.h", "#include UNKNOWN_HEADER\n");
+        assert_eq!(
+            record(trusting()).incomplete,
+            BTreeMap::from([("computed_include", 1)])
+        );
     }
 
     const DEAD_GUARD: &str =
