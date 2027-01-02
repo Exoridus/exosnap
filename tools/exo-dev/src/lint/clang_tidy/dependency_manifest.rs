@@ -27,7 +27,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use super::{CompileEntry, TidyUnitResult};
 
-pub(super) const MANIFEST_SCHEMA: u32 = 4;
+pub(super) const MANIFEST_SCHEMA: u32 = 5;
 /// Makes clang print one `Note: including file:` stdout line per opened file,
 /// system headers included. Diagnostics are unaffected, so these flags are
 /// not part of the cache salt.
@@ -665,6 +665,7 @@ impl<'a> Recorder<'a> {
         }
         if includers
             .iter()
+            .chain(search.iter())
             .any(|dir| super::input_identity::unmodeled_dos_spelling(dir))
         {
             return Err("unmodeled_include_alias");
@@ -674,6 +675,16 @@ impl<'a> Recorder<'a> {
                 .iter()
                 .flat_map(|(_, directives)| directives.iter())
         };
+        if command_lines.iter().any(|line| {
+            has_token_paste(line) || line.contains("__has_include") || line.contains("__has_embed")
+        }) {
+            return Err("unmodeled_command_probe");
+        }
+        let qt_feature_overrides = self.coverage.invocation.contains("qt_feature_")
+            || command_lines
+                .iter()
+                .any(|line| line.contains("qt_feature_"));
+        reject_opaque_probes(directives(), qt_feature_overrides)?;
         let wrappers = probe_wrappers(directives());
         let stl_headers = (!self.coverage.invocation.contains("_stl_intrin_header")
             && !command_lines
@@ -897,12 +908,40 @@ fn preprocessor_lines(text: &str) -> Vec<String> {
     // silently miss a wrapper whose __has_include is on the next line.
     let mut logical = String::new();
     let mut result = Vec::new();
+    let mut continued_comment = None::<String>;
+    let mut directives = Vec::new();
+    let mut collect = |line: &str| {
+        if let Some(continued) = &mut continued_comment {
+            continued.push('\n');
+            continued.push_str(line);
+            if let Some(code) = directive_code(continued) {
+                result.push(code);
+                continued_comment = None;
+            }
+            return;
+        }
+        push_directives(line, &mut directives);
+        for directive in directives.drain(..) {
+            if !directive.contains("/*") {
+                result.push(directive);
+            } else if let Some(code) = directive_code(&directive) {
+                result.push(code);
+            } else if continued_comment.is_none() {
+                continued_comment = Some(directive);
+            } else {
+                result.push("include UNMODELED_COMMENT".to_string());
+            }
+        }
+    };
+    if text.contains("include_alias") {
+        return vec!["include UNMODELED_INCLUDE_ALIAS".to_string()];
+    }
     // A trigraph backslash can splice logical lines before the scanner sees
     // them; it is not modeled here. Refuse cache admission for any opened
     // file containing this spelling, including a different header than the
     // computed include itself.
     if text.contains("??/") {
-        result.push("include UNMODELED_TRIGRAPH_SPLICE".to_string());
+        return vec!["include UNMODELED_TRIGRAPH_SPLICE".to_string()];
     }
     for physical in text.lines() {
         // CRLF and whitespace following a continuation slash are accepted by
@@ -913,13 +952,30 @@ fn preprocessor_lines(text: &str) -> Vec<String> {
             continue;
         }
         logical.push_str(physical);
-        push_directives(&logical, &mut result);
+        collect(&logical);
         logical.clear();
     }
     // A dangling backslash at EOF is malformed preprocessor input; clang-tidy
     // itself cannot produce a successful verdict from that input.
-    push_directives(&logical, &mut result);
+    collect(&logical);
+    if continued_comment.is_some() {
+        result.push("include UNMODELED_COMMENT".to_string());
+    }
     result
+}
+
+fn directive_code(text: &str) -> Option<String> {
+    // A block comment can join tokens on separate physical lines within a
+    // directive. Use the same literal-aware comments scan as the guard proof.
+    Some(
+        logical_code_lines(text)?
+            .into_iter()
+            .map(|(_, _, code)| code)
+            .collect::<Vec<_>>()
+            .join(" ")
+            .trim_start()
+            .to_string(),
+    )
 }
 
 /// A directive may follow a block comment on its line. Without tracking
@@ -941,11 +997,7 @@ fn push_directives(line: &str, result: &mut Vec<String>) {
             result.push("include UNMODELED_DIRECTIVE".to_string());
         }
         if let Some(directive) = trimmed.strip_prefix('#') {
-            result.push(
-                skip_lookup_trivia(directive)
-                    .unwrap_or("include UNMODELED_COMMENT")
-                    .to_string(),
-            );
+            result.push(directive.trim_start().to_string());
         }
     }
 }
@@ -1190,10 +1242,10 @@ fn without_unreachable_computed_includes(
 /// The macro name and the rest of a `#define` line.
 fn definition(directive: &str) -> Option<(&str, &str)> {
     let rest = directive.strip_prefix("define")?;
-    if !rest.starts_with([' ', '\t']) {
+    if !rest.starts_with(char::is_whitespace) && !rest.starts_with("/*") {
         return None;
     }
-    let rest = rest.trim_start();
+    let rest = skip_lookup_trivia(rest)?;
     let end = rest
         .find(|character: char| !(character.is_ascii_alphanumeric() || character == '_'))
         .unwrap_or(rest.len());
@@ -1226,7 +1278,87 @@ fn skip_lookup_trivia(mut text: &str) -> Option<&str> {
     }
 }
 
-const BUILTIN_PROBES: &[&str] = &["__has_include", "__has_embed"];
+const BUILTIN_PROBES: &[&str] = &["__has_include"];
+
+fn has_token_paste(text: &str) -> bool {
+    text.contains("##") || text.contains("%:%:") || text.contains("??=??=")
+}
+
+fn identifiers(text: &str) -> impl Iterator<Item = &str> {
+    text.split(|character| !is_identifier_character(character))
+        .filter(|token| !token.is_empty())
+}
+
+fn reject_opaque_probes<'a>(
+    directives: impl Iterator<Item = &'a String>,
+    qt_feature_overrides: bool,
+) -> Result<(), &'static str> {
+    let mut definitions = Vec::new();
+    let mut conditions = Vec::new();
+    for directive in directives {
+        if directive.contains("__has_embed")
+            || directive
+                .strip_prefix("embed")
+                .is_some_and(|rest| !rest.starts_with(is_identifier_character))
+        {
+            // Include notes do not record embedded bytes or a probe's size dependency.
+            return Err("embedded_input");
+        }
+        if let Some(definition) = definition(directive) {
+            definitions.push(definition);
+        }
+        for keyword in ["elif", "if"] {
+            if let Some(condition) = directive.strip_prefix(keyword)
+                && !condition.starts_with(is_identifier_character)
+            {
+                conditions.push(condition);
+                break;
+            }
+        }
+    }
+    // Qt's fixed feature prefix only yields integer-valued macros. A user
+    // override or a different replacement list removes that proof.
+    let numeric_qt_features = !qt_feature_overrides
+        && definitions
+            .iter()
+            .filter(|(name, _)| name.starts_with("QT_FEATURE_"))
+            .all(|(_, body)| matches!(body.trim(), "-1" | "0" | "1"));
+    let mut opaque: BTreeSet<&str> = definitions
+        .iter()
+        .filter(|(name, body)| {
+            has_token_paste(body)
+                && !(numeric_qt_features
+                    && *name == "QT_CONFIG"
+                    && body.trim() == "(feature) (1/QT_FEATURE_##feature == 1)")
+        })
+        .map(|(name, _)| *name)
+        .collect();
+    if opaque.is_empty() {
+        return Ok(());
+    }
+    // A paste reached from a conditional can synthesize a builtin probe or
+    // a macro that expands to one, with no literal probe name in the condition.
+    loop {
+        let added: Vec<_> = definitions
+            .iter()
+            .filter(|(name, body)| {
+                !opaque.contains(name) && identifiers(body).any(|name| opaque.contains(name))
+            })
+            .map(|(name, _)| *name)
+            .collect();
+        if added.is_empty() {
+            break;
+        }
+        opaque.extend(added);
+    }
+    if conditions
+        .iter()
+        .any(|condition| identifiers(condition).any(|name| opaque.contains(name)))
+    {
+        return Err("token_pasted_probe");
+    }
+    Ok(())
+}
 
 /// Macros whose definition probes with `__has_include`, such as
 /// `#define HAS_FILE(x) __has_include(x)`, directly or through another
@@ -1532,9 +1664,6 @@ pub(super) fn search_directories(command_line: &str) -> Result<Vec<String>, &'st
             value
         };
         let resolved = resolve(value, &base).ok_or("unparsable_command")?;
-        if super::input_identity::unmodeled_dos_spelling(&resolved) {
-            return Err("unmodeled_include_alias");
-        }
         directories.push(resolved);
     }
     Ok(directories)
@@ -2250,12 +2379,58 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    fn short_include_roots_do_not_admit_a_lookup_proof() {
+    fn short_include_root_keeps_normal_scope_roots_but_refuses_replay() {
         let fixture = Fixture::new(&["/I../libs /I../libs/LONGFO~1"]);
+        let directories = search_directories(&fixture.entries[0].command_line).unwrap();
+        assert!(directories.contains(&fixture.path("repo/libs")));
+        assert!(directories.contains(&fixture.path("repo/libs/LONGFO~1")));
         assert_eq!(
-            search_directories(&fixture.entries[0].command_line),
-            Err("unmodeled_include_alias")
+            fixture
+                .record(&["repo/libs/a.h"])
+                .incomplete
+                .get("unmodeled_include_alias"),
+            Some(&1)
         );
+    }
+
+    #[test]
+    fn qt_numeric_feature_queries_are_the_only_admitted_qt_config_paste() {
+        let config = "#define QT_CONFIG(feature) (1/QT_FEATURE_##feature == 1)\n";
+        let feature = "#define QT_FEATURE_sample 1\n#if QT_CONFIG(sample)\n#endif\n";
+        let directives = preprocessor_lines(&format!("{config}{feature}"));
+        assert_eq!(reject_opaque_probes(directives.iter(), false), Ok(()));
+        assert_eq!(
+            reject_opaque_probes(directives.iter(), true),
+            Err("token_pasted_probe")
+        );
+        let unknown_value = preprocessor_lines(&format!(
+            "{config}{}",
+            feature.replace("sample 1", "sample PROBE")
+        ));
+        assert_eq!(
+            reject_opaque_probes(unknown_value.iter(), false),
+            Err("token_pasted_probe")
+        );
+    }
+
+    #[test]
+    fn embedded_inputs_and_transitive_token_pastes_do_not_admit_replay() {
+        let fixture = Fixture::new(&[""]);
+        for (text, reason) in [
+            (
+                "#define/**/PASTE(a,b) a /* split\n */ ## b\n#define HAS_FILE PASTE(__has_,include)\n#if HAS_FILE(\"optional.h\")\n#endif\n",
+                "token_pasted_probe",
+            ),
+            (
+                "#if __has_embed(\"resource.txt\")\n#endif\n",
+                "embedded_input",
+            ),
+            ("#embed \"resource.txt\"\n", "embedded_input"),
+        ] {
+            fixture.write("repo/libs/a.cpp", text);
+            let report = fixture.record(&["repo/libs/a.h"]);
+            assert_eq!(report.incomplete.get(reason), Some(&1), "{report:?}");
+        }
     }
 
     #[test]
@@ -2341,12 +2516,12 @@ mod tests {
     #[test]
     fn directives_after_block_comments_are_still_lookups() {
         let text = "/* note */ #include \"../a.h\"\n/* one */ /* two */ #if __has_include(<b>)\n\
-                    /* open\n   still comment */ #include \"c.h\"\nint x = 1; /* #include \"no.h\" */\n";
+                    /* open\n   still comment */ #include \"c.h\"\n#/**/include \"d.h\"\nint x = 1; /* #include \"no.h\" */\n";
         let names: Vec<String> = include_directives(&preprocessor_lines(text), &BTreeSet::new())
             .into_iter()
             .filter_map(|(_, name)| name)
             .collect();
-        for expected in ["../a.h", "b", "c.h"] {
+        for expected in ["../a.h", "b", "c.h", "d.h"] {
             assert!(
                 names.iter().any(|name| name == expected),
                 "{expected} missing from {names:?}"

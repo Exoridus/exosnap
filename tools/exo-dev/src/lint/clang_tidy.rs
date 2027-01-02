@@ -73,7 +73,7 @@ use crate::lint::{
 /// validated or stored. A change to the dependency manifest format bumps
 /// `dependency_manifest::MANIFEST_SCHEMA` instead. Nothing else enforces the
 /// bump.
-pub const CACHE_SCHEMA: u32 = 9;
+pub const CACHE_SCHEMA: u32 = 10;
 
 /// Canary translation units, analysed whenever the analysis configuration
 /// itself changes rather than the code it inspects. A change to `.clang-tidy`
@@ -261,6 +261,14 @@ pub fn run_blocking(
     };
 
     let (lookup_directories, unsearchable) = lookup_directories(&entries, &all_sources);
+    let scope_directories = if unsearchable.is_empty() {
+        std::borrow::Cow::Borrowed(&lookup_directories)
+    } else {
+        // An unknown search option can expose a repository file of any extension.
+        let mut roots = lookup_directories.clone();
+        roots.insert(repo_root_norm.clone());
+        std::borrow::Cow::Owned(roots)
+    };
     let mut already_read_graph: Option<HashMap<String, Vec<String>>> = None;
     let mut captured_identity = None;
     let mut include_inputs_changed = false;
@@ -273,7 +281,7 @@ pub fn run_blocking(
                 &build_dir_norm,
                 base,
                 &all_sources,
-                &lookup_directories,
+                &scope_directories,
                 &obj_to_source,
                 &ninja,
                 &mut timing,
@@ -1564,7 +1572,19 @@ fn lookup_directories(
         .filter(|entry| sources.contains(entry.file.as_str()))
     {
         match dependency_manifest::search_directories(&entry.command_line) {
-            Ok(found) => directories.extend(found),
+            Ok(found) => {
+                if found
+                    .iter()
+                    .any(|path| input_identity::unmodeled_dos_spelling(path))
+                {
+                    unsearchable.insert(entry.file.clone());
+                }
+                directories.extend(
+                    found
+                        .into_iter()
+                        .filter(|path| !input_identity::unmodeled_dos_spelling(path)),
+                );
+            }
             Err(_) => {
                 unsearchable.insert(entry.file.clone());
             }
@@ -2057,6 +2077,25 @@ fn require_analysis(source: &str, output: &str, code: i32) -> anyhow::Result<()>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn scope_keeps_other_roots_from_a_command_with_an_unsupported_alias() {
+        let sources = vec!["C:/repo/src.cpp".to_string()];
+        let entries = parse_compile_db(
+            &serde_json::json!([{
+                "directory": "C:/repo/build",
+                "file": sources[0],
+                "command": "cl.exe /I../assets /I../LONGFO~1 /c"
+            }])
+            .to_string(),
+        )
+        .unwrap();
+        let (directories, unsearchable) = lookup_directories(&entries, &sources);
+        assert!(directories.contains("C:/repo/assets"));
+        assert!(!directories.contains("C:/repo/LONGFO~1"));
+        assert!(unsearchable.contains(&sources[0]));
+    }
 
     #[cfg(windows)]
     #[test]

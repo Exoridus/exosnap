@@ -83,10 +83,10 @@ jobs:
         # zizmor: ignore[cache-poisoning] -- only the protected next branch writes these validated verdicts
         with:
           path: ${{ runner.temp }}/clang-tidy-cache
-          key: clang-tidy-blocking-v9-${{ runner.os }}-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          key: clang-tidy-blocking-v10-${{ runner.os }}-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: |
-            clang-tidy-blocking-v9-${{ runner.os }}-${{ github.sha }}-
-            clang-tidy-blocking-v9-${{ runner.os }}-
+            clang-tidy-blocking-v10-${{ runner.os }}-${{ github.sha }}-
+            clang-tidy-blocking-v10-${{ runner.os }}-
 
       - name: Warm blocking clang-tidy verdicts (full tree)
         shell: pwsh
