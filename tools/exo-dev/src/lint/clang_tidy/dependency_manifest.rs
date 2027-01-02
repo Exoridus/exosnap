@@ -1604,7 +1604,7 @@ mod tests {
         /// header, and a header directory outside both. One compile command
         /// in the build directory per entry of `flags`.
         fn new(flags: &[&str]) -> Self {
-            let dir = tempfile::tempdir().unwrap();
+            let dir = super::super::manifest_fixture_tempdir().unwrap();
             let root = dir.path().to_path_buf();
             for (path, text) in [
                 ("repo/libs/a.cpp", "int a;\n"),
@@ -3180,7 +3180,7 @@ mod tests {
             );
             return;
         };
-        let dir = tempfile::tempdir().unwrap();
+        let dir = super::super::manifest_fixture_tempdir().unwrap();
         let root = super::super::normalize_root(dir.path());
         for (path, text) in [
             (

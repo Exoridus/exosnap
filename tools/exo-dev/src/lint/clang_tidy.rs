@@ -893,6 +893,12 @@ fn normalize_directory(path: &Path) -> String {
     normalize_root(&std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()))
 }
 
+#[cfg(test)]
+fn manifest_fixture_tempdir() -> std::io::Result<tempfile::TempDir> {
+    // These fixtures exercise replay. The DOS alias refusal has its own tests.
+    tempfile::tempdir_in(std::fs::canonicalize(std::env::temp_dir())?)
+}
+
 fn is_rooted(path: &str) -> bool {
     path.starts_with('/')
         || (path.len() >= 2
@@ -2848,7 +2854,7 @@ mod tests {
             "nested-configuration-changed",
             "nested-configuration-removed",
         ] {
-            let dir = tempfile::tempdir().unwrap();
+            let dir = manifest_fixture_tempdir().unwrap();
             let repo = dir.path();
             let build = repo.join("build");
             std::fs::create_dir_all(repo.join("libs")).unwrap();
