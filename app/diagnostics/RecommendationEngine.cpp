@@ -277,8 +277,12 @@ void RecommendationEngine::checkMp4CrashResilience(DiagnosticChecklist& checklis
 bool CanSwitchCodec(const capability::CapabilitySet& caps, const capability::UserRecorderConfig& config,
                     capability::VideoCodec video, capability::AudioCodec audio) {
     const bool hdr = config.hdr_mode == exosnap::engine::HdrMode::Hdr10;
-    const auto depth = hdr ? capability::BitDepth::Bit10 : config.bit_depth;
-    return capability::IsSelectable(caps.QueryCombo(config.container, video, audio, config.chroma, depth)) &&
+    // Device selection validates the saved format before HDR promotion to P010.
+    const auto supports = [&](capability::BitDepth depth) {
+        return capability::IsSelectable(caps.QueryCombo(config.container, video, audio, config.chroma, depth));
+    };
+    return supports(config.bit_depth) &&
+           (!hdr || config.bit_depth == capability::BitDepth::Bit10 || supports(capability::BitDepth::Bit10)) &&
            capability::IsSelectable(caps.QueryVideoCodec(video)) &&
            capability::IsSelectable(caps.QueryAudioCodec(audio)) &&
            (!hdr || capability::IsSelectable(caps.QueryHdr10Native(video))) &&

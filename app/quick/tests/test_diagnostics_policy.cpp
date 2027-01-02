@@ -550,6 +550,22 @@ TEST(FixActionDispatch, RechecksAudioRoutingAndFormatWithoutChangingOtherSetting
     EXPECT_EQ(output.video_codec, capability::VideoCodec::Hevc);
 }
 
+TEST(FixActionDispatch, HdrRequiresBothTheSavedAndEffectiveEncoderFormats) {
+    auto caps = capability::CapabilityBuilder::BuildStaticValidatedBaseline();
+    auto& formats = caps.encoder_formats[capability::VideoCodec::Hevc];
+    formats.nv12 = capability::EncoderFormatSupport::Unsupported;
+    formats.p010 = capability::EncoderFormatSupport::Supported;
+    OutputSettingsModel output;
+    output.video_codec = capability::VideoCodec::H264;
+    output.hdr_mode = engine::HdrMode::Hdr10;
+    output.bit_depth = capability::BitDepth::Bit8;
+    VideoSettingsModel video;
+    EXPECT_FALSE(ApplyAutoFix("fix.hdr.codec.hevc", caps, output, video).handled());
+    EXPECT_EQ(output.video_codec, capability::VideoCodec::H264);
+    output.bit_depth = capability::BitDepth::Bit10;
+    EXPECT_TRUE(ApplyAutoFix("fix.hdr.codec.hevc", caps, output, video).handled());
+}
+
 TEST(FixActionDispatch, AdapterWithoutAv1RejectsASystemWideOffer) {
     auto caps = capability::CapabilityBuilder::BuildStaticValidatedBaseline();
     OutputSettingsModel output;
@@ -869,6 +885,33 @@ TEST(DiagnosticsLastSession, FramesDroppedIsTheOneFactAChecksOwnsOutright) {
     EXPECT_EQ(session.facts[0].tone, ValueTone::Critical);
     EXPECT_EQ(session.facts[0].value, "12");
     EXPECT_EQ(session.outcome, "Degraded");
+}
+
+TEST(DiagnosticsLastSession, AShortPauseDoesNotRepeatTheSameOutputLoss) {
+    DiagnosticsController controller;
+    controller.SetConfig(MinimalConfig());
+    auto sample = visual::MakeDiagnosticsLiveSnapshot(QStringLiteral("healthy"));
+    sample.elapsed_seconds = 10.0;
+    sample.capture.frames_dropped_processing_failure = 1;
+    sample.pacing.recent_frame_loss = 1;
+    for (const auto state : {engine::DiagnosticsLifecycle::Recording, engine::DiagnosticsLifecycle::Paused,
+                             engine::DiagnosticsLifecycle::Recording}) {
+        sample.lifecycle = state;
+        controller.SetLiveSnapshot(sample);
+        (void)controller.Evaluate();
+        sample.elapsed_seconds += 0.25;
+    }
+    sample.lifecycle = engine::DiagnosticsLifecycle::Completed;
+    controller.SetLiveSnapshot(sample);
+    const auto session = BuildLastSession(MakeResultFor(60), sample, controller.frozenLedger());
+    ASSERT_EQ(session.ledger.size(), 1u);
+    EXPECT_EQ(session.ledger.front().count, 1u);
+    EXPECT_EQ(session.ledger.front().occurrences.size(), 1u);
+    EXPECT_EQ(session.marks.size(), 1u);
+
+    sample.video_encoder.undrained_frames = 1;
+    controller.SetLiveSnapshot(sample);
+    EXPECT_EQ(controller.frozenLedger().front().count, 2u);
 }
 
 TEST(DiagnosticsLastSession, TheFrozenLedgerBecomesTheProblemCountAndTheTimelineMarks) {

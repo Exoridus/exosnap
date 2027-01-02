@@ -81,6 +81,13 @@ void SessionLedger::Observe(const std::vector<DiagnosticResult>& results, double
         // did not happen during this recording.
         if (!RecommendationEngine::IsLiveMeasuredCheck(result.id))
             continue;
+        // A short pause can leave the same loss in the rolling window. Only
+        // a new cumulative delta in ObserveOutputLoss can reopen a closed incident.
+        if (result.id == "rec.output.loss") {
+            const auto* loss = Find(result.id);
+            if (loss && !loss->active)
+                continue;
+        }
         firing.insert(result.id);
         RecordMeasurement(result, now_s);
     }
