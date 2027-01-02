@@ -1,4 +1,6 @@
 include(FetchContent)
+include("${PROJECT_SOURCE_DIR}/cmake/exosnap_shared_archive.cmake")
+exosnap_host_tool_command(_exosnap_host_tool)
 
 # License staging: copies canonical dependency license files into the build
 # tree so they can be installed alongside the exosnap binary with clean names.
@@ -184,7 +186,6 @@ if(NOT EXISTS "${rnnoise_SOURCE_DIR}/src/rnnoise_data.c")
     # upstream fallback. Instead download plainly, then verify the SHA256 of the
     # downloaded bytes ourselves and fall through to the next source on mismatch.
     if(WIN32 AND NOT "$ENV{EXOSNAP_SHARED_CACHE_DIR}" STREQUAL "")
-        include("${PROJECT_SOURCE_DIR}/cmake/exosnap_shared_archive.cmake")
         exosnap_shared_archive("${_rnnoise_model_dl}" "${_rnnoise_model_hash}" ${_rnnoise_model_urls})
         set(_rnnoise_dl_ok TRUE)
     else()
@@ -269,8 +270,7 @@ FetchContent_Declare(
   GIT_REPOSITORY https://github.com/Matroska-Org/libebml.git
   GIT_TAG        1878e784321673561039a6a37076b2736f4dc98f # tag release-1.4.5
   OVERRIDE_FIND_PACKAGE
-  PATCH_COMMAND cargo run --quiet --locked
-      --manifest-path "${PROJECT_SOURCE_DIR}/tools/Cargo.toml" -p exo-dev --
+  PATCH_COMMAND ${_exosnap_host_tool}
       apply-dependency-patch --source <SOURCE_DIR> --patch "${ebml_patch}"
       --patch-sha256 "${ebml_patch_sha256}"
 )
@@ -365,16 +365,13 @@ if(EXOSNAP_WITH_PRESENTMON)
         GIT_TAG        2ce1158783e570539119f577d894252b395cadca   # == v1.10.0 (pinned by SHA).
         GIT_SHALLOW    TRUE
         # Qualify enum types hidden by descriptor members for standard C++ lookup.
-        PATCH_COMMAND cargo run --quiet --locked
-            --manifest-path "${PROJECT_SOURCE_DIR}/tools/Cargo.toml" -p exo-dev --
+        PATCH_COMMAND ${_exosnap_host_tool}
             apply-dependency-patch --source <SOURCE_DIR> --patch "${presentmon_patch}"
             --patch-sha256 "${presentmon_patch_sha256}"
-        COMMAND cargo run --quiet --locked
-            --manifest-path "${PROJECT_SOURCE_DIR}/tools/Cargo.toml" -p exo-dev --
+        COMMAND ${_exosnap_host_tool}
             apply-dependency-patch --source <SOURCE_DIR> --patch "${presentmon_session_patch}"
             --patch-sha256 "${presentmon_session_patch_sha256}"
-        COMMAND cargo run --quiet --locked
-            --manifest-path "${PROJECT_SOURCE_DIR}/tools/Cargo.toml" -p exo-dev --
+        COMMAND ${_exosnap_host_tool}
             apply-dependency-patch --source <SOURCE_DIR> --patch "${presentmon_process_patch}"
             --patch-sha256 "${presentmon_process_patch_sha256}"
     )
