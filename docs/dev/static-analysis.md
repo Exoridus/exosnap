@@ -135,8 +135,7 @@ the toolchain roots and the clang-tidy installation, whose resource headers its 
 A manifest is also refused when an opened file contains an include or `__has_include` lookup that could
 probe outside the covered roots: an absolute name outside them, or a parent-relative name that is not
 found beside its includer and leaves the roots from any directory it is searched in.
-A macro that wraps `__has_include`, directly or through another such macro, is followed to its invocations
-in every opened file, and each invocation is checked like the builtin probe.
+A macro can reorder, replace or generate the argument to `__has_include`. When the probe is used through a macro or as a macro argument, the runner declines replay.
 Unresolved computed includes, potentially token-pasted conditional probes, and embed operations are refused because the include trace cannot establish their inputs. The MSVC STL intrinsic-header macro uses its known literal alternatives when all observed definitions agree with that contract. Win32 short-name spellings and trailing-space or trailing-dot aliases are refused. Non-ASCII names and parent-relative lookups use the broad membership check.
 The exception is a computed `#include` in a branch no run can enter: the first branch of `#ifdef NAME` or a later branch of `#ifndef NAME`, where `NAME` starts with an upper-case letter, is named by no compile command, analysis flag, `.clang-tidy` file (`ExtraArgs` included), `CL` or `_CL_` value, or other opened file, is not defined earlier in its own file, and is defined later only when `#pragma once` rules out a second entry.
 A `#define` that mentions `NAME` anywhere, including its parameters and body, counts as a definition.
@@ -172,7 +171,7 @@ from starting and discards every result not yet checkpointed. Earlier checkpoint
 under their original keys. A changed input produces a different key.
 Full toolchain revalidation is retained, including selected cache hits, rather than trusting an old
 snapshot across analysis. This deliberately costs additional reads to detect persistent input drift.
-Schema 12 rejects earlier verdicts and manifests. The first run after the upgrade is cold. An all-hit run also revalidates its inputs before returning a verdict.
+Schema 13 rejects earlier verdicts and manifests. The first run after the upgrade is cold. An all-hit run also revalidates its inputs before returning a verdict.
 Keep analysis inputs stable throughout the run. Build locks do not prevent editor changes.
 Before/after checks detect persistent drift but cannot detect an edit and restoration during
 analysis, or make sequential file reads immutable. A copy that preserves modification times
