@@ -171,18 +171,14 @@ from starting and discards every result not yet checkpointed. Earlier checkpoint
 under their original keys. A changed input produces a different key.
 Full toolchain revalidation is retained, including selected cache hits, rather than trusting an old
 snapshot across analysis. This deliberately costs additional reads to detect persistent input drift.
-Schema 13 rejects earlier verdicts and manifests. The first run after the upgrade is cold. An all-hit run also revalidates its inputs before returning a verdict.
+Schema 14 rejects earlier verdicts and manifests. The first run after the upgrade is cold. An all-hit run also revalidates its inputs before returning a verdict.
 Keep analysis inputs stable throughout the run. Build locks do not prevent editor changes.
 Before/after checks detect persistent drift but cannot detect an edit and restoration during
 analysis, or make sequential file reads immutable. A copy that preserves modification times
 also evades the age check. Immutable input snapshots are not provided.
-Old, malformed or damaged entries and manifests are misses. The digests detect corruption, not forgery by someone
-already able to write a trusted cache scope. GitHub cache ref isolation remains the trust boundary.
-CI restores and saves the verdict cache in separate steps. Validated diagnostics are saved
-also when they make the analysis fail, and replaying a blocking finding still fails the check.
-An interrupted analysis retains completed, validated checkpoints locally. Results not yet
-checkpointed must run again. CI reuse still depends on its separate cache upload finishing, which a hard
-job timeout does not guarantee. Cache upload failures do not replace the analysis verdict.
+Old, malformed or damaged entries and manifests are misses. The digests detect corruption. CI accepts shared generations from artifacts produced by a successful Cache Warm workflow run on the repository's protected `next` branch. The artifact name binds it to the producing revision, run and attempt. The consumer prefers the tested base revision and can use a prior successful generation while it warms. If no artifact is available it runs cold.
+
+An interrupted analysis retains completed, validated checkpoints locally. Replaying a locally cached blocking finding still fails the check. The protected warmer publishes only after successful full-tree analysis. The GitHub artifact expires after seven days.
 cppcheck keeps its separate build-directory cache.
 
 Shared tool caches live under %LOCALAPPDATA%\ExoSnap\tool-cache, outside source/build trees.

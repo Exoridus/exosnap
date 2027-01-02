@@ -425,6 +425,9 @@ jobs:
   build-test-debug:
     name: build-test (windows-x64-debug)
     runs-on: windows-2022
+    permissions:
+      contents: read
+      actions: read
     # A cold full-tree pass of ~760 TUs can take 155-160 minutes on hosted
     # Windows runners. Together with configure/build and the full native test
     # suite this exceeded the previous 180-minute limit on several clean PRs.
@@ -512,14 +515,10 @@ jobs:
 
       - name: Restore clang-tidy result cache
         id: tidy-cache
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        # zizmor: ignore[cache-poisoning] -- verdict reuse validates inputs and entries within GitHub cache ref isolation
+        uses: ./.github/actions/restore-clang-tidy-generation
         with:
-          path: ${{ runner.temp }}/clang-tidy-cache
-          key: clang-tidy-blocking-v13-${{ runner.os }}-${{ steps.tidy-base.outputs.sha }}
-          restore-keys: |
-            clang-tidy-blocking-v13-${{ runner.os }}-${{ steps.tidy-base.outputs.sha }}-
-            clang-tidy-blocking-v13-${{ runner.os }}-
+          base: ${{ steps.tidy-base.outputs.sha }}
+          token: ${{ github.token }}
 
       # A cache hit can be empty; a prefix restore can contain entries for
       # other TUs or toolchain identities. Capture the actual restore outcome

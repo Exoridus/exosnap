@@ -682,7 +682,11 @@ impl<'a> Recorder<'a> {
             || command_lines
                 .iter()
                 .any(|line| line.contains("qt_feature_"));
-        reject_opaque_probes(directives(), qt_feature_overrides)?;
+        let invocation = command_lines
+            .iter()
+            .map(String::as_str)
+            .chain(std::iter::once(self.coverage.invocation.as_str()));
+        reject_opaque_probes(directives(), qt_feature_overrides, invocation)?;
         let stl_headers = (!self.coverage.invocation.contains("_stl_intrin_header")
             && !command_lines
                 .iter()
@@ -1235,6 +1239,7 @@ fn identifiers(text: &str) -> impl Iterator<Item = &str> {
 fn reject_opaque_probes<'a>(
     directives: impl Iterator<Item = &'a String>,
     qt_feature_overrides: bool,
+    invocation: impl Iterator<Item = &'a str>,
 ) -> Result<(), &'static str> {
     let mut definitions = Vec::new();
     let mut conditions = Vec::new();
@@ -1311,9 +1316,16 @@ fn reject_opaque_probes<'a>(
         }
         opaque.extend(added);
     }
+    let opaque_lower: BTreeSet<_> = opaque
+        .iter()
+        .map(|name| name.to_ascii_lowercase())
+        .collect();
     if conditions
         .iter()
         .any(|condition| identifiers(condition).any(|name| opaque.contains(name)))
+        || invocation
+            .flat_map(identifiers)
+            .any(|name| opaque_lower.contains(name))
     {
         return Err("token_pasted_probe");
     }
@@ -1322,14 +1334,20 @@ fn reject_opaque_probes<'a>(
 
 /// Literal preprocessor lookups. Opaque probe expansions have already been refused.
 fn include_directives(directives: &[String]) -> Vec<Directive> {
-    fn operand(rest: &str) -> Directive {
+    fn operand(rest: &str, search_next: bool) -> Directive {
         let rest = skip_lookup_trivia(rest).unwrap_or("");
         for (open, close, quoted) in [('"', '"', true), ('<', '>', false)] {
             if let Some(inner) = rest.strip_prefix(open) {
-                return (
-                    quoted,
-                    inner.split_once(close).map(|(name, _)| name.to_string()),
-                );
+                let name = inner.split_once(close).map(|(name, _)| name.to_string());
+                // An opened sibling cannot bound a search that starts later.
+                if search_next
+                    && name
+                        .as_deref()
+                        .is_some_and(|name| name.split(['/', '\\']).any(|segment| segment == ".."))
+                {
+                    return (false, None);
+                }
+                return (quoted, name);
             }
         }
         (false, None)
@@ -1343,15 +1361,15 @@ fn include_directives(directives: &[String]) -> Vec<Directive> {
             if let Some(rest) = directive.strip_prefix(keyword)
                 && (rest.starts_with(char::is_whitespace) || rest.starts_with(['"', '<']))
             {
-                lookups.push(operand(rest));
+                lookups.push(operand(rest, keyword == "include_next"));
                 break;
             }
         }
         for (at, _) in directive.match_indices(INCLUDE_PROBE) {
             let rest = &directive[at + INCLUDE_PROBE.len()..];
-            let after = rest.strip_prefix("_next").unwrap_or(rest).trim_start();
-            if let Some(argument) = after.strip_prefix('(') {
-                lookups.push(operand(argument));
+            let next = rest.strip_prefix("_next");
+            if let Some(argument) = next.unwrap_or(rest).trim_start().strip_prefix('(') {
+                lookups.push(operand(argument, next.is_some()));
             }
         }
     }
@@ -2283,9 +2301,12 @@ mod tests {
         let config = "#define QT_CONFIG(feature) (1/QT_FEATURE_##feature == 1)\n";
         let feature = "#define QT_FEATURE_sample 1\n#if QT_CONFIG(sample)\n#endif\n";
         let directives = preprocessor_lines(&format!("{config}{feature}"));
-        assert_eq!(reject_opaque_probes(directives.iter(), false), Ok(()));
         assert_eq!(
-            reject_opaque_probes(directives.iter(), true),
+            reject_opaque_probes(directives.iter(), false, std::iter::empty()),
+            Ok(())
+        );
+        assert_eq!(
+            reject_opaque_probes(directives.iter(), true, std::iter::empty()),
             Err("token_pasted_probe")
         );
         let unknown_value = preprocessor_lines(&format!(
@@ -2293,9 +2314,20 @@ mod tests {
             feature.replace("sample 1", "sample PROBE")
         ));
         assert_eq!(
-            reject_opaque_probes(unknown_value.iter(), false),
+            reject_opaque_probes(unknown_value.iter(), false, std::iter::empty()),
             Err("token_pasted_probe")
         );
+    }
+
+    #[test]
+    fn compile_definition_aliases_do_not_hide_opaque_probes() {
+        let fixture = Fixture::new(&["/I../libs /DSELECT=MAKE_PROBE"]);
+        fixture.write(
+            "repo/libs/a.cpp",
+            "#define PASTE(a,b) a ## b\n#define MAKE_PROBE PASTE(__has_,include)\n#if SELECT(\"optional.h\")\n#endif\n",
+        );
+        let report = fixture.record(&["repo/libs/a.h"]);
+        assert_eq!(report.incomplete.get("token_pasted_probe"), Some(&1));
     }
 
     #[test]
@@ -2434,6 +2466,16 @@ mod tests {
                 "parent-relative name inside the roots",
                 "#if __has_include(\"../libs/none.h\")\n#endif\n",
                 true,
+            ),
+            (
+                "search-next probe cannot use a previously opened sibling",
+                "#include \"../libs/a.h\"\n#if __has_include_next(\"../libs/a.h\")\n#endif\n",
+                false,
+            ),
+            (
+                "search-next directive cannot use a previously opened sibling",
+                "#include \"../libs/a.h\"\n#include_next \"../libs/a.h\"\n",
+                false,
             ),
             (
                 "parent-relative name leaving the roots",
