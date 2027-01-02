@@ -1139,13 +1139,13 @@ fn without_unreachable_computed_includes(
         let (keyword, rest) = directive.split_at(keyword_end);
         match keyword {
             "ifdef" | "ifndef" => {
-                let name: String = rest
-                    .trim_start()
-                    .chars()
-                    .take_while(|&character| character.is_ascii_alphanumeric() || character == '_')
-                    .collect();
+                let name = rest.trim();
+                let plain_identifier = !name.is_empty()
+                    && name
+                        .chars()
+                        .all(|character| character.is_ascii_alphanumeric() || character == '_');
                 open.push(Conditional {
-                    guard: (!name.is_empty()).then(|| (name, keyword == "ifndef")),
+                    guard: plain_identifier.then(|| (name.to_owned(), keyword == "ifndef")),
                     offset: start,
                     later_branch: false,
                 });
@@ -2666,6 +2666,12 @@ mod tests {
                 "/I../libs",
                 "#if defined(PROJECT_CONFIG_HEADER)\n#include PROJECT_CONFIG_HEADER\n#endif\n"
                     .to_string(),
+                String::new(),
+            ),
+            (
+                "non-ASCII guard must not be reduced to an ASCII prefix",
+                "/I../libs",
+                "#define FLAGΩ \"x.h\"\n#ifdef FLAGΩ\n#include FLAGΩ\n#endif\n".to_string(),
                 String::new(),
             ),
             (

@@ -492,16 +492,9 @@ jobs:
       # separate job would block merges only once it is added to ci-required's
       # needs and policy, not to branch protection.
       #
-      # Scope is what the change touches: the changed translation units plus every
-      # translation unit that includes a changed header, resolved from Ninja's own
-      # recorded dependency graph. A cold full-tree pass of this check set measures
-      # about 6.6 CPU-hours, nearly all of it clang re-parsing Qt headers. The full
-      # form runs where its verdicts are shared, in the warmup on next, and on demand.
-      # Analysing one Qt-heavy translation unit costs tens of seconds, nearly all of it
-      # clang re-parsing the same Qt headers, and a header change fans the
-      # scoped set out to well over a hundred units. The cache keys each unit
-      # on its full recorded input set. A header change runs analysis for
-      # affected units and can replay proofs for the unaffected units.
+      # The blocking pass covers the complete database. Each unit replays only
+      # when its dependency proof still matches. A cold run can cost hours of
+      # CPU time, mostly clang re-parsing Qt headers, so next warms the cache.
       #
       # Prefer the protected generation for the tested merge base. Older
       # generations can supply unchanged per-unit proofs while the base warms.
@@ -523,10 +516,10 @@ jobs:
         # zizmor: ignore[cache-poisoning] -- verdict reuse validates inputs and entries within GitHub cache ref isolation
         with:
           path: ${{ runner.temp }}/clang-tidy-cache
-          key: clang-tidy-blocking-v11-${{ runner.os }}-${{ steps.tidy-base.outputs.sha }}
+          key: clang-tidy-blocking-v12-${{ runner.os }}-${{ steps.tidy-base.outputs.sha }}
           restore-keys: |
-            clang-tidy-blocking-v11-${{ runner.os }}-${{ steps.tidy-base.outputs.sha }}-
-            clang-tidy-blocking-v11-${{ runner.os }}-
+            clang-tidy-blocking-v12-${{ runner.os }}-${{ steps.tidy-base.outputs.sha }}-
+            clang-tidy-blocking-v12-${{ runner.os }}-
 
       # A cache hit can be empty; a prefix restore can contain entries for
       # other TUs or toolchain identities. Capture the actual restore outcome
@@ -573,8 +566,8 @@ jobs:
             ('- Matched key: {0}' -f $(if ($matched) { $matched } else { '(none)' }))
           ) | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
 
-      # Configure (sccache on), qmllint over every QML module, build, the scoped
-      # blocking clang-tidy set against HEAD^, then the complete test suite through
+      # Configure (sccache on), qmllint over every QML module, build, blocking
+      # clang-tidy coverage, then the complete test suite through
       # exo-dev test without the `live` label (this runner has no GPU). The build
       # supplies the compile database and Ninja dependencies used by clang-tidy.
       # A blocking tidy failure stops the run before CTest. Both steps require a
@@ -608,9 +601,7 @@ jobs:
           include-hidden-files: true
           if-no-files-found: ignore
 
-      # The restore snapshot is taken before verification. Complete it after
-      # verification so a workflow-only PR with zero scoped TUs is not
-      # misreported as an expensive clang-tidy cache miss.
+      # Complete the restore snapshot with the actual verification outcome.
       - name: Complete clang-tidy cache restore provenance
         if: always()
         shell: pwsh

@@ -14,17 +14,9 @@
 //! build tree and outside `third_party/` (`app/`, `apps/`, `libs/`, `tools/`,
 //! `tests/`).
 //!
-//! `base` restricts that set to what a change actually affects: the changed
-//! translation units themselves, plus every translation unit that includes a
-//! changed header (resolved from Ninja's recorded dependency graph, so a
-//! header edit still reaches its consumers), plus the canary units below when
-//! the analysis configuration itself is what changed. A full-tree pass
-//! measures hours of CPU time, nearly all of it clang re-parsing Qt headers,
-//! which is why CI runs the change-scoped form and the full form is a local /
-//! on-demand operation.
-//!
-//! CMake and preset changes select the full tree because compiler definitions,
-//! options and include paths can change findings without changing sources.
+//! The blocking pass covers the complete database. `base` checks change-specific
+//! prerequisites such as canary registration. Per-unit proofs restrict fresh
+//! analysis to units whose verdicts cannot be replayed.
 //!
 //! Analyser note. clang-tidy registers the entire clang-analyzer core package
 //! as soon as any `clang-analyzer-*` check is requested;
@@ -73,7 +65,7 @@ use crate::lint::{
 /// validated or stored. A change to the dependency manifest format bumps
 /// `dependency_manifest::MANIFEST_SCHEMA` instead. Nothing else enforces the
 /// bump.
-pub const CACHE_SCHEMA: u32 = 11;
+pub const CACHE_SCHEMA: u32 = 12;
 
 /// Canary translation units, analysed whenever the analysis configuration
 /// itself changes rather than the code it inspects. A change to `.clang-tidy`
@@ -168,9 +160,9 @@ impl ClangTidyReport {
 /// manifest still matches is not analysed again; its stored diagnostics are
 /// replayed instead. The lookup key covers the source content, the complete
 /// command identities, every `.clang-tidy`, [`CACHE_SCHEMA`], the check list,
-/// the tool version banner, header and include lookup directory membership,
-/// and the toolchain identity. The manifest covers the content and physical
-/// target of every file clang opened for any of the unit's commands.
+/// the analyzer and the toolchain. The manifest covers the content and
+/// physical target of every file clang opened for any of the unit's commands
+/// and the possible outcomes of its include lookups.
 /// Unhashable or uncovered inputs are cache misses.
 /// Keep inputs stable throughout analysis. Completed results are revalidated
 /// in periodic checkpoints before they are cached. Drift aborts the run and
@@ -287,11 +279,7 @@ pub fn run_blocking(
                 &mut timing,
             )? {
                 BaseScope::Nothing(message) => {
-                    timing.scope_seconds = phase.elapsed().as_secs_f64();
-                    timing.wall_seconds = started.elapsed().as_secs_f64();
-                    let mut report = ClangTidyReport::skipped(&message, cache_dir);
-                    report.timing = timing;
-                    return Ok(report);
+                    (all_sources.clone(), format!("full tree: {message}"))
                 }
                 BaseScope::Scoped {
                     sources,
@@ -386,9 +374,8 @@ pub fn run_blocking(
     }));
     timing.configuration_identity_seconds = configuration_started.elapsed().as_secs_f64();
 
-    // Ninja's records miss what only clang includes, so they cannot prove
-    // which units a changed include input reaches. Every unit is looked up
-    // instead, and only those whose manifests no longer match run again.
+    // Ninja cannot bound clang-only lookups. Even a source with no tracked
+    // changes may have different generated inputs or compiler options.
     if include_inputs_changed && sources.len() < all_sources.len() {
         sources = all_sources.clone();
         scope_desc = format!("full tree: {scope_desc}, include inputs changed");
@@ -1200,8 +1187,8 @@ enum BaseScope {
         /// cache-key step does not pay to read it again.
         dep_graph: Option<HashMap<String, Vec<String>>>,
         identity: Option<Box<input_identity::Snapshot>>,
-        /// Whether a changed file other than a unit source lies where an include
-        /// lookup can find it. Ninja-recorded consumers cannot bound its effect.
+        /// Whether a changed file may be opened by another unit, even if it
+        /// also has its own compile command. Ninja cannot bound its effect.
         includes_changed: bool,
     },
 }
@@ -1223,7 +1210,7 @@ fn scope_for_base(
     let (code, stdout) = git.run(&[
         "diff",
         "--name-status",
-        "--diff-filter=ACMRD",
+        "--diff-filter=ACMRDT",
         base,
         "--",
         ".",
@@ -1273,12 +1260,8 @@ fn scope_for_base(
             includes_changed: false,
         });
     }
-    // Any file an include lookup can reach is an analysis input, whatever its
-    // extension: a header anywhere, or any file below a lookup directory.
-    let unit_sources: HashSet<String> = all_sources
-        .iter()
-        .map(|source| source.to_ascii_lowercase())
-        .collect();
+    // A unit's own compile command cannot rule out other units opening it
+    // through #include or #embed.
     let lookup_roots: Vec<String> = lookup_directories
         .iter()
         .map(|directory| format!("{}/", directory.to_ascii_lowercase()))
@@ -1287,15 +1270,13 @@ fn scope_for_base(
         .iter()
         .filter(|path| {
             let absolute = format!("{repo_root_norm}/{path}").to_ascii_lowercase();
-            !unit_sources.contains(&absolute)
-                && (is_header(path) || lookup_roots.iter().any(|root| absolute.starts_with(root)))
+            is_header(path) || lookup_roots.iter().any(|root| absolute.starts_with(root))
         })
         .cloned()
         .collect();
-    let unmodeled_file_change = changed_all.iter().any(|path| {
-        let absolute = format!("{repo_root_norm}/{path}").to_ascii_lowercase();
-        !unit_sources.contains(&absolute) && !include_inputs.contains(path)
-    });
+    let unmodeled_file_change = changed_all
+        .iter()
+        .any(|path| !include_inputs.contains(path));
     let changed: Vec<String> = changed_all
         .iter()
         .filter(|f| is_source_or_header(f) || include_inputs.contains(f))
@@ -1324,7 +1305,7 @@ fn scope_for_base(
         && configured_directories.is_empty()
     {
         return Ok(BaseScope::Nothing(format!(
-            "No C/C++ sources or headers changed since {base} - nothing to analyse."
+            "no tracked changes since {base}"
         )));
     }
 
@@ -1448,7 +1429,7 @@ fn scope_for_base(
     if affected.is_empty() {
         if include_inputs.is_empty() {
             return Ok(BaseScope::Nothing(format!(
-                "No analysable translation unit is affected by the changes since {base}."
+                "no direct consumers in the compilation database for changes since {base}"
             )));
         }
         // A changed include input without a Ninja-recorded consumer may still
@@ -3746,7 +3727,11 @@ mod tests {
             Some((2, true)),
             "a path's extension cannot prove it is absent from preprocessor lookups"
         );
-        assert_eq!(scope("libs/b.cpp"), Some((1, false)), "a unit source only");
+        assert_eq!(
+            scope("libs/b.cpp"),
+            Some((1, true)),
+            "other units may open a file that has its own compile command"
+        );
     }
 
     #[test]

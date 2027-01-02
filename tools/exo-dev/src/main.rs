@@ -690,8 +690,8 @@ enum LintCommand {
         /// debug preset.
         #[arg(long, default_value = "build/windows-x64-ninja-debug")]
         build_dir: PathBuf,
-        /// Git revision to diff against. When given, only the affected
-        /// translation units are analysed. Omit for a full-tree pass.
+        /// Git revision used by the quick preflight and for change-specific
+        /// checks. The blocking pass always covers the complete database.
         #[arg(long)]
         base: Option<String>,
         /// Check direct changed sources without global cache preparation.

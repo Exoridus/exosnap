@@ -152,10 +152,7 @@ Build-directory aliases and UNC roots retain their filesystem meaning during tar
 The verification runner passes its imported MSVC environment to both analysis and identity hashing.
 A disabled cache prints the unavailable evidence category.
 
-A scoped run selects changed translation units and checks the canary registrations when analysis configuration changes. Changes to `.clang-tidy` can also be preprocessing inputs and qualify through the full-tree input path. A changed header anywhere, or any other
-changed file below a lookup directory, is an include input regardless of extension. Ninja's records cannot bound its effect,
-because they miss includes only clang takes, such as headers behind `#ifdef __clang__`.
-Such a change selects every unit. A tracked resource change outside the search roots also selects the full tree because an absolute or parent-relative lookup can reach it. A unit replays only when its proof still matches. Header scoping includes consumers with incomplete Ninja coverage rather than reporting an empty successful scope. CMake/preset changes select the full tree, but selection does
+The blocking pass validates every unit and checks the canary registrations when analysis configuration changes. Ninja's records can miss inputs used only by clang, such as headers behind `#ifdef __clang__`. Absolute or parent-relative lookups can reach files outside the search roots, and one unit can include or embed another unit's source. A unit replays only when its proof still matches. Full coverage does
 not force fresh analysis. After configuring and building the changed tree, adding a target with only
 a new source preserves lookup keys for existing units whose commands remain unchanged.
 Changed definitions, compiler options or include paths change the affected units' keys.
@@ -175,7 +172,7 @@ from starting and discards every result not yet checkpointed. Earlier checkpoint
 under their original keys. A changed input produces a different key.
 Full toolchain revalidation is retained, including selected cache hits, rather than trusting an old
 snapshot across analysis. This deliberately costs additional reads to detect persistent input drift.
-Schema 11 rejects earlier verdicts and manifests. The first run after the upgrade is cold. An all-hit run also revalidates its inputs before returning a verdict.
+Schema 12 rejects earlier verdicts and manifests. The first run after the upgrade is cold. An all-hit run also revalidates its inputs before returning a verdict.
 Keep analysis inputs stable throughout the run. Build locks do not prevent editor changes.
 Before/after checks detect persistent drift but cannot detect an edit and restoration during
 analysis, or make sequential file reads immutable. A copy that preserves modification times
@@ -191,7 +188,7 @@ cppcheck keeps its separate build-directory cache.
 
 Shared tool caches live under %LOCALAPPDATA%\ExoSnap\tool-cache, outside source/build trees.
 Use a new --cache-dir for an isolated cold clang-tidy measurement.
-Full runs the whole tree. Fast scopes the pass to affected translation units where supported.
+Full runs the whole tree. Fast scopes supporting checks to affected translation units. Blocking clang-tidy validates every unit.
 
 ### Measure blocking analysis costs
 
