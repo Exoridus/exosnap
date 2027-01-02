@@ -73,7 +73,7 @@ use crate::lint::{
 /// validated or stored. A change to the dependency manifest format bumps
 /// `dependency_manifest::MANIFEST_SCHEMA` instead. Nothing else enforces the
 /// bump.
-pub const CACHE_SCHEMA: u32 = 10;
+pub const CACHE_SCHEMA: u32 = 11;
 
 /// Canary translation units, analysed whenever the analysis configuration
 /// itself changes rather than the code it inspects. A change to `.clang-tidy`
@@ -1292,6 +1292,10 @@ fn scope_for_base(
         })
         .cloned()
         .collect();
+    let unmodeled_file_change = changed_all.iter().any(|path| {
+        let absolute = format!("{repo_root_norm}/{path}").to_ascii_lowercase();
+        !unit_sources.contains(&absolute) && !include_inputs.contains(path)
+    });
     let changed: Vec<String> = changed_all
         .iter()
         .filter(|f| is_source_or_header(f) || include_inputs.contains(f))
@@ -1314,7 +1318,11 @@ fn scope_for_base(
         .map(|directory| format!("{repo_root_norm}/{directory}").to_ascii_lowercase())
         .collect();
 
-    if changed.is_empty() && canary_hit.is_empty() && configured_directories.is_empty() {
+    if !unmodeled_file_change
+        && changed.is_empty()
+        && canary_hit.is_empty()
+        && configured_directories.is_empty()
+    {
         return Ok(BaseScope::Nothing(format!(
             "No C/C++ sources or headers changed since {base} - nothing to analyse."
         )));
@@ -1351,6 +1359,18 @@ fn scope_for_base(
                 );
             }
         }
+    }
+
+    if unmodeled_file_change {
+        // Absolute and parent-relative lookups, including #embed, can
+        // access a tracked resource outside the known search directories.
+        return Ok(BaseScope::Scoped {
+            sources: all_sources.to_vec(),
+            description: format!("full tree: unmodeled input changed since {base}"),
+            dep_graph: None,
+            identity: None,
+            includes_changed: true,
+        });
     }
 
     let changed_headers: Vec<&String> = include_inputs.iter().collect();
@@ -3662,6 +3682,7 @@ mod tests {
             ("libs/table.inc", "old\n"),
             ("libs/b.cpp", "old\n"),
             ("docs/notes.md", "old\n"),
+            ("assets/resource.bin", "old\n"),
             ("libs/view.qml", "old\n"),
         ]);
         let root = normalize_root(dir.path());
@@ -3718,7 +3739,8 @@ mod tests {
             Some((2, true)),
             "an include input without a header extension"
         );
-        assert_eq!(scope("docs/notes.md"), None);
+        assert_eq!(scope("docs/notes.md"), Some((2, true)));
+        assert_eq!(scope("assets/resource.bin"), Some((2, true)));
         assert_eq!(
             scope("libs/view.qml"),
             Some((2, true)),
@@ -3949,7 +3971,7 @@ mod tests {
     }
 
     #[test]
-    fn scope_for_base_selects_the_units_a_nested_configuration_change_can_affect() {
+    fn scope_for_base_checks_unmodeled_nested_configuration_inputs() {
         for (setup, change) in [
             (None, Some("WarningsAsErrors: '*'\n")),
             (
@@ -4005,7 +4027,7 @@ mod tests {
             let BaseScope::Scoped { sources, .. } = scope else {
                 panic!("a nested configuration change must not skip analysis");
             };
-            assert_eq!(sources, all_sources[..2].to_vec());
+            assert_eq!(sources, all_sources);
         }
     }
 

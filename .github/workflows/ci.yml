@@ -523,10 +523,10 @@ jobs:
         # zizmor: ignore[cache-poisoning] -- verdict reuse validates inputs and entries within GitHub cache ref isolation
         with:
           path: ${{ runner.temp }}/clang-tidy-cache
-          key: clang-tidy-blocking-v10-${{ runner.os }}-${{ steps.tidy-base.outputs.sha }}
+          key: clang-tidy-blocking-v11-${{ runner.os }}-${{ steps.tidy-base.outputs.sha }}
           restore-keys: |
-            clang-tidy-blocking-v10-${{ runner.os }}-${{ steps.tidy-base.outputs.sha }}-
-            clang-tidy-blocking-v10-${{ runner.os }}-
+            clang-tidy-blocking-v11-${{ runner.os }}-${{ steps.tidy-base.outputs.sha }}-
+            clang-tidy-blocking-v11-${{ runner.os }}-
 
       # A cache hit can be empty; a prefix restore can contain entries for
       # other TUs or toolchain identities. Capture the actual restore outcome

@@ -27,7 +27,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use super::{CompileEntry, TidyUnitResult};
 
-pub(super) const MANIFEST_SCHEMA: u32 = 5;
+pub(super) const MANIFEST_SCHEMA: u32 = 6;
 /// Makes clang print one `Note: including file:` stdout line per opened file,
 /// system headers included. Diagnostics are unaffected, so these flags are
 /// not part of the cache salt.
@@ -819,9 +819,9 @@ impl<'a> Recorder<'a> {
         self.directives
             .entry(path.to_string())
             .or_insert_with(|| {
-                std::fs::read(path)
-                    .map(|bytes| preprocessor_lines(&String::from_utf8_lossy(&bytes)))
-                    .map_err(|_| "unreadable_file")
+                let bytes = std::fs::read(path).map_err(|_| "unreadable_file")?;
+                let text = std::str::from_utf8(&bytes).map_err(|_| "unmodeled_encoding")?;
+                Ok(preprocessor_lines(text))
             })
             .clone()
     }
@@ -899,107 +899,33 @@ impl Coverage<'_> {
     }
 }
 
-/// Every preprocessor line, without its `#`. Lines inside comments or
-/// inactive branches count as well, which can only refuse a manifest, never
-/// admit one.
+/// Preprocessor directives from the same lexical view used for branch proofs.
 fn preprocessor_lines(text: &str) -> Vec<String> {
-    // C/C++ translation phase 2 removes a backslash-newline before directives
-    // and macro bodies are parsed. Looking at physical lines separately can
-    // silently miss a wrapper whose __has_include is on the next line.
-    let mut logical = String::new();
-    let mut result = Vec::new();
-    let mut continued_comment = None::<String>;
-    let mut directives = Vec::new();
-    let mut collect = |line: &str| {
-        if let Some(continued) = &mut continued_comment {
-            continued.push('\n');
-            continued.push_str(line);
-            if let Some(code) = directive_code(continued) {
-                result.push(code);
-                continued_comment = None;
-            }
-            return;
-        }
-        push_directives(line, &mut directives);
-        for directive in directives.drain(..) {
-            if !directive.contains("/*") {
-                result.push(directive);
-            } else if let Some(code) = directive_code(&directive) {
-                result.push(code);
-            } else if continued_comment.is_none() {
-                continued_comment = Some(directive);
-            } else {
-                result.push("include UNMODELED_COMMENT".to_string());
-            }
-        }
-    };
     if text.contains("include_alias") {
         return vec!["include UNMODELED_INCLUDE_ALIAS".to_string()];
     }
-    // A trigraph backslash can splice logical lines before the scanner sees
-    // them; it is not modeled here. Refuse cache admission for any opened
-    // file containing this spelling, including a different header than the
-    // computed include itself.
-    if text.contains("??/") {
-        return vec!["include UNMODELED_TRIGRAPH_SPLICE".to_string()];
-    }
-    for physical in text.lines() {
-        // CRLF and whitespace following a continuation slash are accepted by
-        // clang; conservatively join both spellings for dependency admission.
-        let trimmed = physical.trim_end_matches(['\r', ' ', '\t']);
-        if let Some(part) = trimmed.strip_suffix('\\') {
-            logical.push_str(part);
-            continue;
-        }
-        logical.push_str(physical);
-        collect(&logical);
-        logical.clear();
-    }
-    // A dangling backslash at EOF is malformed preprocessor input; clang-tidy
-    // itself cannot produce a successful verdict from that input.
-    collect(&logical);
-    if continued_comment.is_some() {
-        result.push("include UNMODELED_COMMENT".to_string());
-    }
-    result
-}
-
-fn directive_code(text: &str) -> Option<String> {
-    // A block comment can join tokens on separate physical lines within a
-    // directive. Use the same literal-aware comments scan as the guard proof.
-    Some(
-        logical_code_lines(text)?
-            .into_iter()
-            .map(|(_, _, code)| code)
-            .collect::<Vec<_>>()
-            .join(" ")
-            .trim_start()
-            .to_string(),
-    )
-}
-
-/// A directive may follow a block comment on its line. Without tracking
-/// comment state, every position after a `*/` is tried as a line start, which
-/// can only add directives to scan.
-fn push_directives(line: &str, result: &mut Vec<String>) {
-    let after_comments = line.match_indices("*/").map(|(at, _)| &line[at + 2..]);
-    for start in std::iter::once(line).chain(after_comments) {
-        // Clang accepts an initial UTF-8 BOM before a preprocessor directive.
-        let trimmed = start
-            .trim_start()
-            .trim_start_matches('\u{feff}')
-            .trim_start();
-        if trimmed.starts_with("%:") || trimmed.starts_with("??=") {
-            // Digraph and trigraph spellings for '#' are valid preprocessing
-            // directive introducers. A literal-# parser cannot account for
-            // their definitions or includes, so force a computed-include
-            // refusal rather than silently omit the directive.
-            result.push("include UNMODELED_DIRECTIVE".to_string());
-        }
-        if let Some(directive) = trimmed.strip_prefix('#') {
-            result.push(directive.trim_start().to_string());
-        }
-    }
+    let Some(lines) = logical_code_lines(text) else {
+        return vec!["include UNMODELED_DIRECTIVE".to_string()];
+    };
+    lines
+        .into_iter()
+        .filter_map(|(_, _, code)| {
+            let trimmed = code
+                .trim_start()
+                .trim_start_matches('\u{feff}')
+                .trim_start();
+            if trimmed.starts_with("%:")
+                || trimmed.starts_with("??=")
+                || (trimmed.starts_with('#')
+                    && (trimmed.contains("\\u") || trimmed.contains("\\U")))
+            {
+                return Some("include UNMODELED_DIRECTIVE".to_string());
+            }
+            trimmed
+                .strip_prefix('#')
+                .map(|directive| directive.trim_start().to_string())
+        })
+        .collect()
 }
 
 /// One `#if`-family block that is open at a point of a file.
@@ -1044,7 +970,7 @@ impl Conditional {
 }
 
 fn is_identifier_character(character: char) -> bool {
-    character.is_ascii_alphanumeric() || character == '_'
+    character.is_ascii_alphanumeric() || character == '_' || !character.is_ascii()
 }
 
 /// Whether a `#define` directive, without its `#`, mentions `name` as a whole
@@ -1081,7 +1007,13 @@ fn logical_code_lines(text: &str) -> Option<Vec<(usize, usize, String)>> {
     // With trigraph support, ??/ becomes a backslash before line splicing.
     // A macro definition could then be split across lines this scanner would
     // otherwise treat separately. Refuse the proof rather than miss it.
-    if text.contains("??/") {
+    if text.contains("??/")
+        || text
+            .as_bytes()
+            .iter()
+            .enumerate()
+            .any(|(index, &byte)| byte == b'\r' && text.as_bytes().get(index + 1) != Some(&b'\n'))
+    {
         return None;
     }
     fn strip_comments(line: &str, in_block: &mut bool) -> Option<String> {
@@ -1111,10 +1043,19 @@ fn logical_code_lines(text: &str) -> Option<Vec<(usize, usize, String)>> {
                     }
                     code.push(quote);
                     at += 1;
-                    // A quote after a letter or digit is a digit separator
-                    // or an encoding prefix, not the start of a literal.
-                    if quote == '\'' && at > 1 && chars[at - 2].is_alphanumeric() {
-                        continue;
+                    // A digit separator follows a pp-number, while an
+                    // encoding prefix still introduces a character literal.
+                    if quote == '\'' {
+                        let prefix = chars[..at - 1]
+                            .rsplit(|character| {
+                                !character.is_ascii_alphanumeric()
+                                    && !matches!(*character, '.' | '\'')
+                            })
+                            .next()
+                            .unwrap_or_default();
+                        if prefix.first().is_some_and(|first| first.is_ascii_digit()) {
+                            continue;
+                        }
                     }
                     while at < chars.len() {
                         let character = chars[at];
@@ -1141,6 +1082,7 @@ fn logical_code_lines(text: &str) -> Option<Vec<(usize, usize, String)>> {
     let mut in_block = false;
     let (mut start, mut offset) = (0, 0);
     let mut joined = String::new();
+    let mut sanitized = String::new();
     for physical in text.split_inclusive('\n') {
         offset += physical.len();
         let body = physical.trim_end_matches(['\n', '\r']);
@@ -1149,12 +1091,16 @@ fn logical_code_lines(text: &str) -> Option<Vec<(usize, usize, String)>> {
             continue;
         }
         joined.push_str(body);
-        lines.push((start, offset, strip_comments(&joined, &mut in_block)?));
+        sanitized.push_str(&strip_comments(&joined, &mut in_block)?);
         joined.clear();
-        start = offset;
+        if !in_block {
+            lines.push((start, offset, std::mem::take(&mut sanitized)));
+            start = offset;
+        }
     }
     if !joined.is_empty() {
-        lines.push((start, text.len(), strip_comments(&joined, &mut in_block)?));
+        sanitized.push_str(&strip_comments(&joined, &mut in_block)?);
+        lines.push((start, text.len(), sanitized));
     }
     (!in_block).then_some(lines)
 }
@@ -1188,7 +1134,7 @@ fn without_unreachable_computed_includes(
         };
         let directive = directive.trim_start();
         let keyword_end = directive
-            .find(|character: char| !(character.is_ascii_alphanumeric() || character == '_'))
+            .find(|character: char| !is_identifier_character(character))
             .unwrap_or(directive.len());
         let (keyword, rest) = directive.split_at(keyword_end);
         match keyword {
@@ -1247,7 +1193,7 @@ fn definition(directive: &str) -> Option<(&str, &str)> {
     }
     let rest = skip_lookup_trivia(rest)?;
     let end = rest
-        .find(|character: char| !(character.is_ascii_alphanumeric() || character == '_'))
+        .find(|character: char| !is_identifier_character(character))
         .unwrap_or(rest.len());
     Some((&rest[..end], &rest[end..]))
 }
@@ -2425,7 +2371,14 @@ mod tests {
                 "#if __has_embed(\"resource.txt\")\n#endif\n",
                 "embedded_input",
             ),
-            ("#embed \"resource.txt\"\n", "embedded_input"),
+            (
+                "// */ #define HIDDEN /*\n#embed \"resource.txt\"\n/* */\n",
+                "embedded_input",
+            ),
+            (
+                "#define ΩCAT(a,b) a ## b\n#if ΩCAT(__has_,include)(\"optional.h\")\n#endif\n",
+                "token_pasted_probe",
+            ),
         ] {
             fixture.write("repo/libs/a.cpp", text);
             let report = fixture.record(&["repo/libs/a.h"]);
