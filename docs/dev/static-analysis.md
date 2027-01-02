@@ -171,7 +171,7 @@ from starting and discards every result not yet checkpointed. Earlier checkpoint
 under their original keys. A changed input produces a different key.
 Full toolchain revalidation is retained, including selected cache hits, rather than trusting an old
 snapshot across analysis. This deliberately costs additional reads to detect persistent input drift.
-Schema 14 rejects earlier verdicts and manifests. The first run after the upgrade is cold. An all-hit run also revalidates its inputs before returning a verdict.
+Schema 15 rejects earlier verdicts and manifests. The first run after the upgrade is cold. An all-hit run also revalidates its inputs before returning a verdict.
 Keep analysis inputs stable throughout the run. Build locks do not prevent editor changes.
 Before/after checks detect persistent drift but cannot detect an edit and restoration during
 analysis, or make sequential file reads immutable. A copy that preserves modification times

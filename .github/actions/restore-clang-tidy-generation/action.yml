@@ -25,7 +25,7 @@ runs:
       env:
         GH_TOKEN: ${{ inputs.token }}
         TIDY_BASE: ${{ inputs.base }}
-        TIDY_PREFIX: clang-tidy-blocking-v14-${{ runner.os }}
+        TIDY_PREFIX: clang-tidy-blocking-v15-${{ runner.os }}
       run: |
         "cache-primary-key=$env:TIDY_PREFIX-$env:TIDY_BASE" >> $env:GITHUB_OUTPUT
         $endpoint = "repos/$env:GITHUB_REPOSITORY/actions/workflows/cache-warm.yml/runs?branch=next&status=success&per_page=6"
@@ -57,3 +57,5 @@ runs:
         }
 
         Write-Host 'No compatible next warmup artifact found. Analysis will run with a cold cache.'
+        # The pwsh step wrapper otherwise propagates the last gh exit status.
+        exit 0

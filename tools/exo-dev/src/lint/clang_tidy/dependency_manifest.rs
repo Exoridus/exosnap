@@ -645,10 +645,12 @@ impl<'a> Recorder<'a> {
         let mut search = Vec::new();
         let mut candidates = BTreeSet::new();
         let mut wide = false;
-        let mut command_lines = Vec::new();
+        let mut compiler_arguments = Vec::new();
         for entry in self.entries.get(source).ok_or("no_compile_command")? {
-            search.extend(search_directories(&entry.command_line)?);
-            command_lines.push(entry.command_line.to_ascii_lowercase());
+            let (directory, arguments) =
+                command_arguments(&entry.command_line).ok_or("unparsable_command")?;
+            search.extend(argument_search_directories(&directory, &arguments)?);
+            compiler_arguments.extend(arguments.iter().map(|arg| arg.to_ascii_lowercase()));
         }
         let includers: BTreeSet<String> = opened
             .values()
@@ -673,24 +675,24 @@ impl<'a> Recorder<'a> {
                 .iter()
                 .flat_map(|(_, directives)| directives.iter())
         };
-        if command_lines.iter().any(|line| {
-            has_token_paste(line) || line.contains("__has_include") || line.contains("__has_embed")
+        if compiler_arguments.iter().any(|arg| {
+            has_token_paste(arg) || arg.contains("__has_include") || arg.contains("__has_embed")
         }) {
             return Err("unmodeled_command_probe");
         }
         let qt_feature_overrides = self.coverage.invocation.contains("qt_feature_")
-            || command_lines
+            || compiler_arguments
                 .iter()
-                .any(|line| line.contains("qt_feature_"));
-        let invocation = command_lines
+                .any(|arg| arg.contains("qt_feature_"));
+        let invocation = compiler_arguments
             .iter()
             .map(String::as_str)
             .chain(std::iter::once(self.coverage.invocation.as_str()));
         reject_opaque_probes(directives(), qt_feature_overrides, invocation)?;
         let stl_headers = (!self.coverage.invocation.contains("_stl_intrin_header")
-            && !command_lines
+            && !compiler_arguments
                 .iter()
-                .any(|line| line.contains("_stl_intrin_header")))
+                .any(|arg| arg.contains("_stl_intrin_header")))
         .then(|| stl_intrin_headers(directives()))
         .flatten();
         for (path, directives) in &per_file {
@@ -721,7 +723,7 @@ impl<'a> Recorder<'a> {
                 let defined_elsewhere = |name: &str| {
                     let lower = name.to_ascii_lowercase();
                     self.coverage.invocation.contains(&lower)
-                        || command_lines.iter().any(|line| line.contains(&lower))
+                        || compiler_arguments.iter().any(|arg| arg.contains(&lower))
                         || per_file.iter().any(|(other, directives)| {
                             other != path
                                 && directives
@@ -1545,7 +1547,14 @@ const UNSUPPORTED_SEARCH_OPTIONS: &[&str] = &[
 /// lookup beyond its search directories.
 pub(super) fn search_directories(command_line: &str) -> Result<Vec<String>, &'static str> {
     let (directory, arguments) = command_arguments(command_line).ok_or("unparsable_command")?;
-    let base = BTreeSet::from([directory.as_str()]);
+    argument_search_directories(&directory, &arguments)
+}
+
+fn argument_search_directories(
+    directory: &str,
+    arguments: &[String],
+) -> Result<Vec<String>, &'static str> {
+    let base = BTreeSet::from([directory]);
     let mut directories = Vec::new();
     let mut arguments = arguments.iter().skip(1);
     while let Some(argument) = arguments.next() {
@@ -2321,13 +2330,22 @@ mod tests {
 
     #[test]
     fn compile_definition_aliases_do_not_hide_opaque_probes() {
-        let fixture = Fixture::new(&["/I../libs /DSELECT=MAKE_PROBE"]);
-        fixture.write(
-            "repo/libs/a.cpp",
-            "#define PASTE(a,b) a ## b\n#define MAKE_PROBE PASTE(__has_,include)\n#if SELECT(\"optional.h\")\n#endif\n",
-        );
-        let report = fixture.record(&["repo/libs/a.h"]);
-        assert_eq!(report.incomplete.get("token_pasted_probe"), Some(&1));
+        for flags in [
+            "/I../libs /DSELECT=MAKE_PROBE",
+            r#"/I../libs /DSELECT=MAKE"_PROBE""#,
+        ] {
+            let fixture = Fixture::new(&[flags]);
+            fixture.write(
+                "repo/libs/a.cpp",
+                "#define PASTE(a,b) a ## b\n#define MAKE_PROBE PASTE(__has_,include)\n#if SELECT(\"optional.h\")\n#endif\n",
+            );
+            let report = fixture.record(&["repo/libs/a.h"]);
+            assert_eq!(
+                report.incomplete.get("token_pasted_probe"),
+                Some(&1),
+                "{flags}"
+            );
+        }
     }
 
     #[test]
