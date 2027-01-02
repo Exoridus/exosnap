@@ -42,6 +42,10 @@ class RecommendationEngine {
     // in the Expert Environment panel.
     std::vector<DiagnosticResult> GenerateEnvironmentFacts() const;
 
+    void SetEncoderKnown(bool known) {
+        encoder_known_ = known;
+    }
+
     void SetRecordingAudio(bool enabled) {
         record_audio_ = enabled;
     }
@@ -282,6 +286,7 @@ class RecommendationEngine {
     uint64_t live_frames_duplicated_ = 0;
     double live_target_fps_ = 0.0;
     bool record_audio_ = true;
+    bool encoder_known_ = true;
     bool live_clock_saturated_ = false;
     // A degraded source whose endpoint refused reactivation as in use.
     bool live_audio_endpoint_in_use_ = false;

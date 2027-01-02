@@ -399,6 +399,9 @@ TEST(PipelineCards, OutputLossAndVariableRateDoNotImplicateSourceCapture) {
     auto snapshot = MakeLiveSnapshot(1, 0);
     snapshot.capture.frames_dropped_processing_failure = 1;
     EXPECT_EQ(PipelineCardBuilder::BuildLive(snapshot).front().status, StageStatus::Ok);
+    snapshot.video_encoder.cfr = true;
+    snapshot.capture.actual_fps = 40.0;
+    EXPECT_EQ(PipelineCardBuilder::BuildLive(snapshot).front().status, StageStatus::Ok);
     snapshot.video_encoder.cfr = false;
     snapshot.capture.actual_fps = 15.0;
     EXPECT_EQ(PipelineCardBuilder::BuildLive(snapshot).front().value.find('/'), std::string::npos);
@@ -545,6 +548,20 @@ TEST(FixActionDispatch, RechecksAudioRoutingAndFormatWithoutChangingOtherSetting
     output.video_codec = capability::VideoCodec::Hevc;
     EXPECT_FALSE(ApplyAutoFix("fix.codec.video.default", caps, output, video).handled());
     EXPECT_EQ(output.video_codec, capability::VideoCodec::Hevc);
+}
+
+TEST(FixActionDispatch, AdapterWithoutAv1RejectsASystemWideOffer) {
+    auto caps = capability::CapabilityBuilder::BuildStaticValidatedBaseline();
+    OutputSettingsModel output;
+    output.video_codec = capability::VideoCodec::H264;
+    output.container = capability::Container::Matroska;
+    VideoSettingsModel video;
+    ASSERT_TRUE(ApplyAutoFix("fix.codec.video.av1", caps, output, video).handled());
+    output.video_codec = capability::VideoCodec::H264;
+    caps.video_codecs[capability::VideoCodec::Av1] = {capability::SupportLevel::NotImplemented, ""};
+    EXPECT_FALSE(ApplyAutoFix("fix.codec.video.av1", caps, output, video).handled());
+    EXPECT_EQ(output.video_codec, capability::VideoCodec::H264);
+    EXPECT_TRUE(ApplyAutoFix("fix.codec.video.hevc", caps, output, video).handled());
 }
 
 TEST(FixActionDispatch, UnavailableCodecsCannotBeAppliedAfterConfirmation) {

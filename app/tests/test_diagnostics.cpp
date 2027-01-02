@@ -1116,6 +1116,9 @@ TEST(RecommendationEngineTest, RecProfileCodec_H264WithAv1Available_FiresNamingA
     EXPECT_EQ(it->fix_action->safety, FixAction::Safety::Auto);
     EXPECT_TRUE(it->fix_action->reversible);
     EXPECT_NE(it->fix_action->label.find("AV1"), std::string::npos) << "fix label must name the recommended AV1 codec";
+    engine.SetEncoderKnown(false);
+    const auto pending = engine.Generate();
+    EXPECT_FALSE(std::ranges::any_of(pending.results, [](const auto& r) { return r.id == "rec.profile.codec"; }));
     EXPECT_TRUE(checklist.has_notice);
 }
 

@@ -113,8 +113,9 @@ DiagnosticResult RecommendationEngine::OutputLoss(uint64_t lost_frames) {
         "rec.output.loss", DiagnosticGroup::Performance, DiagnosticSeverity::Notice, DiagnosticTier::MeasuredProblem,
         QCoreApplication::translate("Diagnostics", "Recording frames lost").toStdString(),
         QCoreApplication::translate("Diagnostics", "Real output frame loss was measured.").toStdString(),
-        QCoreApplication::translate("Diagnostics", "Counts processing failures and backpressure drops; excludes "
-                                                   "selection, coalescing and preview drops.")
+        QCoreApplication::translate("Diagnostics",
+                                    "Counts processing failures, backpressure drops and undrained encoder frames. "
+                                    "Excludes selection, coalescing and preview drops.")
             .toStdString(),
         std::to_string(lost_frames) + " frames lost");
     impact.impact = impact.current_value;
@@ -139,8 +140,10 @@ DiagnosticChecklist RecommendationEngine::Generate() const {
     checkDiscardedPresents(checklist);
     checkPresentModeFlips(checklist);
     checkMp4CrashResilience(checklist);
-    checkCodecAvailability(checklist);
-    checkRecommendedCodec(checklist);
+    if (encoder_known_) {
+        checkCodecAvailability(checklist);
+        checkRecommendedCodec(checklist);
+    }
     checkColorRange(checklist);
     checkHdrH264Blocker(checklist);
     checkOutputDriveSpace(checklist);
@@ -321,7 +324,7 @@ void RecommendationEngine::checkCodecAvailability(DiagnosticChecklist& checklist
                 std::string(capability::ToString(config_.audio_codec)) +
                 QCoreApplication::translate("Diagnostics", ". Reason: ").toStdString() + a_ann.reason,
             "Unavailable");
-        if (CanSwitchCodec(caps_, config_, config_.video_codec, capability::AudioCodec::Aac)) {
+        if (encoder_known_ && CanSwitchCodec(caps_, config_, config_.video_codec, capability::AudioCodec::Aac)) {
             r.recommendation = QCoreApplication::translate("Diagnostics", "Switch to AAC").toStdString();
             r.fix_action =
                 FixAction{"fix.codec.audio.default", r.recommendation, FixAction::Safety::Auto, true, r.recommendation};
@@ -441,7 +444,7 @@ void RecommendationEngine::checkHdrH264Blocker(DiagnosticChecklist& checklist) c
     }
 
     const auto supported = [&](capability::VideoCodec codec) {
-        return CanSwitchCodec(caps_, config_, codec, config_.audio_codec);
+        return encoder_known_ && CanSwitchCodec(caps_, config_, codec, config_.audio_codec);
     };
     const auto proposed_codec =
         supported(capability::VideoCodec::Av1) ? capability::VideoCodec::Av1 : capability::VideoCodec::Hevc;
@@ -724,7 +727,7 @@ void RecommendationEngine::checkAudioContainerCompat(DiagnosticChecklist& checkl
             QCoreApplication::translate("Diagnostics",
                                         "Switches the audio codec to AAC for better compatibility with MP4 containers.")
                 .toStdString();
-        if (CanSwitchCodec(caps_, config_, config_.video_codec, capability::AudioCodec::Aac))
+        if (encoder_known_ && CanSwitchCodec(caps_, config_, config_.video_codec, capability::AudioCodec::Aac))
             r.fix_action = fa;
         else
             r.recommendation.clear();

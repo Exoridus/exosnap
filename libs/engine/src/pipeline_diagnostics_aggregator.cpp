@@ -98,6 +98,7 @@ void PipelineDiagnosticsAggregator::Reset(uint64_t generation, const Diagnostics
     frame_loss_window_.Clear();
     producer_wait_window_.Clear();
     peak_wait_since_publish_ms_ = 0.0;
+    peak_acquire_since_publish_ms_ = 0.0;
     last_slot_stalls_ = 0;
     have_output_time_ = false;
     first_output_slot_ns_ = 0;
@@ -314,6 +315,7 @@ void PipelineDiagnosticsAggregator::OnCompositorSubmit(time_point now, double ms
 void PipelineDiagnosticsAggregator::OnAcquireLatency(time_point now, double ms) noexcept {
     std::lock_guard lk(mutex_);
     acquire_observed_ = true;
+    peak_acquire_since_publish_ms_ = std::max(peak_acquire_since_publish_ms_, ms);
     acquire_window_.Add(now, ms);
     acquire_hist_.Add(ms);
 }
@@ -456,6 +458,7 @@ void PipelineDiagnosticsAggregator::OnPacingResumed() noexcept {
     absolute_residual_window_.Clear();
     selected_age_window_.Clear();
     peak_wait_since_publish_ms_ = 0.0;
+    peak_acquire_since_publish_ms_ = 0.0;
     output_cadence_window_.Clear();
     worker_lateness_window_.Clear();
 }
@@ -1285,7 +1288,9 @@ PipelineBottleneck PipelineDiagnosticsAggregator::Classify(const RecordingDiagno
 
     // A rolling p99 can cover the same wait across several publications.
     const double new_wait_ms = peak_wait_since_publish_ms_;
+    const double new_acquire_ms = peak_acquire_since_publish_ms_;
     peak_wait_since_publish_ms_ = 0.0;
+    peak_acquire_since_publish_ms_ = 0.0;
     if (!recording) {
         sustain_capture_ = sustain_compositor_ = sustain_encoder_ = 0;
         sustain_audio_ = sustain_muxer_ = sustain_disk_ = 0;
@@ -1312,9 +1317,10 @@ PipelineBottleneck PipelineDiagnosticsAggregator::Classify(const RecordingDiagno
     const bool slot_pressure = slot_stalls_ > last_slot_stalls_;
     last_slot_stalls_ = slot_stalls_;
     const bool output_affected = drops_rising || s.pacing.recent_affected_slots > 0;
-    const bool cap_cond =
-        s.video_encoder.cfr && output_affected && s.capture.target_fps > 0.0 && s.capture.actual_fps > 0.0 &&
-        s.capture.actual_fps < s.capture.target_fps * thresholds_.capture_fps_ratio && !downstream_saturated;
+    const bool cap_cond = s.video_encoder.cfr && output_affected && new_acquire_ms > budget_ms &&
+                          s.capture.target_fps > 0.0 && s.capture.actual_fps > 0.0 &&
+                          s.capture.actual_fps < s.capture.target_fps * thresholds_.capture_fps_ratio &&
+                          !downstream_saturated;
     const bool comp_cond = output_affected && s.compositor.active &&
                            s.compositor.average_ms > budget_ms * thresholds_.compositor_budget_ratio;
     const bool enc_cond =
@@ -1362,7 +1368,7 @@ PipelineBottleneck PipelineDiagnosticsAggregator::Classify(const RecordingDiagno
         reason = "Composition near frame budget";
     } else if (sustain_capture_ >= n) {
         bottleneck = PipelineBottleneck::Capture;
-        reason = "Capture below target FPS";
+        reason = "Capture acquisition exceeded the frame budget";
     } else if (sustain_audio_ >= n) {
         bottleneck = PipelineBottleneck::Audio;
         reason = "Audio drops / queue pressure";

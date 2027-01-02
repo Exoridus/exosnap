@@ -965,7 +965,7 @@ TEST(PipelineDiagnosticsClassifier, SustainedEncoderBacklogReturnsVideoEncoder) 
     EXPECT_FALSE(s.bottleneck_reason.empty());
 }
 
-TEST(PipelineDiagnosticsClassifier, SustainedCaptureBelowTargetReturnsCapture) {
+TEST(PipelineDiagnosticsClassifier, SlowOutputNeedsFreshAcquisitionPressureToImplicateCapture) {
     PipelineDiagnosticsAggregator agg;
     agg.Reset(1, MakeConfig());
     auto stats = MakeStats();
@@ -981,7 +981,21 @@ TEST(PipelineDiagnosticsClassifier, SustainedCaptureBelowTargetReturnsCapture) {
         stats.encoded_video_packets = emitted;
         s = agg.BuildSnapshot(At(200 * i), stats, DiagnosticsLifecycle::Recording, 0.2 * i + 2.0);
     }
+    EXPECT_NE(s.bottleneck, PipelineBottleneck::Capture);
+    EXPECT_EQ(s.health, PipelineHealth::Warning);
+    for (int i = 6; i <= 10; ++i) {
+        agg.OnAcquireLatency(At(200 * i), 24.0);
+        agg.OnFrameDroppedProcessingFailure();
+        stats.video_frames_captured += 8;
+        stats.encoded_video_packets += 8;
+        s = agg.BuildSnapshot(At(200 * i), stats, DiagnosticsLifecycle::Recording, 0.2 * i + 2.0);
+    }
     EXPECT_EQ(s.bottleneck, PipelineBottleneck::Capture);
+    agg.OnFrameDroppedProcessingFailure();
+    stats.video_frames_captured += 8;
+    stats.encoded_video_packets += 8;
+    s = agg.BuildSnapshot(At(2200), stats, DiagnosticsLifecycle::Recording, 4.2);
+    EXPECT_NE(s.bottleneck, PipelineBottleneck::Capture);
 }
 
 TEST(PipelineDiagnosticsClassifier, PublishingOneWaitRepeatedlyIsNotSustainedPressure) {

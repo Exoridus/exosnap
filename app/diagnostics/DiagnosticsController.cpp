@@ -366,8 +366,9 @@ LiveTile FramePacingTile(const LiveTileInputs& in) {
     tile.key = "framePacing";
     tile.title = QCoreApplication::translate("Diagnostics", "Frame pacing").toStdString();
     tile.value = Number(s.capture.actual_fps, 2) + " fps";
-    const bool measured = s.pacing.selection_residual.samples > 0 || s.pacing.affected_slots > 0;
-    tile.sub = measured ? Number(s.pacing.affected_slots) + " affected output slots" : kDash;
+    const bool measured = s.pacing.selection_residual.samples > 0;
+    tile.sub =
+        measured || s.pacing.affected_slots > 0 ? Number(s.pacing.affected_slots) + " affected output slots" : kDash;
     tile.tone =
         ToneOfStage(s, {exosnap::engine::PipelineBottleneck::Capture, exosnap::engine::PipelineBottleneck::Compositor});
     tile.value_tone = OwnedTone(in.ledger, {"rec.001"}, false);
@@ -1451,7 +1452,9 @@ std::vector<PipelineStage> PipelineCardBuilder::BuildLive(const exosnap::engine:
     capture.is_duration_stage = false;
     capture.can_bottleneck = s.bottleneck == exosnap::engine::PipelineBottleneck::Capture;
     // Emitted frames are not source presents. VFR has no fixed output target.
-    capture.fps_ratio = capture.available && s.video_encoder.cfr ? s.capture.actual_fps / s.capture.target_fps : 1.0;
+    capture.fps_ratio = capture.available && capture.can_bottleneck && s.video_encoder.cfr
+                            ? s.capture.actual_fps / s.capture.target_fps
+                            : 1.0;
 
     StageSignals queue{};
     queue.id = StageId::FrameQueue;
@@ -1695,21 +1698,28 @@ DiagnosticsController::currentPresentSample(std::chrono::steady_clock::time_poin
     return present_ && present_->FreshForTarget(present_attribution_pid_, now) ? &*present_ : nullptr;
 }
 
-void DiagnosticsController::SetLiveSnapshot(const exosnap::engine::RecordingDiagnosticsSnapshot& snapshot) {
+bool DiagnosticsController::SetLiveSnapshot(const exosnap::engine::RecordingDiagnosticsSnapshot& snapshot) {
+    using Lifecycle = exosnap::engine::DiagnosticsLifecycle;
+    const bool was_recording = liveRecording();
     live_ = snapshot;
     const bool recording = liveRecording();
-    if (recording && live_.session_generation != ledger_.generation())
+    const bool terminal = live_.lifecycle == Lifecycle::Stopping || live_.lifecycle == Lifecycle::Completed ||
+                          live_.lifecycle == Lifecycle::Failed;
+    if (live_.valid && (recording || terminal) && live_.session_generation != ledger_.generation()) {
         ledger_.Reset(live_.session_generation);
-    // Stop can precede the next throttled checklist evaluation. The loss is already confirmed.
-    if ((live_.lifecycle == exosnap::engine::DiagnosticsLifecycle::Recording || (was_recording_ && !recording)) &&
-        live_.valid && live_.session_generation == ledger_.generation())
-        ledger_.ObserveOutputLoss(live_.pacing.recent_frame_loss, live_.elapsed_seconds);
-    // Freeze on the lifecycle edge rather than on the next Evaluate(): the final
-    // snapshot carries the elapsed time the last occurrence must be closed at, and
-    // a consumer reading the frozen ledger after Stop may never call Evaluate().
-    if (was_recording_ && !recording)
+        observed_loss_ = 0;
+    }
+    // A pause can outlast the rolling window. Encoder drain can add loss after Stopping.
+    const auto loss = live_.real_frame_loss();
+    const bool new_loss = live_.valid && (recording || terminal) && loss > observed_loss_;
+    if (new_loss) {
+        ledger_.ObserveOutputLoss(loss - observed_loss_, live_.elapsed_seconds);
+        observed_loss_ = loss;
+    }
+    const bool freeze = !recording && (was_recording || new_loss);
+    if (freeze)
         ledger_.Freeze(live_.elapsed_seconds);
-    was_recording_ = recording;
+    return freeze;
 }
 
 const SessionLedger& DiagnosticsController::ledger() const noexcept {
@@ -1807,6 +1817,7 @@ DiagnosticsSnapshot DiagnosticsController::Evaluate() {
     if (probe_.output_path_writable.has_value())
         engine.SetOutputPathWritable(*probe_.output_path_writable);
     engine.SetRecordingAudio(config_.record_audio);
+    engine.SetEncoderKnown(config_.encoder_known);
     engine.SetElevated(elevated_);
     engine.SetCaptureTargetHdrActive(capture_target_hdr_active_);
     if (probe_.session_generation == live_.session_generation) {

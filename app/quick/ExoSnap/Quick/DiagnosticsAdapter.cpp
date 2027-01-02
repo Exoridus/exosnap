@@ -893,7 +893,7 @@ void DiagnosticsAdapter::setLastSession(const exosnap::UiRecordingResult& result
 
 void DiagnosticsAdapter::applyLiveDiagnostics(const exosnap::engine::RecordingDiagnosticsSnapshot& snapshot) {
     const bool was_paused = paused();
-    controller_.SetLiveSnapshot(snapshot);
+    const bool ledger_frozen = controller_.SetLiveSnapshot(snapshot);
     if (was_paused != paused()) {
         emit recordingChanged();
         emit lastCheckChanged();
@@ -918,7 +918,6 @@ void DiagnosticsAdapter::applyLiveDiagnostics(const exosnap::engine::RecordingDi
         }
     }
 
-    const bool left_recording = recording_ && !live;
     if (recording_ != live) {
         recording_ = live;
         emit recordingChanged();
@@ -946,7 +945,7 @@ void DiagnosticsAdapter::applyLiveDiagnostics(const exosnap::engine::RecordingDi
         // can go to whoever writes the session report. Pushed rather than pulled:
         // the report is written on the recording thread, which must not reach
         // into state this thread owns.
-        if (left_recording)
+        if (ledger_frozen)
             emit sessionLedgerFrozen();
         return;
     }

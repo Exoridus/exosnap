@@ -516,6 +516,7 @@ class DiagnosticsController {
         capability::CapabilitySet caps;
         capability::AudioUiState audio;
         bool record_audio = true;
+        bool encoder_known = true;
         capability::UserRecorderConfig user_config{};
         capability::ResolveResult profile_validation;
         CapabilitySummary cap_summary;
@@ -573,7 +574,8 @@ class DiagnosticsController {
     void SetDpcLatency(std::optional<DpcLatencyReading> reading);
     void SetPresentSample(std::optional<PresentSample> sample);
     [[nodiscard]] const PresentSample* currentPresentSample(std::chrono::steady_clock::time_point now) const noexcept;
-    void SetLiveSnapshot(const exosnap::engine::RecordingDiagnosticsSnapshot& snapshot);
+    // Returns true when the report sink needs a new closed ledger, including a late encoder drain.
+    bool SetLiveSnapshot(const exosnap::engine::RecordingDiagnosticsSnapshot& snapshot);
 
     // The structured checklist the last Evaluate() produced, and the environment
     // facts alongside it. Retained rather than rebuilt on demand: running the
@@ -666,9 +668,7 @@ class DiagnosticsController {
     // The snapshot the ledger has already observed. Empty before the first one.
     std::optional<SnapshotStamp> last_observed_;
     LastSession last_session_;
-    // The lifecycle edge the freeze hangs off. Without it, an idle snapshot that
-    // arrives twice would close occurrences a second time at a later timestamp.
-    bool was_recording_ = false;
+    uint64_t observed_loss_ = 0;
 };
 
 } // namespace exosnap::diagnostics

@@ -482,6 +482,7 @@ QuickApplication::QuickApplication(PersistedAppSettings startup_settings)
     // Settings here keeps the composition root the only owner of the scan.
     QObject::connect(&device_adapter_, &DeviceAdapter::scanCompleted, [this] {
         settings_adapter_.setEncoderDevices(device_adapter_.adapterInfos(), device_adapter_.adapterCapabilities());
+        refreshDiagnosticsData();
     });
     initializeDiagnosticsArea();
     initializeEditArea();
@@ -2724,6 +2725,23 @@ void QuickApplication::initializeDiagnosticsArea() {
     refreshDiagnosticsData();
 }
 
+std::optional<capability::CapabilitySet> QuickApplication::diagnosticsEncoderCapabilities() const {
+    if (canonical_machine_)
+        return *canonical_machine_;
+    const auto target = selectedCaptureTarget();
+    const auto device = resolveEncoderDeviceFor(target);
+    if (!device.adapter_luid)
+        return std::nullopt;
+    // The current codec may itself be unsupported. A different codec can repair
+    // that assignment, but cannot make cross-adapter transport available.
+    if (!device.valid) {
+        const auto facts = captureTargetAdapterFacts(target);
+        if (facts.known && facts.capture_adapter_luid != static_cast<uint64_t>(device.adapter_luid))
+            return std::nullopt;
+    }
+    return encoderCapabilitiesFor(device);
+}
+
 void QuickApplication::refreshDiagnosticsData() {
     // A seeded visual scenario owns the Diagnostics state for the life of the
     // process. Without this the async capability probe's completion replaced it
@@ -2734,13 +2752,15 @@ void QuickApplication::refreshDiagnosticsData() {
         return;
 
     diagnostics::DiagnosticsController::Config config;
-    config.caps = capabilities_;
+    const auto scoped = diagnosticsEncoderCapabilities();
+    config.encoder_known = scoped.has_value();
+    config.caps = scoped.value_or(capabilities_);
     config.audio = record_view_model_.audio_ui_state;
     config.record_audio = diagnostics::HasRecordingAudio(config.audio, live_config_.audio_intent);
     config.user_config = diagnostics::UserConfigFromSettings(live_config_.output, live_config_.video);
-    capability::SettingsResolver resolver(capabilities_);
+    capability::SettingsResolver resolver(config.caps);
     config.profile_validation = resolver.ValidateConfig(config.user_config);
-    config.cap_summary = diagnostics::CapabilitySummary::FromCapabilitySet(capabilities_);
+    config.cap_summary = diagnostics::CapabilitySummary::FromCapabilitySet(config.caps);
     config.config_summary = diagnostics::ConfigSummary::FromCurrentSettings(
         live_config_.output, live_config_.video, config.audio,
         std::filesystem::path(settings_store_.SettingsFilePath().toStdWString()),
@@ -2748,8 +2768,8 @@ void QuickApplication::refreshDiagnosticsData() {
     config.output_folder = diagnostics::PathAsUtf8(live_config_.output.output_folder);
     config.hotkeys_ok = true;
     config.hotkeys_summary = "None configured";
+    diagnostics_adapter_.setCapabilitySet(config.caps);
     diagnostics_adapter_.setDiagnosticConfig(std::move(config));
-    diagnostics_adapter_.setCapabilitySet(capabilities_);
 }
 
 std::optional<exosnap::engine::CaptureTarget> QuickApplication::selectedCaptureTarget() const {
@@ -2805,6 +2825,8 @@ void QuickApplication::updateCaptureEvidenceTarget() {
         diagnostics_adapter_.setSelectedCaptureTarget(target);
         const auto adapter_facts = captureTargetAdapterFacts(target);
         diagnostics_adapter_.setCaptureTargetAdapter(adapter_facts);
+        if (target_changed)
+            refreshDiagnosticsData();
         settings_adapter_.setCaptureAdapter(static_cast<int64_t>(adapter_facts.capture_adapter_luid),
                                             adapter_facts.known);
     }
@@ -3132,7 +3154,8 @@ bool QuickApplication::selectHostingMonitorForSelectedWindow() {
 
 void QuickApplication::applyDiagnosticsFix(const QString& fix_id) {
     const diagnostics::FixResult result = diagnostics::ApplyAutoFix(
-        fix_id.toStdString(), capabilities_, live_config_.output, live_config_.video,
+        fix_id.toStdString(), diagnosticsEncoderCapabilities().value_or(capability::CapabilitySet{}),
+        live_config_.output, live_config_.video,
         diagnostics::HasRecordingAudio(record_view_model_.audio_ui_state, live_config_.audio_intent));
     if (!result.handled())
         return; // unknown fix id -- no-op, exactly as the Widgets dispatcher did

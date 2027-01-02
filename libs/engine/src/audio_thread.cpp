@@ -687,6 +687,8 @@ void AudioThread::EncodeLoop(IAudioEncoder& enc, uint32_t sample_rate, uint32_t 
             // Once stalled, keep filling every iteration so the anchor tracks
             // the clock closely and the resume loses at most one poll.
             if (!source_owns_timeline && (silent_stalled || IsSilentStall(QpcNowNs(), lastAccountedQpcNs))) {
+                if (!silent_stalled)
+                    m_state.diagnostics.OnAudioClockUnavailable(track_id_);
                 silent_stalled = true;
                 if (!emitSilenceForElapsed()) {
                     failed = true;

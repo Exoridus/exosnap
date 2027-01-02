@@ -973,6 +973,41 @@ TEST(DiagnosticsAdapterTest, TheFrozenLedgerIsHandedOverOnceWhenTheRecordingEnds
     EXPECT_EQ(frozen.count(), 1);
 }
 
+TEST(DiagnosticsAdapterTest, LossSurvivesPauseAndLateEncoderDrain) {
+    EnsureApplication();
+    using Lifecycle = exosnap::engine::DiagnosticsLifecycle;
+    for (const bool at_pause : {false, true}) {
+        DiagnosticsAdapter adapter;
+        adapter.setDiagnosticConfig(MakeCaptureConfig());
+        SignalCounter frozen(&adapter, &DiagnosticsAdapter::sessionLedgerFrozen);
+        auto sample = JudderSnapshot(10.0);
+        sample.pacing = {};
+        adapter.applyLiveDiagnostics(sample);
+        sample.lifecycle = Lifecycle::Paused;
+        if (at_pause) {
+            sample.capture.frames_dropped_processing_failure = 1;
+            sample.pacing.recent_frame_loss = 1;
+        }
+        adapter.applyLiveDiagnostics(sample);
+        sample.pacing.recent_frame_loss = 0;
+        sample.lifecycle = Lifecycle::Stopping;
+        adapter.applyLiveDiagnostics(sample);
+        const int before_drain = frozen.count();
+        sample.lifecycle = Lifecycle::Completed;
+        if (!at_pause)
+            sample.video_encoder.undrained_frames = 2;
+        adapter.applyLiveDiagnostics(sample);
+        adapter.applyLiveDiagnostics(sample);
+        const auto entries = adapter.frozenLedger();
+        ASSERT_EQ(entries.size(), 1u);
+        EXPECT_EQ(entries.front().id, "rec.output.loss");
+        EXPECT_EQ(entries.front().count, 1u);
+        EXPECT_EQ(entries.front().worst, at_pause ? 1.0 : 2.0);
+        EXPECT_FALSE(entries.front().active);
+        EXPECT_EQ(frozen.count(), before_drain + (at_pause ? 0 : 1));
+    }
+}
+
 TEST(DiagnosticsAdapterTest, IdlePipelineShowsTheStaticReadinessStages) {
     EnsureApplication();
     DiagnosticsAdapter adapter;

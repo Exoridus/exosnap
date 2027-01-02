@@ -394,6 +394,7 @@ class QuickApplication {
     void initializeDiagnosticsArea();
     // Rebuilds the diagnostics inputs from the live settings + capabilities.
     // Called whenever anything the recommendation engine reads has changed.
+    std::optional<capability::CapabilitySet> diagnosticsEncoderCapabilities() const;
     void refreshDiagnosticsData();
     void applyDiagnosticsFix(const QString& fix_id);
     bool selectHostingMonitorForSelectedWindow();

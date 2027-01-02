@@ -561,6 +561,7 @@ class PipelineDiagnosticsAggregator {
     RollingTimeWindow frame_loss_window_{256};
     RollingTimeWindow producer_wait_window_{256};
     double peak_wait_since_publish_ms_ = 0.0;
+    double peak_acquire_since_publish_ms_ = 0.0;
     uint64_t last_slot_stalls_ = 0;
     time_point last_output_time_{};
     bool have_output_time_ = false;

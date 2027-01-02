@@ -174,6 +174,10 @@ TEST(DiagnosticsLiveTiles, NoSelectionEvidenceDoesNotClaimZeroAffectedSlots) {
     const auto tile = Find(BuildLiveTiles(snapshot), "framePacing");
     EXPECT_EQ(tile.detail, "Unavailable");
     EXPECT_EQ(tile.sub.find("0 affected"), std::string::npos);
+    snapshot.pacing.affected_slots = 1;
+    const auto resumed = Find(BuildLiveTiles(snapshot), "framePacing");
+    EXPECT_EQ(resumed.detail, "Unavailable");
+    EXPECT_NE(resumed.sub.find("1 affected"), std::string::npos);
 }
 
 TEST(DiagnosticsLiveTiles, PresentDiagnosticsNameTheirOwnAbsence) {
