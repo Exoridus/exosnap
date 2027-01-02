@@ -34,6 +34,7 @@ class RecommendationEngine {
                          const PresentSample* present = nullptr);
 
     DiagnosticChecklist Generate() const;
+    [[nodiscard]] static DiagnosticResult OutputLoss(uint64_t lost_frames);
 
     // Tier-4 environment facts (elevation baseline, live audio format). Kept on a
     // separate producer so facts never mix into the recommendation checklist or the

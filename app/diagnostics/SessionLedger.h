@@ -73,6 +73,9 @@ class SessionLedger {
     // so the caller is responsible for not re-observing an unchanged snapshot.
     void Observe(const std::vector<DiagnosticResult>& results, double now_s);
 
+    // Independent of the UI refresh cadence. Other conditions keep their debounce state.
+    void ObserveOutputLoss(uint64_t lost_frames, double now_s);
+
     // Ends the session's observation window: closes the occurrences that are still
     // open at `end_s`. Entries stay, so the frozen ledger can be read afterwards.
     void Freeze(double end_s);
@@ -96,6 +99,7 @@ class SessionLedger {
         std::string worst_text;
     };
 
+    void RecordMeasurement(const DiagnosticResult& result, double now_s);
     void CloseOccurrence(LedgerEntry& entry, double end_s);
     LedgerEntry* Find(const std::string& id);
 

@@ -1698,6 +1698,12 @@ DiagnosticsController::currentPresentSample(std::chrono::steady_clock::time_poin
 void DiagnosticsController::SetLiveSnapshot(const exosnap::engine::RecordingDiagnosticsSnapshot& snapshot) {
     live_ = snapshot;
     const bool recording = liveRecording();
+    if (recording && live_.session_generation != ledger_.generation())
+        ledger_.Reset(live_.session_generation);
+    // Stop can precede the next throttled checklist evaluation. The loss is already confirmed.
+    if ((live_.lifecycle == exosnap::engine::DiagnosticsLifecycle::Recording || (was_recording_ && !recording)) &&
+        live_.valid && live_.session_generation == ledger_.generation())
+        ledger_.ObserveOutputLoss(live_.pacing.recent_frame_loss, live_.elapsed_seconds);
     // Freeze on the lifecycle edge rather than on the next Evaluate(): the final
     // snapshot carries the elapsed time the last occurrence must be closed at, and
     // a consumer reading the frozen ledger after Stop may never call Evaluate().
@@ -1824,8 +1830,6 @@ DiagnosticsSnapshot DiagnosticsController::Evaluate() {
     const int cap_passes = CountAvailableCapabilities(config_.cap_summary);
 
     if (liveRecording()) {
-        if (live_.session_generation != ledger_.generation())
-            ledger_.Reset(live_.session_generation);
         // The entry rule counts consecutive MEASUREMENTS, and Evaluate() is reached
         // from far more than the live rail -- a settings change, a display change or
         // a probe result re-evaluates the same snapshot. Observing it again would

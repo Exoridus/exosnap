@@ -2102,8 +2102,8 @@ Wahrscheinliche Ursache: </translation>
     </message>
     <message>
         <location line="+1"/>
-        <source>Counts processing failures and skipped output slots; excludes selection, coalescing and preview drops.</source>
-        <translation>Zählt Verarbeitungsfehler und übersprungene Ausgabe-Slots; ohne Auswahl-, Zusammenfassungs- und Vorschauverluste.</translation>
+        <source>Counts processing failures and backpressure drops; excludes selection, coalescing and preview drops.</source>
+        <translation>Zählt Verarbeitungsfehler und Verluste durch Rückstau. Auswahl-, Zusammenfassungs- und Vorschauverluste bleiben unberücksichtigt.</translation>
     </message>
     <message>
         <location line="+8"/>

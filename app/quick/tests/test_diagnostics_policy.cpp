@@ -701,6 +701,30 @@ TEST(DiagnosticsController, CachedPresentFromPreviousPidDoesNotDescribeTheNewTar
     EXPECT_FALSE(has_discard_fact());
 }
 
+TEST(DiagnosticsController, StopBetweenRefreshesRetainsConfirmedLossOnlyOnce) {
+    for (const bool terminal_only : {false, true}) {
+        DiagnosticsController controller;
+        controller.SetConfig(MinimalConfig());
+        auto sample = JudderSnapshot(10);
+        controller.SetLiveSnapshot(sample);
+        (void)controller.Evaluate();
+        sample.elapsed_seconds = 10.1;
+        sample.pacing.recent_frame_loss = 1;
+        sample.capture.frames_dropped_processing_failure = 1;
+        if (!terminal_only)
+            controller.SetLiveSnapshot(sample);
+        sample.elapsed_seconds = 10.2;
+        sample.lifecycle = engine::DiagnosticsLifecycle::Stopping;
+        controller.SetLiveSnapshot(sample);
+        const auto& entries = controller.frozenLedger();
+        ASSERT_EQ(entries.size(), 1u);
+        EXPECT_EQ(entries.front().id, "rec.output.loss");
+        EXPECT_EQ(entries.front().count, 1u);
+        EXPECT_DOUBLE_EQ(entries.front().first_seen_s, terminal_only ? 10.2 : 10.1);
+        EXPECT_FALSE(entries.front().active);
+    }
+}
+
 TEST(DiagnosticsController, EvaluateFeedsTheLedgerOnlyWhileRecording) {
     DiagnosticsController controller;
     controller.SetConfig(MinimalConfig());

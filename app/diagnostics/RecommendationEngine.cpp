@@ -108,27 +108,30 @@ RecommendationEngine::RecommendationEngine(const capability::CapabilitySet& caps
     }
 }
 
+DiagnosticResult RecommendationEngine::OutputLoss(uint64_t lost_frames) {
+    auto impact = MakeResult(
+        "rec.output.loss", DiagnosticGroup::Performance, DiagnosticSeverity::Notice, DiagnosticTier::MeasuredProblem,
+        QCoreApplication::translate("Diagnostics", "Recording frames lost").toStdString(),
+        QCoreApplication::translate("Diagnostics", "Real output frame loss was measured.").toStdString(),
+        QCoreApplication::translate("Diagnostics", "Counts processing failures and backpressure drops; excludes "
+                                                   "selection, coalescing and preview drops.")
+            .toStdString(),
+        std::to_string(lost_frames) + " frames lost");
+    impact.impact = impact.current_value;
+    impact.measured_value = static_cast<double>(lost_frames);
+    impact.value_unit = "frames";
+    impact.fix_action = FixAction{
+        "settings/video/frame-rate", QCoreApplication::translate("Diagnostics", "Review frame rate").toStdString(),
+        FixAction::Safety::Assisted, true,
+        QCoreApplication::translate("Diagnostics", "Open the output frame-rate control.").toStdString()};
+    return impact;
+}
+
 DiagnosticChecklist RecommendationEngine::Generate() const {
     DiagnosticChecklist checklist;
     if (live_pacing_.recent_frame_loss > 0) {
-        auto impact = MakeResult(
-            "rec.output.loss", DiagnosticGroup::Performance, DiagnosticSeverity::Notice,
-            DiagnosticTier::MeasuredProblem,
-            QCoreApplication::translate("Diagnostics", "Recording frames lost").toStdString(),
-            QCoreApplication::translate("Diagnostics", "Real output frame loss was measured.").toStdString(),
-            QCoreApplication::translate("Diagnostics", "Counts processing failures and skipped output slots; excludes "
-                                                       "selection, coalescing and preview drops.")
-                .toStdString(),
-            std::to_string(live_pacing_.recent_frame_loss) + " frames lost");
-        impact.impact = impact.current_value;
-        impact.measured_value = static_cast<double>(live_pacing_.recent_frame_loss);
-        impact.value_unit = "frames";
-        impact.fix_action = FixAction{
-            "settings/video/frame-rate", QCoreApplication::translate("Diagnostics", "Review frame rate").toStdString(),
-            FixAction::Safety::Assisted, true,
-            QCoreApplication::translate("Diagnostics", "Open the output frame-rate control.").toStdString()};
         checklist.has_notice = true;
-        checklist.results.push_back(std::move(impact));
+        checklist.results.push_back(OutputLoss(live_pacing_.recent_frame_loss));
     }
     checkRefreshRateMismatch(checklist);
     checkExclusiveWindowTarget(checklist);

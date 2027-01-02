@@ -82,54 +82,7 @@ void SessionLedger::Observe(const std::vector<DiagnosticResult>& results, double
         if (!RecommendationEngine::IsLiveMeasuredCheck(result.id))
             continue;
         firing.insert(result.id);
-
-        if (LedgerEntry* entry = Find(result.id)) {
-            if (!entry->active) {
-                entry->active = true;
-                ++entry->count;
-                entry->occurrences.push_back({now_s, now_s, result.measured_value});
-            }
-            entry->last_seen_s = now_s;
-            RecordWorst(entry->worst, entry->worst_text, result);
-            if (result.measured_value.has_value() && !entry->occurrences.empty()) {
-                LedgerOccurrence& open = entry->occurrences.back();
-                if (!open.worst || *result.measured_value > *open.worst)
-                    open.worst = result.measured_value;
-            }
-            continue;
-        }
-
-        Pending& pending = pending_[result.id];
-        if (pending.consecutive == 0)
-            pending.first_seen_s = now_s;
-        ++pending.consecutive;
-        RecordWorst(pending.worst, pending.worst_text, result);
-        if (pending.consecutive < kEntryEvaluations && result.id != "rec.output.loss")
-            continue;
-
-        LedgerEntry entry;
-        entry.id = result.id;
-        entry.title = result.title;
-        entry.summary = result.impact.empty() ? result.summary : result.impact;
-        entry.compensation = result.compensation;
-        if (result.fix_action && result.fix_action->safety == FixAction::Safety::Assisted) {
-            entry.fix_id = result.fix_action->id;
-            entry.fix_label = result.fix_action->label;
-        }
-        entry.log_excerpt = result.detail;
-        entry.worst = pending.worst;
-        entry.worst_text = pending.worst_text;
-        entry.budget = result.budget_value;
-        entry.unit = result.value_unit;
-        entry.count = 1;
-        // The first firing, not the one that tipped the debounce over: the entry
-        // reports when the problem started, not when it was believed.
-        entry.first_seen_s = pending.first_seen_s;
-        entry.last_seen_s = now_s;
-        entry.active = true;
-        entry.occurrences.push_back({pending.first_seen_s, pending.first_seen_s, entry.worst});
-        entries_.push_back(std::move(entry));
-        pending_.erase(result.id);
+        RecordMeasurement(result, now_s);
     }
 
     for (LedgerEntry& entry : entries_) {
@@ -138,6 +91,61 @@ void SessionLedger::Observe(const std::vector<DiagnosticResult>& results, double
     }
     for (auto it = pending_.begin(); it != pending_.end();)
         it = (firing.find(it->first) == firing.end()) ? pending_.erase(it) : std::next(it);
+}
+
+void SessionLedger::ObserveOutputLoss(uint64_t lost_frames, double now_s) {
+    if (lost_frames)
+        RecordMeasurement(RecommendationEngine::OutputLoss(lost_frames), now_s);
+}
+
+void SessionLedger::RecordMeasurement(const DiagnosticResult& result, double now_s) {
+    if (LedgerEntry* entry = Find(result.id)) {
+        if (!entry->active) {
+            entry->active = true;
+            ++entry->count;
+            entry->occurrences.push_back({now_s, now_s, result.measured_value});
+        }
+        entry->last_seen_s = now_s;
+        RecordWorst(entry->worst, entry->worst_text, result);
+        if (result.measured_value.has_value() && !entry->occurrences.empty()) {
+            LedgerOccurrence& open = entry->occurrences.back();
+            if (!open.worst || *result.measured_value > *open.worst)
+                open.worst = result.measured_value;
+        }
+        return;
+    }
+
+    Pending& pending = pending_[result.id];
+    if (pending.consecutive == 0)
+        pending.first_seen_s = now_s;
+    ++pending.consecutive;
+    RecordWorst(pending.worst, pending.worst_text, result);
+    if (pending.consecutive < kEntryEvaluations && result.id != "rec.output.loss")
+        return;
+
+    LedgerEntry entry;
+    entry.id = result.id;
+    entry.title = result.title;
+    entry.summary = result.impact.empty() ? result.summary : result.impact;
+    entry.compensation = result.compensation;
+    if (result.fix_action && result.fix_action->safety == FixAction::Safety::Assisted) {
+        entry.fix_id = result.fix_action->id;
+        entry.fix_label = result.fix_action->label;
+    }
+    entry.log_excerpt = result.detail;
+    entry.worst = pending.worst;
+    entry.worst_text = pending.worst_text;
+    entry.budget = result.budget_value;
+    entry.unit = result.value_unit;
+    entry.count = 1;
+    // The first firing, not the one that tipped the debounce over: the entry
+    // reports when the problem started, not when it was believed.
+    entry.first_seen_s = pending.first_seen_s;
+    entry.last_seen_s = now_s;
+    entry.active = true;
+    entry.occurrences.push_back({pending.first_seen_s, pending.first_seen_s, entry.worst});
+    entries_.push_back(std::move(entry));
+    pending_.erase(result.id);
 }
 
 void SessionLedger::Freeze(double end_s) {
