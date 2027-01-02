@@ -400,6 +400,7 @@ void AudioThread::EncodeLoop(IAudioEncoder& enc, uint32_t sample_rate, uint32_t 
     // they must not be reported as measurements when they are not.
     bool drift_measurement_faulted = false;
     bool drift_first_qpc_valid = false;
+    bool had_clock_sample = false;
     uint64_t drift_first_qpc_ns = 0;
 
     // --- Device hot-swap / source-degradation state ---
@@ -686,6 +687,8 @@ void AudioThread::EncodeLoop(IAudioEncoder& enc, uint32_t sample_rate, uint32_t 
             // Once stalled, keep filling every iteration so the anchor tracks
             // the clock closely and the resume loses at most one poll.
             if (!source_owns_timeline && (silent_stalled || IsSilentStall(QpcNowNs(), lastAccountedQpcNs))) {
+                if (!silent_stalled)
+                    m_state.diagnostics.OnAudioClockUnavailable(track_id_);
                 silent_stalled = true;
                 if (!emitSilenceForElapsed()) {
                     failed = true;
@@ -818,10 +821,8 @@ void AudioThread::EncodeLoop(IAudioEncoder& enc, uint32_t sample_rate, uint32_t 
                         // the residual still exceeds the cap-case bound — drift beyond
                         // the correction envelope (defective hardware/driver). Calm,
                         // not alarmist: a log line, no toast, no blocker.
-                        if (!clock_slaving_logged_saturation &&
-                            std::abs(applied_ppm) >= ClockSlavingController::kMaxPpm &&
-                            std::abs(residual) >
-                                ClockSlavingController::kMaxPpm * ClockSlavingController::kControlHorizonS / 1000.0) {
+                        if (!clock_slaving_logged_saturation && !drift_measurement_faulted &&
+                            ClockSlavingController::AtCorrectionLimit(applied_ppm, residual)) {
                             clock_slaving_logged_saturation = true;
                             logging::LogField f[] = {{"track", std::to_string(track_id_)},
                                                      {"residual_ms", std::to_string(residual)},
@@ -829,11 +830,14 @@ void AudioThread::EncodeLoop(IAudioEncoder& enc, uint32_t sample_rate, uint32_t 
                             logging::log(logging::LogLevel::Warn, "audio.clock_slaving",
                                          "clock slaving saturated; drift exceeds correction envelope",
                                          std::span<const logging::LogField>(f, std::size(f)));
-                            m_state.diagnostics.OnAudioClockSlavingSaturated(track_id_);
                         }
                     }
                     m_state.diagnostics.OnAudioClockSlaving(track_id_, raw_drift, residual, applied_ppm,
                                                             drift_measurement_faulted);
+                    had_clock_sample = true;
+                } else if (had_clock_sample) {
+                    m_state.diagnostics.OnAudioClockUnavailable(track_id_);
+                    had_clock_sample = false;
                 }
             }
 

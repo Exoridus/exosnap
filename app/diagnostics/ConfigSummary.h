@@ -1,6 +1,7 @@
 #pragma once
 
 #include <filesystem>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -8,6 +9,7 @@
 #include "../models/VideoSettingsModel.h"
 #include <capability/audio_ui_state.h>
 #include <capability/user_config.h>
+#include <exosnap/engine/audio_routing_model.h>
 
 namespace exosnap::diagnostics {
 
@@ -30,6 +32,9 @@ struct ConfigSummary {
                                              const std::filesystem::path& settings_path,
                                              const std::string& profile_name, const std::string& hotkeys_summary);
 };
+
+[[nodiscard]] bool HasRecordingAudio(const capability::AudioUiState& audio,
+                                     const std::optional<engine::AudioIntent>& intent);
 
 capability::UserRecorderConfig UserConfigFromSettings(const OutputSettingsModel& output,
                                                       const VideoSettingsModel& video);

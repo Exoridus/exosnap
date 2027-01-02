@@ -482,6 +482,7 @@ QuickApplication::QuickApplication(PersistedAppSettings startup_settings)
     // Settings here keeps the composition root the only owner of the scan.
     QObject::connect(&device_adapter_, &DeviceAdapter::scanCompleted, [this] {
         settings_adapter_.setEncoderDevices(device_adapter_.adapterInfos(), device_adapter_.adapterCapabilities());
+        refreshDiagnosticsData();
     });
     initializeDiagnosticsArea();
     initializeEditArea();
@@ -2724,6 +2725,23 @@ void QuickApplication::initializeDiagnosticsArea() {
     refreshDiagnosticsData();
 }
 
+std::optional<capability::CapabilitySet> QuickApplication::diagnosticsEncoderCapabilities() const {
+    if (canonical_machine_)
+        return *canonical_machine_;
+    const auto target = selectedCaptureTarget();
+    const auto device = resolveEncoderDeviceFor(target);
+    if (!device.adapter_luid)
+        return std::nullopt;
+    // The current codec may itself be unsupported. A different codec can repair
+    // that assignment, but cannot make cross-adapter transport available.
+    if (!device.valid) {
+        const auto facts = captureTargetAdapterFacts(target);
+        if (facts.known && facts.capture_adapter_luid != static_cast<uint64_t>(device.adapter_luid))
+            return std::nullopt;
+    }
+    return encoderCapabilitiesFor(device);
+}
+
 void QuickApplication::refreshDiagnosticsData() {
     // A seeded visual scenario owns the Diagnostics state for the life of the
     // process. Without this the async capability probe's completion replaced it
@@ -2734,12 +2752,15 @@ void QuickApplication::refreshDiagnosticsData() {
         return;
 
     diagnostics::DiagnosticsController::Config config;
-    config.caps = capabilities_;
+    const auto scoped = diagnosticsEncoderCapabilities();
+    config.encoder_known = scoped.has_value();
+    config.caps = scoped.value_or(capabilities_);
     config.audio = record_view_model_.audio_ui_state;
+    config.record_audio = diagnostics::HasRecordingAudio(config.audio, live_config_.audio_intent);
     config.user_config = diagnostics::UserConfigFromSettings(live_config_.output, live_config_.video);
-    capability::SettingsResolver resolver(capabilities_);
+    capability::SettingsResolver resolver(config.caps);
     config.profile_validation = resolver.ValidateConfig(config.user_config);
-    config.cap_summary = diagnostics::CapabilitySummary::FromCapabilitySet(capabilities_);
+    config.cap_summary = diagnostics::CapabilitySummary::FromCapabilitySet(config.caps);
     config.config_summary = diagnostics::ConfigSummary::FromCurrentSettings(
         live_config_.output, live_config_.video, config.audio,
         std::filesystem::path(settings_store_.SettingsFilePath().toStdWString()),
@@ -2747,8 +2768,8 @@ void QuickApplication::refreshDiagnosticsData() {
     config.output_folder = diagnostics::PathAsUtf8(live_config_.output.output_folder);
     config.hotkeys_ok = true;
     config.hotkeys_summary = "None configured";
+    diagnostics_adapter_.setCapabilitySet(config.caps);
     diagnostics_adapter_.setDiagnosticConfig(std::move(config));
-    diagnostics_adapter_.setCapabilitySet(capabilities_);
 }
 
 std::optional<exosnap::engine::CaptureTarget> QuickApplication::selectedCaptureTarget() const {
@@ -2804,6 +2825,8 @@ void QuickApplication::updateCaptureEvidenceTarget() {
         diagnostics_adapter_.setSelectedCaptureTarget(target);
         const auto adapter_facts = captureTargetAdapterFacts(target);
         diagnostics_adapter_.setCaptureTargetAdapter(adapter_facts);
+        if (target_changed)
+            refreshDiagnosticsData();
         settings_adapter_.setCaptureAdapter(static_cast<int64_t>(adapter_facts.capture_adapter_luid),
                                             adapter_facts.known);
     }
@@ -3096,42 +3119,50 @@ void QuickApplication::clearAudioSourceDegradedWarning() {
 // selected window's hosting monitor via MonitorFromWindow and select that monitor
 // target exactly like a manual pick. A user-confirmed retarget drops the APP audio
 // row, which the confirm's changes_summary already stated.
-void QuickApplication::selectHostingMonitorForSelectedWindow() {
+bool QuickApplication::selectHostingMonitorForSelectedWindow() {
     const int selected = record_view_model_.selected_target_index;
     if (selected < 0 || selected >= static_cast<int>(record_view_model_.targets.size()))
-        return;
+        return false;
     const auto& current = record_view_model_.targets[static_cast<std::size_t>(selected)];
     if (current.kind != exosnap::engine::CaptureTarget::Kind::Window || current.native_id == 0) {
         diagnostics::AppLog::info(QStringLiteral("target"),
                                   QStringLiteral("record-the-monitor-instead: no window target selected - no-op"));
-        return;
+        return false;
     }
 
     const HMONITOR monitor = ::MonitorFromWindow(reinterpret_cast<HWND>(current.native_id), MONITOR_DEFAULTTONEAREST);
+    if (!monitor)
+        return false;
     const auto monitor_id = reinterpret_cast<uintptr_t>(monitor);
     for (std::size_t index = 0; index < record_view_model_.targets.size(); ++index) {
         const auto& candidate = record_view_model_.targets[index];
         if (candidate.kind == exosnap::engine::CaptureTarget::Kind::Monitor && candidate.native_id == monitor_id) {
             selectTarget(static_cast<int>(index), CaptureMode::Monitor);
+            if (record_view_model_.selected_target_index != static_cast<int>(index))
+                return false;
             diagnostics::AppLog::info(
                 QStringLiteral("target"),
                 QStringLiteral("record-the-monitor-instead: retargeted window capture to its monitor"));
-            return;
+            return true;
         }
     }
     diagnostics::AppLog::info(
         QStringLiteral("target"),
         QStringLiteral("record-the-monitor-instead: hosting monitor has no capture target - no-op"));
+    return false;
 }
 
 void QuickApplication::applyDiagnosticsFix(const QString& fix_id) {
-    const diagnostics::FixResult result =
-        diagnostics::ApplyAutoFix(fix_id.toStdString(), capabilities_, live_config_.output, live_config_.video);
+    const diagnostics::FixResult result = diagnostics::ApplyAutoFix(
+        fix_id.toStdString(), diagnosticsEncoderCapabilities().value_or(capability::CapabilitySet{}),
+        live_config_.output, live_config_.video,
+        diagnostics::HasRecordingAudio(record_view_model_.audio_ui_state, live_config_.audio_intent));
     if (!result.handled())
         return; // unknown fix id -- no-op, exactly as the Widgets dispatcher did
 
     if (result.outcome == diagnostics::FixOutcome::RetargetToHostingMonitor) {
-        selectHostingMonitorForSelectedWindow();
+        if (!selectHostingMonitorForSelectedWindow())
+            return;
     } else if (result.outcome == diagnostics::FixOutcome::SettingsChanged) {
         settings_adapter_.setConfig(live_config_);
         recording_coordinator_->SetOutputSettings(live_config_.output);
@@ -4704,12 +4735,10 @@ void QuickApplication::applyEditVisualScenario() {
     session.setClipFade(EditVisualClip(session, 0, 90'000), false, 1'500);
 
     if (scenario == QStringLiteral("edit-missing-media")) {
-        // The same timeline after the second recording was moved away: what a
-        // workspace looks like whose source is gone.
         session.addProbedMediaForHarness(
             file("2026-08-09 22-47-10 Practice.mkv"),
             EditVisualProbe({"2026-08-09 22-47-10 Practice.mkv", 2560, 1440, 60, 30'000, {QStringLiteral("Game")}}),
-            true);
+            true, edit::AssetState::Missing);
     }
     if (scenario == QStringLiteral("edit-multitrack")) {
         // The intro as a picture-in-picture on a second video track, dragged

@@ -965,7 +965,7 @@ TEST(PipelineDiagnosticsClassifier, SustainedEncoderBacklogReturnsVideoEncoder) 
     EXPECT_FALSE(s.bottleneck_reason.empty());
 }
 
-TEST(PipelineDiagnosticsClassifier, SustainedCaptureBelowTargetReturnsCapture) {
+TEST(PipelineDiagnosticsClassifier, SlowOutputNeedsFreshAcquisitionPressureToImplicateCapture) {
     PipelineDiagnosticsAggregator agg;
     agg.Reset(1, MakeConfig());
     auto stats = MakeStats();
@@ -981,7 +981,36 @@ TEST(PipelineDiagnosticsClassifier, SustainedCaptureBelowTargetReturnsCapture) {
         stats.encoded_video_packets = emitted;
         s = agg.BuildSnapshot(At(200 * i), stats, DiagnosticsLifecycle::Recording, 0.2 * i + 2.0);
     }
+    EXPECT_NE(s.bottleneck, PipelineBottleneck::Capture);
+    EXPECT_EQ(s.health, PipelineHealth::Warning);
+    for (int i = 6; i <= 10; ++i) {
+        agg.OnAcquireLatency(At(200 * i), 24.0);
+        agg.OnFrameDroppedProcessingFailure();
+        stats.video_frames_captured += 8;
+        stats.encoded_video_packets += 8;
+        s = agg.BuildSnapshot(At(200 * i), stats, DiagnosticsLifecycle::Recording, 0.2 * i + 2.0);
+    }
     EXPECT_EQ(s.bottleneck, PipelineBottleneck::Capture);
+    agg.OnFrameDroppedProcessingFailure();
+    stats.video_frames_captured += 8;
+    stats.encoded_video_packets += 8;
+    s = agg.BuildSnapshot(At(2200), stats, DiagnosticsLifecycle::Recording, 4.2);
+    EXPECT_NE(s.bottleneck, PipelineBottleneck::Capture);
+}
+
+TEST(PipelineDiagnosticsClassifier, PublishingOneWaitRepeatedlyIsNotSustainedPressure) {
+    PipelineDiagnosticsAggregator agg;
+    agg.Reset(1, MakeConfig());
+    auto stats = MakeStats();
+    agg.OnMuxProducerWait(At(0), 40.0);
+    for (int i = 0; i < 5; ++i) {
+        stats.encoded_video_packets = static_cast<uint64_t>(12 * (i + 1));
+        agg.OnDiskWrite(At(200 * i), 9.0, 1024);
+        const auto s = agg.BuildSnapshot(At(200 * i), stats, DiagnosticsLifecycle::Recording, 0.2 * i + 2.0);
+        EXPECT_NE(s.bottleneck, PipelineBottleneck::Disk);
+        EXPECT_NE(s.bottleneck, PipelineBottleneck::Muxer);
+        agg.OnMuxProducerWait(At(200 * i + 1), 0.1);
+    }
 }
 
 TEST(PipelineDiagnosticsClassifier, SustainedDiskLatencyReturnsDisk) {
@@ -1134,6 +1163,38 @@ TEST(PipelineDiagnostics, AvDriftLatestEstimatePerTrackWins) {
     agg.OnAudioClockSlaving(0, 3.0, 3.0, 0.0);
     const auto s = agg.BuildSnapshot(At(50), MakeStats(), DiagnosticsLifecycle::Recording, 0.05);
     EXPECT_DOUBLE_EQ(s.av_drift_ms, 3.0);
+}
+
+TEST(PipelineDiagnostics, RecoveredClockDoesNotImplicateAnotherTrack) {
+    PipelineDiagnosticsAggregator agg;
+    agg.Reset(1, MakeConfig());
+    agg.OnAudioClockSlaving(0, 40.0, 35.0, 500.0);
+    auto s = agg.BuildSnapshot(At(50), MakeStats(), DiagnosticsLifecycle::Recording, 0.05);
+    EXPECT_TRUE(s.clock_slaving_saturated);
+    agg.OnAudioClockUnavailable(0);
+    s = agg.BuildSnapshot(At(75), MakeStats(), DiagnosticsLifecycle::Recording, 0.075);
+    EXPECT_FALSE(s.clock_slaving_saturated);
+    EXPECT_EQ(s.av_drift_availability, MetricAvailability::Unavailable);
+    EXPECT_TRUE(s.track_clocks[0].ever_at_limit);
+    agg.OnAudioClockSlaving(0, 0.0, 0.0, 0.0);
+    agg.OnAudioClockSlaving(1, 10.0, 9.0, 55.0);
+    s = agg.BuildSnapshot(At(100), MakeStats(), DiagnosticsLifecycle::Recording, 0.1);
+    EXPECT_FALSE(s.clock_slaving_saturated);
+    EXPECT_DOUBLE_EQ(s.clock_slaving_ppm, 55.0);
+    ASSERT_TRUE(s.track_clocks[0].last_valid);
+    EXPECT_TRUE(s.track_clocks[0].ever_at_limit);
+    EXPECT_FALSE(s.track_clocks[0].last_valid->at_limit);
+    EXPECT_FALSE(s.track_clocks[1].ever_at_limit);
+    agg.OnAudioClockSlaving(1, 900000.0, 900000.0, 500.0, true);
+    s = agg.BuildSnapshot(At(150), MakeStats(), DiagnosticsLifecycle::Recording, 0.15);
+    EXPECT_FALSE(s.clock_slaving_saturated);
+    EXPECT_EQ(s.track_clocks[1].availability, MetricAvailability::Faulted);
+    ASSERT_TRUE(s.track_clocks[1].last_valid);
+    EXPECT_DOUBLE_EQ(s.track_clocks[1].last_valid->ppm, 55.0);
+    agg.Reset(2, MakeConfig());
+    s = agg.BuildSnapshot(At(200), MakeStats(), DiagnosticsLifecycle::Recording, 0.2);
+    EXPECT_FALSE(s.track_clocks[0].ever_at_limit);
+    EXPECT_FALSE(s.track_clocks[1].last_valid);
 }
 
 TEST(PipelineDiagnostics, AvDriftLargestMagnitudeAcrossTracks_Signed) {
@@ -1807,10 +1868,13 @@ TEST(PacingOutcomeContract, StartupAndPauseDoNotInventImpactOrCadence) {
     auto snapshot = agg.BuildSnapshot(At(1), MakeStats(), DiagnosticsLifecycle::Recording, 0.001);
     EXPECT_EQ(snapshot.pacing.affected_slots, 0u);
     EXPECT_EQ(snapshot.pacing.selection_residual.samples, 0u);
+    agg.OnPacingSlotsSkipped(At(9999), 2);
     agg.OnPacingResumed();
     agg.OnCfrOutput(At(10000), 10000000000, 10000000000, true, 1, 16666667);
     snapshot = agg.BuildSnapshot(At(10000), MakeStats(), DiagnosticsLifecycle::Recording, 10.0);
     EXPECT_EQ(snapshot.pacing.output_cadence.samples, 0u);
+    EXPECT_EQ(snapshot.pacing.recent_affected_slots, 0u);
+    EXPECT_EQ(snapshot.pacing.affected_slots, 2u);
     agg.OnFrameDroppedProcessingFailure();
     snapshot = agg.BuildSnapshot(At(10100), MakeStats(), DiagnosticsLifecycle::Completed, 10.1);
     EXPECT_EQ(snapshot.pacing.recent_frame_loss, 1u);

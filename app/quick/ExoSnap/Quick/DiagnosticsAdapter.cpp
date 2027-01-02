@@ -51,10 +51,12 @@ QString Trimmed(double value) {
     return text;
 }
 
-QString Measured(double value, const std::string& unit) {
+QString Measured(std::optional<double> value, const std::string& unit) {
+    if (!value)
+        return QCoreApplication::translate("DiagnosticsAdapter", "Unavailable");
     if (unit.empty())
-        return Trimmed(value);
-    return Trimmed(value) + QLatin1Char(' ') + QString::fromStdString(unit);
+        return Trimmed(*value);
+    return Trimmed(*value) + QLatin1Char(' ') + QString::fromStdString(unit);
 }
 
 QString DurationText(double seconds) {
@@ -250,7 +252,7 @@ bool DiagnosticsAdapter::paused() const noexcept {
 }
 
 QString DiagnosticsAdapter::verdictHeadline() const {
-    if (paused())
+    if (paused() && verdict_state_ != diagnostics::VerdictState::Neutral)
         return verdict_state_ == diagnostics::VerdictState::Ready ? tr("PAUSED · HEALTHY SO FAR")
                                                                   : tr("PAUSED · Problems observed");
     return checking_ ? QStringLiteral("Checking\xe2\x80\xa6") : verdict_headline_;
@@ -891,7 +893,7 @@ void DiagnosticsAdapter::setLastSession(const exosnap::UiRecordingResult& result
 
 void DiagnosticsAdapter::applyLiveDiagnostics(const exosnap::engine::RecordingDiagnosticsSnapshot& snapshot) {
     const bool was_paused = paused();
-    controller_.SetLiveSnapshot(snapshot);
+    const bool ledger_frozen = controller_.SetLiveSnapshot(snapshot);
     if (was_paused != paused()) {
         emit recordingChanged();
         emit lastCheckChanged();
@@ -916,7 +918,6 @@ void DiagnosticsAdapter::applyLiveDiagnostics(const exosnap::engine::RecordingDi
         }
     }
 
-    const bool left_recording = recording_ && !live;
     if (recording_ != live) {
         recording_ = live;
         emit recordingChanged();
@@ -944,7 +945,7 @@ void DiagnosticsAdapter::applyLiveDiagnostics(const exosnap::engine::RecordingDi
         // can go to whoever writes the session report. Pushed rather than pulled:
         // the report is written on the recording thread, which must not reach
         // into state this thread owns.
-        if (left_recording)
+        if (ledger_frozen)
             emit sessionLedgerFrozen();
         return;
     }

@@ -50,7 +50,7 @@ struct FixResult {
 // Applies an Auto (or capture-retarget) fix. `output` and `video` are mutated only
 // when the result is FixOutcome::SettingsChanged.
 [[nodiscard]] FixResult ApplyAutoFix(std::string_view fix_id, const capability::CapabilitySet& caps,
-                                     OutputSettingsModel& output, VideoSettingsModel& video);
+                                     OutputSettingsModel& output, VideoSettingsModel& video, bool record_audio = true);
 
 // Resolves a supported Assisted action to its existing control. Unknown ids fail closed.
 [[nodiscard]] FixResult ResolveAssistedFix(std::string_view fix_id);

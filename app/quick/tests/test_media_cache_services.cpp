@@ -2188,6 +2188,29 @@ TEST(ThumbnailBroker, PinnedImagesRemainBudgetedAcrossClearAndPendingTilesRetryA
     EXPECT_EQ(second->image->pixel(0, 0), image.pixel(0, 0));
 }
 
+TEST(ThumbnailBroker, ReplacingVisibleInterestDoesNotStarveAnEqualPrioritySource) {
+    ThumbnailRequestBroker::Config config;
+    config.disk_enabled = false;
+    ThumbnailRequestBroker broker(config);
+    broker.AttachWorker([] {});
+    const auto moving = engine::ToHex(Identity(101));
+    const auto steady = engine::ToHex(Identity(102));
+    broker.RegisterSource(moving, ThumbnailSourceInfo{"moving.mkv", Identity(101)});
+    broker.RegisterSource(steady, ThumbnailSourceInfo{"steady.mkv", Identity(102)});
+    for (int i = 0; i < 64; ++i) {
+        broker.ReplaceInterest(11, moving, {{i * 2000, 48, 1}}, i + 1);
+        broker.ReplaceInterest(12, steady, {{i * 1000, 48, 1}}, i + 1);
+        const auto first = broker.TakeJob();
+        ASSERT_TRUE(first);
+        broker.Complete(*first, {});
+        broker.ReplaceInterest(11, moving, {{i * 2000 + 1000, 48, 1}}, i + 2);
+        const auto second = broker.TakeJob();
+        ASSERT_TRUE(second);
+        EXPECT_NE(first->identity, second->identity);
+        broker.Complete(*second, {});
+    }
+}
+
 TEST(ThumbnailBroker, InterestReplacementRetainsOtherSplitSiblingCoverage) {
     ThumbnailRequestBroker::Config config;
     config.disk_enabled = false;

@@ -360,6 +360,26 @@ TEST(PipelineSnapshotJson, EncoderInitIsOmittedUntilAnEncoderWasConfigured) {
     EXPECT_EQ(At(after, {"encoderInit", "bitDepth"}).toDouble(), 10.0);
 }
 
+TEST(PipelineSnapshotJson, HistoricalClockLimitAndUnobservedPacingDoNotBecomeCurrentMeasurements) {
+    auto s = HealthyRecording();
+    s.pacing = {};
+    auto& track = s.track_clocks[1];
+    track.availability = exosnap::engine::MetricAvailability::Faulted;
+    track.last_valid = exosnap::engine::AudioClockReading{40, 35, 500, true};
+    track.ever_at_limit = true;
+    const auto json = PipelineSnapshotToJson(s);
+    const auto rows = At(json, {"avTiming", "trackClocks"}).toArray();
+    ASSERT_EQ(rows.size(), 1);
+    const auto row = rows[0].toObject();
+    EXPECT_EQ(row["trackIndex"].toInt(), 1);
+    EXPECT_EQ(row["availability"].toString(), "faulted");
+    EXPECT_TRUE(row["everAtLimit"].toBool());
+    EXPECT_EQ(row["lastValid"].toObject()["ppm"].toDouble(), 500);
+    EXPECT_TRUE(At(json, {"pacingOutcome", "affectedSlots"}).isNull());
+    s.pacing.selection_samples = 1;
+    EXPECT_EQ(At(PipelineSnapshotToJson(s), {"pacingOutcome", "affectedSlots"}).toInt(-1), 0);
+}
+
 TEST(PipelineSnapshotJson, RawResidualAndSkewStayThreeSeparateFacts) {
     exosnap::engine::RecordingDiagnosticsSnapshot s = HealthyRecording();
     s.clock_slaving_active = true;
@@ -495,6 +515,18 @@ TEST(DiagnosticsResultsJson, AResultWithoutAFixSaysSoRatherThanCarryingAnEmptyOn
     // reader tell "no evidence line" from "an empty evidence line".
     EXPECT_TRUE(result.value(QStringLiteral("detail")).isNull());
     EXPECT_FALSE(result.value(QStringLiteral("alwaysVisible")).toBool());
+}
+
+TEST(DiagnosticsResultsJson, KeepsMeasuredZeroSeparateFromAnAbsentBudget) {
+    diagnostics::DiagnosticResult result;
+    result.measured_value = 0.0;
+    result.value_unit = "ms";
+    result.impact = "Delayed";
+    const auto json = DiagnosticResultToJson(result);
+    EXPECT_EQ(json.value(QStringLiteral("measuredValue")).toDouble(-1), 0.0);
+    EXPECT_TRUE(json.value(QStringLiteral("budgetValue")).isNull());
+    EXPECT_EQ(json.value(QStringLiteral("valueUnit")).toString(), QStringLiteral("ms"));
+    EXPECT_EQ(json.value(QStringLiteral("impact")).toString(), QStringLiteral("Delayed"));
 }
 
 TEST(DiagnosticsResultsJson, AnUncheckedProcessIsNotAHealthyOne) {

@@ -394,9 +394,10 @@ class QuickApplication {
     void initializeDiagnosticsArea();
     // Rebuilds the diagnostics inputs from the live settings + capabilities.
     // Called whenever anything the recommendation engine reads has changed.
+    std::optional<capability::CapabilitySet> diagnosticsEncoderCapabilities() const;
     void refreshDiagnosticsData();
     void applyDiagnosticsFix(const QString& fix_id);
-    void selectHostingMonitorForSelectedWindow();
+    bool selectHostingMonitorForSelectedWindow();
     // Harness-only, env-configured: seeds deterministic Diagnostics/Logs
     // content so a --visual-test capture never photographs whatever this
     // machine happened to be doing. Never creates or drives a window.

@@ -32,6 +32,32 @@ QJsonValue MetricOrUnavailable(double value, MetricAvailability availability) {
     return value;
 }
 
+QJsonArray PhysicalClockReadings(const engine::MeterSnapshot& meters) {
+    QJsonArray rows;
+    for (const auto& meter : meters.physical) {
+        // A shared input can feed multiple tracks. Keep its readings together without exporting endpoint IDs.
+        QJsonArray sources;
+        if (meter.clock_id != engine::PhysicalClockId{}) {
+            for (std::size_t i = 0; i < meters.sources.size(); ++i) {
+                if (meters.sources[i].clock_id == meter.clock_id)
+                    sources.append(observability::Count(i));
+            }
+        }
+        const auto availability = meter.clock_quality == engine::AudioMeterClockQuality::Degraded
+                                      ? MetricAvailability::Faulted
+                                  : meter.available && meter.clock_quality == engine::AudioMeterClockQuality::Measured
+                                      ? MetricAvailability::Available
+                                      : MetricAvailability::Unavailable;
+        rows.append(QJsonObject{
+            {QStringLiteral("source_indices"), sources},
+            {QStringLiteral("availability"), observability::AvailabilityKey(availability)},
+            {QStringLiteral("raw_ms"), MetricOrUnavailable(meter.drift_ms, availability)},
+            {QStringLiteral("residual_ms"), MetricOrUnavailable(meter.residual_ms, availability)},
+            {QStringLiteral("compensation_ppm"), MetricOrUnavailable(meter.compensation_ppm, availability)}});
+    }
+    return rows;
+}
+
 QString RateControlLabel(exosnap::engine::RateControlMode mode) {
     switch (mode) {
     case exosnap::engine::RateControlMode::ConstantQuality:
@@ -143,7 +169,10 @@ QByteArray BuildSessionReportJson(const SessionReportInputs& inputs) {
                 QJsonObject o;
                 o[QStringLiteral("start_s")] = occurrence.start_s;
                 o[QStringLiteral("end_s")] = occurrence.end_s;
-                o[QStringLiteral("worst")] = occurrence.worst;
+                o[QStringLiteral("worst")] =
+                    occurrence.worst
+                        ? QJsonValue(*occurrence.worst)
+                        : QJsonValue(exosnap::observability::AvailabilityKey(MetricAvailability::Unavailable));
                 occurrences.append(o);
             }
             e[QStringLiteral("occurrences")] = occurrences;
@@ -237,6 +266,7 @@ QByteArray BuildSessionReportJson(const SessionReportInputs& inputs) {
         counters[QStringLiteral("encoder_keyframe_prediction_mismatches")] =
             static_cast<double>(s.video_encoder.keyframe_prediction_mismatches);
         counters[QStringLiteral("mux_failures")] = static_cast<double>(s.mux.failures);
+        counters[QStringLiteral("write_failures")] = static_cast<double>(s.disk.write_failures);
         if (s.disk.finalized_io_segments > 0) {
             QJsonObject io;
             io[QStringLiteral("finalized_segments")] = static_cast<double>(s.disk.finalized_io_segments);
@@ -265,6 +295,7 @@ QByteArray BuildSessionReportJson(const SessionReportInputs& inputs) {
         counters[QStringLiteral("clock_slaving_compensation_ms")] =
             MetricOrUnavailable(s.av_drift_raw_ms - s.av_drift_ms, s.av_drift_availability);
         counters[QStringLiteral("clock_slaving_active")] = s.clock_slaving_active;
+        counters[QStringLiteral("last_physical_clock_readings")] = PhysicalClockReadings(inputs.last_audio_meters);
 
         root[QStringLiteral("counters")] = counters;
         root[QStringLiteral("pipeline_health")] = QString::fromUtf8(exosnap::engine::ToString(s.health));
@@ -332,7 +363,11 @@ QByteArray BuildSessionReportJson(const SessionReportInputs& inputs) {
             pacing[QStringLiteral("frame_interval_ms")] =
                 MetricOrUnavailable(s.capture.frame_interval_ms, s.capture.interval_observed);
             pacing[QStringLiteral("output_slots")] = static_cast<double>(s.pacing.output_slots);
-            pacing[QStringLiteral("affected_slots")] = static_cast<double>(s.pacing.affected_slots);
+            pacing[QStringLiteral("selection_samples")] = static_cast<double>(s.pacing.selection_samples);
+            pacing[QStringLiteral("affected_slots")] = MetricOrUnavailable(
+                static_cast<double>(s.pacing.affected_slots), s.pacing.selection_samples || s.pacing.affected_slots
+                                                                  ? MetricAvailability::Available
+                                                                  : MetricAvailability::Unavailable);
             pacing[QStringLiteral("skipped_output_slots")] = static_cast<double>(s.pacing.skipped_output_slots);
             pacing[QStringLiteral("longest_duplicate_run")] = static_cast<double>(s.pacing.longest_duplicate_run);
             pacing[QStringLiteral("ring_misses")] = static_cast<double>(s.pacing.ring_misses);

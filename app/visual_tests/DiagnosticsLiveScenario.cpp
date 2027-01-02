@@ -25,6 +25,9 @@ RecordingDiagnosticsSnapshot Baseline() {
     s.capture.actual_fps = 59.98;
     s.capture.frames_captured = 11040;
     s.capture.frames_emitted = 11038;
+    s.pacing.output_slots = 11038;
+    s.pacing.selection_samples = 11037;
+    s.pacing.selection_residual.samples = 120;
     s.capture.frames_dropped_coalesced = 622;
     s.capture.source_type = exosnap::engine::CaptureSourceType::Display;
     s.capture.present_cadence_availability = MetricAvailability::Available;

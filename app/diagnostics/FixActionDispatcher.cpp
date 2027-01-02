@@ -1,13 +1,12 @@
 #include "FixActionDispatcher.h"
 
-#include "../models/RecordingPreset.h"
-
-#include <capability/codec_selection.h>
+#include "ConfigSummary.h"
+#include "RecommendationEngine.h"
 
 namespace exosnap::diagnostics {
 
 FixResult ApplyAutoFix(std::string_view fix_id, const capability::CapabilitySet& caps, OutputSettingsModel& output,
-                       VideoSettingsModel& video) {
+                       VideoSettingsModel& video, bool record_audio) {
     if (fix_id == "fix.capture.monitor_instead") {
         // rec.capture.exclusive_window: the selected window is in exclusive
         // fullscreen and cannot be captured. Retargeting to the hosting monitor is
@@ -20,32 +19,27 @@ FixResult ApplyAutoFix(std::string_view fix_id, const capability::CapabilitySet&
         return {FixOutcome::SettingsChanged};
     }
 
-    if (fix_id == "fix.codec.video.default") {
-        // rec.003: the configured video codec is unavailable. Fall back to the best
-        // codec this GPU + container actually supports, never a blind H.264 —
-        // H.264 stays only as the last-resort default.
-        output.video_codec =
-            capability::BestAvailableVideoCodec(caps, output.container).value_or(capability::VideoCodec::H264);
+    const bool hdr = fix_id == "fix.hdr.codec.av1" || fix_id == "fix.hdr.codec.hevc";
+    if (hdr || fix_id == "fix.codec.video.default" || fix_id == "fix.codec.video.av1" ||
+        fix_id == "fix.codec.video.hevc") {
+        const auto codec = fix_id.ends_with(".av1")    ? capability::VideoCodec::Av1
+                           : fix_id.ends_with(".hevc") ? capability::VideoCodec::Hevc
+                                                       : capability::VideoCodec::H264;
+        if (codec == output.video_codec || (hdr && output.hdr_mode != engine::HdrMode::Hdr10) ||
+            !CanSwitchCodec(caps, UserConfigFromSettings(output, video), codec, output.audio_codec))
+            return {FixOutcome::Unknown};
+        output.video_codec = codec;
         return {FixOutcome::SettingsChanged};
     }
 
-    if (fix_id == "fix.profile.codec.best") {
-        // rec.profile.codec: the shared resolver picks the identical codec the
-        // recommendation named, then the audio codec is reconciled for the result.
-        if (const auto best = capability::BestAvailableVideoCodec(caps, output.container))
-            output.video_codec = *best;
-        ReconcileContainerCodecs(output);
-        return {FixOutcome::SettingsChanged};
-    }
-
-    if (fix_id == "fix.codec.audio.default") {
+    if (fix_id == "fix.codec.audio.default" || fix_id == "fix.audio.opus_to_aac") {
+        if (!record_audio || output.audio_codec == capability::AudioCodec::Aac ||
+            (fix_id == "fix.audio.opus_to_aac" &&
+             (output.audio_codec != capability::AudioCodec::Opus || output.container != capability::Container::Mp4)) ||
+            !CanSwitchCodec(caps, UserConfigFromSettings(output, video), output.video_codec,
+                            capability::AudioCodec::Aac))
+            return {FixOutcome::Unknown};
         output.audio_codec = capability::AudioCodec::Aac;
-        return {FixOutcome::SettingsChanged};
-    }
-
-    if (fix_id == "fix.audio.opus_to_aac") {
-        output.audio_codec = capability::AudioCodec::Aac;
-        ReconcileContainerCodecs(output);
         return {FixOutcome::SettingsChanged};
     }
 
@@ -53,15 +47,6 @@ FixResult ApplyAutoFix(std::string_view fix_id, const capability::CapabilitySet&
         // rec.color.range: Full range is crushed in players that ignore the range
         // flag, so Limited is the compatible-everywhere choice.
         output.color_range = capability::ColorRange::Limited;
-        return {FixOutcome::SettingsChanged};
-    }
-
-    if (fix_id == "fix.hdr.codec.av1" || fix_id == "fix.hdr.codec.hevc") {
-        // rec.hdr.h264: H.264 has no HDR10-native path. The engine already chose
-        // whichever of AV1/HEVC is GPU-selectable and keyed the fix id off that
-        // choice, so apply exactly the codec the FixAction proposed.
-        output.video_codec = fix_id == "fix.hdr.codec.av1" ? capability::VideoCodec::Av1 : capability::VideoCodec::Hevc;
-        ReconcileContainerCodecs(output);
         return {FixOutcome::SettingsChanged};
     }
 

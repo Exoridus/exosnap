@@ -2102,8 +2102,8 @@ Wahrscheinliche Ursache: </translation>
     </message>
     <message>
         <location line="+1"/>
-        <source>Counts processing failures and skipped output slots; excludes selection, coalescing and preview drops.</source>
-        <translation>Zählt Verarbeitungsfehler und übersprungene Ausgabe-Slots; ohne Auswahl-, Zusammenfassungs- und Vorschauverluste.</translation>
+        <source>Counts processing failures, backpressure drops and undrained encoder frames. Excludes selection, coalescing and preview drops.</source>
+        <translation>Zählt Verarbeitungsfehler, Verluste durch Rückstau und beim Abschluss nicht ausgegebene Encoderframes. Auswahl-, Zusammenfassungs- und Vorschauverluste bleiben unberücksichtigt.</translation>
     </message>
     <message>
         <location line="+8"/>
@@ -3025,6 +3025,38 @@ Wahrscheinliche Ursache: </translation>
         <source>Cap the game&apos;s frame rate, lower its graphics settings, or lower the recording resolution.</source>
         <translation>Begrenzen Sie die Bildrate des Spiels, reduzieren Sie die Grafikeinstellungen oder die Aufnahmeauflösung.</translation>
     </message>
+    <message>
+        <source>Recording performance warning</source>
+        <translation>Warnung zur Aufnahmeleistung</translation>
+    </message>
+    <message>
+        <source>Recording health pending</source>
+        <translation>Aufnahmestatus wird geprüft</translation>
+    </message>
+    <message>
+        <source>Audio clock correction reached its limit</source>
+        <translation>Audiotaktkorrektur hat ihr Limit erreicht</translation>
+    </message>
+    <message>
+        <source>At least one audio source reached the correction limit during this recording.</source>
+        <translation>Mindestens eine Audioquelle hat während dieser Aufnahme das Korrekturlimit erreicht.</translation>
+    </message>
+    <message>
+        <source>Check the remaining audio offset before changing devices.</source>
+        <translation>Prüfen Sie den verbleibenden Audioversatz, bevor Sie das Gerät wechseln.</translation>
+    </message>
+    <message>
+        <source>Correction limit reached</source>
+        <translation>Korrekturlimit erreicht</translation>
+    </message>
+    <message>
+        <source>%1 cannot record HDR10</source>
+        <translation>Mit %1 kann HDR10 nicht aufgenommen werden</translation>
+    </message>
+    <message>
+        <source>Check the output format or use SDR.</source>
+        <translation>Prüfen Sie das Ausgabeformat oder verwenden Sie SDR.</translation>
+    </message>
 </context>
 <context>
     <name>DiagnosticsAdapter</name>
@@ -3072,6 +3104,10 @@ Wahrscheinliche Ursache: </translation>
         <location line="+3"/>
         <source>Checked %1 · rechecks every 10 s and on every settings change</source>
         <translation>Geprüft %1 · erneute Prüfung alle 10 s und bei jeder Einstellungsänderung</translation>
+    </message>
+    <message>
+        <source>Unavailable</source>
+        <translation>Nicht verfügbar</translation>
     </message>
 </context>
 <context>

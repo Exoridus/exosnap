@@ -520,9 +520,9 @@ class PipelineDiagnosticsAggregator {
     // compensation (equals raw before slaving engages); applied_ppm is the
     // current compensation rate (0 = not compensating). Tracks without an
     // attributable device clock (multi-source merges) never report.
+    void OnAudioClockUnavailable(uint32_t track_id) noexcept;
     void OnAudioClockSlaving(uint32_t track_id, double raw_drift_ms, double residual_ms, double applied_ppm,
                              bool measurement_faulted = false) noexcept;
-    void OnAudioClockSlavingSaturated(uint32_t track_id) noexcept;
     // Free-space poll for disk-fill ETA (called from the stats collector at ~5 Hz)
     void UpdateFreeDiskBytes(uint64_t free_bytes) noexcept;
 
@@ -560,6 +560,8 @@ class PipelineDiagnosticsAggregator {
     RollingTimeWindow affected_slots_window_{256};
     RollingTimeWindow frame_loss_window_{256};
     RollingTimeWindow producer_wait_window_{256};
+    double peak_wait_since_publish_ms_ = 0.0;
+    double peak_acquire_since_publish_ms_ = 0.0;
     uint64_t last_slot_stalls_ = 0;
     time_point last_output_time_{};
     bool have_output_time_ = false;
@@ -721,17 +723,7 @@ class PipelineDiagnosticsAggregator {
     uint64_t last_dropped_total_ = 0;
     uint64_t last_audio_disc_ = 0;
 
-    // A/V clock slaving: latest per-track raw drift, residual (raw minus applied
-    // compensation) and compensation rate (ppm). Array size mirrors
-    // CodecPrivateData::kMaxAudioTracks. Protected by mutex_.
-    std::array<double, exosnap::engine::kMaxAudioTracks> audio_clock_raw_ms_{};
-    std::array<double, exosnap::engine::kMaxAudioTracks> audio_clock_residual_ms_{};
-    std::array<double, exosnap::engine::kMaxAudioTracks> audio_clock_ppm_{};
-    std::array<bool, exosnap::engine::kMaxAudioTracks> audio_clock_valid_{};
-    // Latched per track: this track's drift figures are known-invalid, so the
-    // snapshot must say so instead of publishing them as measurements.
-    std::array<bool, exosnap::engine::kMaxAudioTracks> audio_clock_faulted_{};
-    std::array<bool, exosnap::engine::kMaxAudioTracks> audio_clock_saturated_{};
+    std::array<TrackClockEvidence, exosnap::engine::kMaxAudioTracks> track_clocks_{};
 
     // Peak |av_drift_ms| (residual) this session (running maximum). Single source
     // of truth for both the live UI and the session report.

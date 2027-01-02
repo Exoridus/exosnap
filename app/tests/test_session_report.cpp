@@ -97,6 +97,15 @@ TEST(SessionReport, CarriesIdsFormatAndConfig) {
     EXPECT_EQ(cfg[QStringLiteral("bit_depth")].toInt(), 10);
 }
 
+TEST(SessionReport, PreservesWriteFailuresSeparatelyFromMuxFailures) {
+    auto in = MakeInputs();
+    in.snapshot.disk.write_failures = 2;
+    in.snapshot.mux.failures = 3;
+    const auto counters = Parse(BuildSessionReportJson(in))[QStringLiteral("counters")].toObject();
+    EXPECT_EQ(counters[QStringLiteral("write_failures")].toInt(), 2);
+    EXPECT_EQ(counters[QStringLiteral("mux_failures")].toInt(), 3);
+}
+
 TEST(SessionReport, CarriesEncoderInitAndPeakDrift) {
     const QJsonObject o = Parse(BuildSessionReportJson(MakeInputs()));
     const QJsonObject enc = o[QStringLiteral("encoder_init")].toObject();
@@ -205,6 +214,30 @@ TEST(SessionReport, CarriesRawDriftAndClockSlaving) {
     EXPECT_DOUBLE_EQ(counters[QStringLiteral("clock_slaving_ppm")].toDouble(), 120.0);
     EXPECT_DOUBLE_EQ(counters[QStringLiteral("clock_slaving_compensation_ms")].toDouble(), -10.0); // -14 - (-4)
     EXPECT_TRUE(counters[QStringLiteral("clock_slaving_active")].toBool());
+}
+
+TEST(SessionReport, PhysicalClockReadingsKeepIndependentAvailabilityAndMeasuredZero) {
+    auto in = MakeInputs();
+    auto& meters = in.last_audio_meters.physical;
+    meters.resize(3);
+    meters[0].clock_id.bytes[0] = 1;
+    auto& sources = in.last_audio_meters.sources;
+    sources.resize(3);
+    sources[0].clock_id = sources[2].clock_id = meters[0].clock_id;
+    meters[0].available = true;
+    meters[0].clock_quality = engine::AudioMeterClockQuality::Measured;
+    meters[0].compensation_ppm = 55;
+    meters[1].clock_quality = engine::AudioMeterClockQuality::Degraded;
+    meters[1].residual_ms = 35;
+    const auto counters = Parse(BuildSessionReportJson(in))[QStringLiteral("counters")].toObject();
+    const auto rows = counters[QStringLiteral("last_physical_clock_readings")].toArray();
+    ASSERT_EQ(rows.size(), 3);
+    EXPECT_EQ(rows[0].toObject()["source_indices"].toArray(), (QJsonArray{0, 2}));
+    EXPECT_TRUE(rows[1].toObject()["source_indices"].toArray().isEmpty());
+    EXPECT_EQ(rows[0].toObject()["residual_ms"].toDouble(-1), 0);
+    EXPECT_EQ(rows[0].toObject()["compensation_ppm"].toDouble(), 55);
+    EXPECT_EQ(rows[1].toObject()["residual_ms"].toString(), "faulted");
+    EXPECT_EQ(rows[2].toObject()["compensation_ppm"].toString(), "unavailable");
 }
 
 TEST(SessionReport, ClockSlavingFollowsDriftAvailability) {
@@ -470,10 +503,13 @@ TEST(SessionReport, ALedgerEntryWithoutANumberReportsTheWordAndNotAZero) {
     LedgerEntry entry = MakeLedgerEntry();
     entry.worst.reset();
     entry.budget.reset();
+    entry.occurrences = {{1.0, 2.0, {}}};
     in.ledger = {entry};
     const QJsonObject e = Parse(BuildSessionReportJson(in))[QStringLiteral("ledger")].toArray().at(0).toObject();
     EXPECT_EQ(e[QStringLiteral("worst")].toString(), QStringLiteral("unavailable"));
     EXPECT_EQ(e[QStringLiteral("budget")].toString(), QStringLiteral("unavailable"));
+    const auto occurrence = e[QStringLiteral("occurrences")].toArray().at(0).toObject();
+    EXPECT_EQ(occurrence[QStringLiteral("worst")].toString(), QStringLiteral("unavailable"));
 }
 
 } // namespace
@@ -497,6 +533,9 @@ TEST(SessionReportOutcomes, PacingAndCompensationAreSeparateFromIncidents) {
     EXPECT_FALSE(json.contains("ledger"));
     EXPECT_EQ(json.value("compensated_conditions").toArray().size(), 1);
     EXPECT_EQ(json.value("counters").toObject().value("real_frame_loss").toInt(), 0);
-    EXPECT_EQ(json.value("video_pacing").toObject().value("affected_slots").toInt(), 0);
+    EXPECT_EQ(json.value("video_pacing").toObject().value("affected_slots").toString(), "unavailable");
+    in.snapshot.pacing.selection_samples = 1;
+    const auto measured = QJsonDocument::fromJson(BuildSessionReportJson(in)).object();
+    EXPECT_EQ(measured.value("video_pacing").toObject().value("affected_slots").toInt(-1), 0);
     EXPECT_EQ(json.value("video_pacing").toObject().value("selection_residual").toString(), "unavailable");
 }

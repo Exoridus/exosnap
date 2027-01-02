@@ -100,6 +100,12 @@ QJsonObject DiagnosticResultToJson(const DiagnosticResult& result) {
     json.insert(QStringLiteral("summary"), QString::fromStdString(result.summary));
     json.insert(QStringLiteral("detail"), TextOrNull(result.detail));
     json.insert(QStringLiteral("currentValue"), TextOrNull(result.current_value));
+    json.insert(QStringLiteral("measuredValue"),
+                Metric(result.measured_value.value_or(0), result.measured_value.has_value()));
+    json.insert(QStringLiteral("budgetValue"),
+                Metric(result.budget_value.value_or(0), result.budget_value.has_value()));
+    json.insert(QStringLiteral("valueUnit"), TextOrNull(result.value_unit));
+    json.insert(QStringLiteral("impact"), TextOrNull(result.impact));
     json.insert(QStringLiteral("recommendation"), TextOrNull(result.recommendation));
     // The honesty rail, published rather than left to be re-derived from the
     // tier: a consumer that hides a blocker because it re-implemented the rule
