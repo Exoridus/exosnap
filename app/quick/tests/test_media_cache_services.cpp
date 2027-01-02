@@ -580,9 +580,10 @@ TEST(WaveformCacheService, PartialResultsAreReadableAndCancellationPublishesNoth
     service->cancel(key);
     fixture.control->Open();
     ASSERT_TRUE(WaitFor([&]() { return service->state(key) == WaveformCacheService::State::Unknown; }));
+    // The worker can still own a retired staging writer after the state is cleared.
+    ASSERT_TRUE(WaitFor([&]() { return FilesWithSuffix(fixture.root, ".tmp") == 0u; }));
     EXPECT_EQ(service->storeForTest().EntryCount(), 0u);
     EXPECT_EQ(FilesWithSuffix(fixture.root, ".wave"), 0u);
-    EXPECT_EQ(FilesWithSuffix(fixture.root, ".tmp"), 0u);
 }
 
 TEST(WaveformCacheService, CancelAndImmediateRequestRestartAnInFlightDecode) {
